@@ -550,6 +550,11 @@ export class Editor {
           <span class="muted" id="phyStatus"></span>
         </div>
         <p class="muted" id="phyInfo"></p>
+        <div class="editor-section phy-props hidden" id="phyProps">
+          <h3>Propiedades</h3>
+          <p class="muted" id="phyPropsHead"></p>
+          <div id="phyPropsBody"></div>
+        </div>
       </div>
       <div class="editor-section">
         <h3>Escena actual</h3>
@@ -837,6 +842,7 @@ export class Editor {
   _bindMapPhysicsSection() {
     const mp = this.mapPhysics;
     if (!mp) return;
+    this._propsKey = '';
     const tool = this.bodyEl.querySelector('#phyTool');
     if (tool) {
       tool.value = mp.tool;
@@ -899,6 +905,105 @@ export class Editor {
     const polyClose = this.bodyEl.querySelector('#phyPolyClose');
     if (polyClose) polyClose.disabled = !(mp.draft && mp.draft.shape === 'polygon' && mp.draft.points.length >= 3);
     for (const b of this.bodyEl.querySelectorAll('[data-phymotor]')) b.disabled = !mp.testing;
+    this._refreshMapPhysicsProps(mp);
+  }
+
+  // Panel de propiedades del collider o joint seleccionado: muestra y cambia
+  // radio, ancho/alto, ángulo, límites, motor, amortiguación, rigidez, impulso
+  // y activado; cada cambio se aplica al instante en overlay, proyecto e historial.
+  _refreshMapPhysicsProps(mp) {
+    const panel = this.bodyEl.querySelector('#phyProps');
+    const body = this.bodyEl.querySelector('#phyPropsBody');
+    const head = this.bodyEl.querySelector('#phyPropsHead');
+    if (!panel || !body) return;
+    const item = mp.selectedItem();
+    if (!item) {
+      panel.classList.add('hidden');
+      this._propsKey = '';
+      return;
+    }
+    panel.classList.remove('hidden');
+    const sel = mp.selected;
+    const key = `${sel.kind}:${sel.id}:${item.shape || item.type}`;
+    if (this._propsKey !== key) {
+      this._propsKey = key;
+      body.innerHTML = this._mapPhysicsPropsHtml(mp, item, sel);
+      this._bindMapPhysicsProps(mp);
+    }
+    if (head) {
+      const vtx = sel.kind === 'collider' && item.shape === 'polygon' && mp.selectedVertex >= 0
+        ? ` · vértice ${mp.selectedVertex + 1} de ${(item.points || []).length}`
+        : '';
+      head.textContent = `${mp.selectionText().replace(/^Seleccionado:\s*/, '')}${vtx}`;
+    }
+    this._syncMapPhysicsProps(mp);
+  }
+
+  _mapPhysicsPropsHtml(mp, item, sel) {
+    const specs = mp.propSpecs();
+    const rows = specs.map((spec) => {
+      const id = `phyProp_${spec.prop}`;
+      if (spec.kind === 'check') {
+        return `<div class="field-row"><label for="${id}">${spec.label}</label><input type="checkbox" id="${id}" data-phyprop="${spec.prop}"></div>`;
+      }
+      return `<div class="field-row"><label for="${id}">${spec.label}</label><input type="number" id="${id}" data-phyprop="${spec.prop}" inputmode="decimal" min="${spec.min}" max="${spec.max}" step="${spec.step}"></div>`;
+    }).join('');
+    const extra = sel.kind === 'collider' && item.shape === 'polygon'
+      ? `<div class="tool-row"><button type="button" class="btn ghost small" id="phyPropDelVertex" data-focusable>${icon('trash')} Borrar vértice</button><span class="muted">Toca un vértice o un «+» para añadir.</span></div>`
+      : '';
+    return rows + extra;
+  }
+
+  _bindMapPhysicsProps(mp) {
+    const body = this.bodyEl.querySelector('#phyPropsBody');
+    if (!body) return;
+    for (const el of body.querySelectorAll('[data-phyprop]')) {
+      const prop = el.dataset.phyprop;
+      if (el.type === 'checkbox') {
+        el.addEventListener('change', () => {
+          if (mp.applyProp(prop, el.checked)) {
+            this.audio?.ui('click');
+            this._refreshMapPhysicsUi();
+          }
+        });
+        continue;
+      }
+      el.addEventListener('input', () => {
+        const raw = el.value.trim();
+        if (raw === '' || raw === '-' || raw === '.' || raw === '-.') return;
+        const n = Number(raw);
+        if (!Number.isFinite(n)) return;
+        if (mp.applyProp(prop, n)) this._refreshMapPhysicsUi();
+      });
+      el.addEventListener('change', () => {
+        const v = mp.propDisplay(prop);
+        if (v !== null) el.value = String(v);
+        this._refreshMapPhysicsUi();
+      });
+    }
+    body.querySelector('#phyPropDelVertex')?.addEventListener('click', () => {
+      if (mp.deleteSelectedVertex()) this._refreshMapPhysicsUi();
+    });
+  }
+
+  _syncMapPhysicsProps(mp) {
+    const body = this.bodyEl.querySelector('#phyPropsBody');
+    if (!body) return;
+    for (const el of body.querySelectorAll('[data-phyprop]')) {
+      const prop = el.dataset.phyprop;
+      if (el.type === 'checkbox') {
+        el.checked = !!mp.propDisplay(prop);
+      } else if (document.activeElement !== el) {
+        const v = mp.propDisplay(prop);
+        if (v !== null) el.value = String(v);
+      }
+    }
+    const del = body.querySelector('#phyPropDelVertex');
+    if (del) {
+      const item = mp.selectedItem();
+      const has = item && item.shape === 'polygon' && mp.selectedVertex >= 0;
+      del.disabled = !has || (item.points || []).length <= 3;
+    }
   }
 
   getMapPhysicsState() {

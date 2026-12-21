@@ -887,6 +887,224 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('mapa: gizmos y panel de propiedades editan colliders y joints', () => {
+    const ecs = new ECS(64);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('collider', { type: ['u8', 0], w: ['i32', 0], h: ['i32', 0], r: ['i32', 0], solid: ['u8', 0] });
+    ecs.defineComponent('actor', { kind: ['u8', 0] });
+    ecs.defineComponent('resource', { tx: ['i32', 0], ty: ['i32', 0] });
+    ecs.defineComponent('building', { kind: ['u8', 0], opened: ['u8', 0] });
+    const buildings = new Map();
+    const addBuilding = (kind, tx, ty) => {
+      const id = ecs.create({ transform: { x: Math.round((tx + 0.5) * FP), y: Math.round((ty + 0.5) * FP), rot: 0 }, building: { kind: 1, opened: 0 } });
+      buildings.set(id, { entityId: id, kind, tx, ty, opened: 0 });
+      return id;
+    };
+    const fireA = addBuilding('campfire', 10, 10);
+    const doorB = addBuilding('door', 12, 10);
+    const gateA = addBuilding('campfire', 16, 10);
+    const gateB = addBuilding('door', 18, 10);
+    const bt = (kind, id, tx, ty) => ({ type: 'building', id, kind, tx, ty });
+    const gameStub = { ecs, buildings, data: { buildings: { campfire: { name: 'Hoguera' }, door: { name: 'Puerta' } } } };
+    const engineStub = {
+      canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 800 }) },
+      renderer: {
+        screenToWorld: (sx, sy) => ({ x: sx / 32, y: sy / 32 }),
+        worldToScreen: (wx, wy) => ({ x: wx * 32, y: wy * 32 }),
+      },
+    };
+    const events = [];
+    const mp = new MapPhysics({ overlay: false, engine: engineStub, game: gameStub, onChange: (label, key) => events.push({ label, key }) });
+    const at = (wx, wy) => ({ clientX: wx * 32, clientY: wy * 32 });
+    const near = (a, b, eps = 0.02) => Math.abs(a - b) <= eps;
+
+    // --- Collider círculo: tirador del radio ---
+    mp.setTool('circle');
+    const circle = mp._createCollider({ shape: 'circle', target: bt('campfire', fireA, 10, 10), ox: 0, oy: 0, radius: 0.5 });
+    if (!circle || !mp.selected || mp.selected.id !== circle.id) return 'el círculo no quedó seleccionado';
+    const handles = mp._gizmoHandles();
+    if (handles.length !== 1 || handles[0].kind !== 'radius' || !near(handles[0].x, 11) || !near(handles[0].y, 10.5)) return 'el tirador del radio no está en el borde del círculo';
+    mp.pointerDown(at(11, 10.5));
+    if (!mp.gizmoDrag) return 'el tirador del radio no inició el arrastre';
+    mp.pointerMove(at(12, 10.5));
+    mp.pointerUp();
+    if (!near(circle.radius, 1.5)) return `el radio no siguió al tirador: ${circle.radius}`;
+    if (!events.some((e) => e.label === 'Editar collider: radio' && e.key === `phy:${circle.id}:radius`)) return 'el cambio de radio no llegó al historial con su clave';
+    const circleSpecs = mp.propSpecs().map((s) => s.prop);
+    if (!circleSpecs.includes('radius') || !circleSpecs.includes('enabled') || circleSpecs.includes('w')) return `el panel del círculo no muestra sus propiedades: ${circleSpecs.join(',')}`;
+    if (!mp.applyProp('radius', 99) || !near(circle.radius, 8)) return 'el panel no limita el radio a 8 tiles';
+    if (!mp.applyProp('enabled', false) || circle.enabled !== false || !mp.applyProp('enabled', true)) return 'el panel no cambia el activado del collider';
+
+    // --- Collider caja: tiradores en las esquinas ---
+    const box = mp._createCollider({ shape: 'box', target: bt('door', doorB, 12, 10), ox: 0, oy: 0, w: 1, h: 1 });
+    if (!box) return 'la caja no se creó';
+    const boxHandles = mp._gizmoHandles();
+    if (boxHandles.length !== 4 || !boxHandles.every((h) => h.kind === 'corner')) return 'la caja no muestra sus cuatro esquinas';
+    const c0 = boxHandles[0], c2 = boxHandles[2];
+    if (!near(c0.x, 12) || !near(c0.y, 10) || !near(c2.x, 13) || !near(c2.y, 11)) return 'las esquinas de la caja no están donde se dibujan';
+    mp.pointerDown(at(13, 11));
+    mp.pointerMove(at(13.5, 11.5));
+    mp.pointerUp();
+    if (!near(box.w, 1.5) || !near(box.h, 1.5) || !near(box.ox, 0.25) || !near(box.oy, 0.25)) return `la caja no creció desde la esquina: ${box.w}×${box.h} en ${box.ox},${box.oy}`;
+    const geom = mp._colliderWorld(box, mp._colliderPose(box));
+    if (!near(geom.points[0].x, 12) || !near(geom.points[0].y, 10)) return 'la esquina opuesta de la caja se movió';
+    const boxSpecs = mp.propSpecs();
+    const angleSpec = boxSpecs.find((s) => s.prop === 'angle');
+    if (!boxSpecs.some((s) => s.prop === 'w') || !boxSpecs.some((s) => s.prop === 'h') || !angleSpec || angleSpec.kind !== 'deg') return 'el panel de la caja no muestra ancho, alto y ángulo';
+    mp.applyProp('w', 2);
+    mp.applyProp('angle', 90);
+    if (!near(box.w, 2) || !near(box.angle, Math.PI / 2)) return `el panel no cambió ancho y ángulo de la caja: ${box.w}, ${box.angle}`;
+    if (mp.propDisplay('angle') !== 90) return `el panel no muestra el ángulo en grados: ${mp.propDisplay('angle')}`;
+    if (mp._colliderWorld(box, mp._colliderPose(box)).points.length !== 4) return 'la caja girada perdió sus esquinas';
+
+    // --- Collider polígono: vértices (añadir, mover y borrar) ---
+    const poly = mp._createCollider({ shape: 'polygon', target: bt('door', doorB, 12, 10), ox: 0, oy: 0, points: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]] });
+    if (!poly) return 'el polígono no se creó';
+    const polyHandles = mp._gizmoHandles();
+    if (polyHandles.filter((h) => h.kind === 'vertex').length !== 4 || polyHandles.filter((h) => h.kind === 'midpoint').length !== 4) return 'el polígono no muestra sus tiradores de vértice y de añadir';
+    mp.pointerDown(at(12, 10));
+    mp.pointerMove(at(11.8, 9.8));
+    mp.pointerUp();
+    if (!near(poly.points[0][0], -0.7) || !near(poly.points[0][1], -0.7) || mp.selectedVertex !== 0) return `mover el vértice falló: ${poly.points[0]}`;
+    mp.pointerDown(at(12.4, 9.9));
+    if (poly.points.length !== 5 || mp.selectedVertex !== 1) return `añadir el vértice desde el borde falló: ${poly.points.length}`;
+    mp.pointerMove(at(12.2, 9.7));
+    mp.pointerUp();
+    if (!near(poly.points[1][0], -0.3) || !near(poly.points[1][1], -0.8)) return `el vértice añadido no se pudo arrastrar: ${poly.points[1]}`;
+    if (!mp.deleteSelectedVertex() || poly.points.length !== 4) return 'borrar el vértice seleccionado falló';
+    mp.selectedVertex = 0;
+    if (!mp.deleteSelectedVertex() || poly.points.length !== 3) return 'no borró el segundo vértice';
+    mp.selectedVertex = 0;
+    if (mp.deleteSelectedVertex() || poly.points.length !== 3) return 'el polígono se quedó con menos de 3 vértices';
+
+    // --- Joint revolute: anclaje y límites ---
+    mp._createJoint('revolute', bt('campfire', fireA, 10, 10), bt('door', doorB, 12, 10));
+    const rev = mp.joints[mp.joints.length - 1];
+    if (!rev || rev.type !== 'revolute' || !mp.selected || mp.selected.id !== rev.id) return 'el revolute no quedó seleccionado';
+    const revSpecs = mp.propSpecs().map((s) => s.prop);
+    for (const need of ['minAngle', 'maxAngle', 'motorSpeed', 'motorTorque', 'damping', 'enabled']) {
+      if (!revSpecs.includes(need)) return `el panel del revolute no muestra ${need}`;
+    }
+    const revHandles = mp._gizmoHandles();
+    if (revHandles.length !== 3 || !revHandles.some((h) => h.kind === 'anchor') || !revHandles.some((h) => h.kind === 'limitMin') || !revHandles.some((h) => h.kind === 'limitMax')) return 'el revolute no muestra anclaje y límites';
+    mp.pointerDown(at(rev.anchorX, rev.anchorY));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'anchor') return 'el anclaje del revolute no se agarró';
+    mp.pointerMove(at(rev.anchorX + 0.2, rev.anchorY - 0.3));
+    mp.pointerUp();
+    if (!near(rev.anchorX, 10.7, 0.01) || !near(rev.anchorY, 10.2, 0.01)) return `el anclaje del revolute no se arrastró: ${rev.anchorX},${rev.anchorY}`;
+    if (!events.some((e) => e.label === 'Editar joint: anclaje' && e.key === `phy:${rev.id}:anchor`)) return 'el arrastre del anclaje no llegó al historial con su clave';
+    mp.pointerDown(at(rev.anchorX, rev.anchorY));
+    mp.pointerMove(at(10.5, 10.5));
+    mp.pointerUp();
+    if (!near(rev.anchorX, 10.5) || !near(rev.anchorY, 10.5)) return 'el anclaje del revolute no volvió a su sitio';
+    const gwr = mp._jointWorld(rev);
+    const rMax = gwr.radius;
+    mp.pointerDown(at(10.5 + Math.cos(gwr.restAngle + rev.maxAngle) * rMax, 10.5 + Math.sin(gwr.restAngle + rev.maxAngle) * rMax));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'limitMax') return 'el tirador del límite máximo del revolute no se agarró';
+    mp.pointerMove(at(10.5 + Math.cos(gwr.restAngle + 0.5) * rMax, 10.5 + Math.sin(gwr.restAngle + 0.5) * rMax));
+    mp.pointerUp();
+    if (!near(rev.maxAngle, 0.5, 0.03)) return `el límite máximo del revolute no siguió al tirador: ${rev.maxAngle}`;
+    mp.pointerDown(at(10.5 + Math.cos(gwr.restAngle + rev.minAngle) * rMax, 10.5 + Math.sin(gwr.restAngle + rev.minAngle) * rMax));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'limitMin') return 'el tirador del límite mínimo del revolute no se agarró';
+    mp.pointerMove(at(10.5 + Math.cos(gwr.restAngle - 0.4) * rMax, 10.5 + Math.sin(gwr.restAngle - 0.4) * rMax));
+    mp.pointerUp();
+    if (!near(rev.minAngle, -0.4, 0.03)) return `el límite mínimo del revolute no siguió al tirador: ${rev.minAngle}`;
+    if (!events.some((e) => e.label === 'Editar joint: límites' && e.key === `phy:${rev.id}:limits`)) return 'el arrastre de límites no llegó al historial con su clave';
+    mp.applyProp('motorSpeed', 2.5);
+    mp.applyProp('motorTorque', 120);
+    mp.applyProp('damping', 6);
+    mp.applyProp('maxAngle', 30);
+    if (!near(rev.motorSpeed, 2.5) || !near(rev.motorTorque, 120) || !near(rev.damping, 6)) return 'el panel no cambió motor o amortiguación del revolute';
+    if (!near(rev.maxAngle, Math.PI / 6, 0.001) || mp.propDisplay('maxAngle') !== 30) return `el panel no cambió el límite en grados: ${rev.maxAngle}`;
+    if (!mp.applyProp('enabled', false) || rev.enabled !== false) return 'el panel no desactivó el revolute';
+    mp.applyProp('enabled', true);
+
+    // --- Joint prismático: anclaje, eje y límites ---
+    mp._createJoint('prismatic', bt('campfire', gateA, 16, 10), bt('door', gateB, 18, 10));
+    const pri = mp.joints[mp.joints.length - 1];
+    if (!pri || pri.type !== 'prismatic' || mp.selected.id !== pri.id) return 'el prismático no quedó seleccionado';
+    const priSpecs = mp.propSpecs().map((s) => s.prop);
+    for (const need of ['minDistance', 'maxDistance', 'motorSpeed', 'motorForce', 'damping', 'enabled']) {
+      if (!priSpecs.includes(need)) return `el panel del prismático no muestra ${need}`;
+    }
+    const priHandles = mp._gizmoHandles();
+    if (!priHandles.some((h) => h.kind === 'anchor') || !priHandles.some((h) => h.kind === 'axis') || !priHandles.some((h) => h.kind === 'limitMin') || !priHandles.some((h) => h.kind === 'limitMax')) return 'el prismático no muestra anclaje, eje y límites';
+    const an = priHandles.find((h) => h.kind === 'anchor');
+    mp.pointerDown(at(an.x, an.y));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'anchor') return 'el anclaje del prismático no se agarró';
+    mp.pointerMove(at(an.x + 0.2, an.y + 0.1));
+    mp.pointerUp();
+    if (!near(pri.anchorX, 16.7) || !near(pri.anchorY, 10.6)) return `el anclaje del prismático no se arrastró: ${pri.anchorX},${pri.anchorY}`;
+    const dragAn = mp._gizmoHandles().find((h) => h.kind === 'anchor');
+    mp.pointerDown(at(dragAn.x, dragAn.y));
+    mp.pointerMove(at(dragAn.x + (16.3 - pri.anchorX), dragAn.y + (10.3 - pri.anchorY)));
+    mp.pointerUp();
+    if (!near(pri.anchorX, 16.3, 0.01) || !near(pri.anchorY, 10.3, 0.01)) return `el anclaje del prismático no volvió: ${pri.anchorX},${pri.anchorY}`;
+    mp.pointerDown(at(pri.anchorX + pri.axisX * 0.9, pri.anchorY + pri.axisY * 0.9));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'axis') return 'el tirador del eje no se agarró';
+    mp.pointerMove(at(pri.anchorX + 0.6, pri.anchorY + 0.8));
+    mp.pointerUp();
+    if (!near(pri.axisX, 0.6, 0.01) || !near(pri.axisY, 0.8, 0.01)) return `el eje no siguió al tirador: ${pri.axisX},${pri.axisY}`;
+    mp.pointerDown(at(pri.anchorX + pri.axisX * 0.9, pri.anchorY + pri.axisY * 0.9));
+    mp.pointerMove(at(pri.anchorX + 0.9, pri.anchorY));
+    mp.pointerUp();
+    if (!near(pri.axisX, 1) || !near(pri.axisY, 0, 0.02)) return `el eje no volvió a (1,0): ${pri.axisX},${pri.axisY}`;
+    mp.pointerDown(at(pri.anchorX + pri.maxDistance, pri.anchorY));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'limitMax') return 'el tirador del límite máximo prismático no se agarró';
+    mp.pointerMove(at(pri.anchorX + 1.5, pri.anchorY));
+    mp.pointerUp();
+    if (!near(pri.maxDistance, 1.5, 0.02)) return `el límite máximo prismático no siguió al tirador: ${pri.maxDistance}`;
+    mp.pointerDown(at(pri.anchorX, pri.anchorY));
+    if (!mp.gizmoDrag || mp.gizmoDrag.handle.kind !== 'limitMin') return 'el tirador del límite mínimo prismático no se agarró';
+    mp.pointerMove(at(pri.anchorX + 0.4, pri.anchorY));
+    mp.pointerUp();
+    if (!near(pri.minDistance, 0.4, 0.02)) return `el límite mínimo prismático no siguió al tirador: ${pri.minDistance}`;
+    mp.applyProp('motorSpeed', 2);
+    mp.applyProp('motorForce', 90);
+    mp.applyProp('minDistance', -1);
+    mp.applyProp('maxDistance', 20);
+    if (!near(pri.motorSpeed, 2) || !near(pri.motorForce, 90)) return 'el panel no cambió motor del prismático';
+    if (!near(pri.minDistance, -1) || !near(pri.maxDistance, 16)) return `el panel no limitó los límites prismáticos: ${pri.minDistance}..${pri.maxDistance}`;
+
+    // --- Joint distancia: tirador de longitud de reposo y panel ---
+    mp._createJoint('distance', bt('campfire', gateA, 16, 10), bt('door', gateB, 18, 10));
+    const dis = mp.joints[mp.joints.length - 1];
+    if (!dis || dis.type !== 'distance' || mp.selected.id !== dis.id) return 'el joint distancia no quedó seleccionado';
+    const disSpecs = mp.propSpecs().map((s) => s.prop);
+    for (const need of ['restLength', 'stiffness', 'damping', 'impulse', 'enabled']) {
+      if (!disSpecs.includes(need)) return `el panel del distance no muestra ${need}`;
+    }
+    const gwd = mp._jointWorld(dis);
+    const dxd = gwd.b.x - gwd.a.x, dyd = gwd.b.y - gwd.a.y;
+    const lenD = Math.hypot(dxd, dyd) || 1;
+    const lh = mp._gizmoHandles().find((h) => h.kind === 'length');
+    if (!lh || !near(lh.x, gwd.a.x + (dxd / lenD) * dis.restLength) || !near(lh.y, gwd.a.y + (dyd / lenD) * dis.restLength)) return 'el tirador de longitud no está a la longitud de reposo';
+    mp.pointerDown(at(lh.x, lh.y));
+    mp.pointerMove(at(gwd.a.x + (dxd / lenD) * 1.5, gwd.a.y + (dyd / lenD) * 1.5));
+    mp.pointerUp();
+    if (!near(dis.restLength, 1.5, 0.02)) return `la longitud de reposo no siguió al tirador: ${dis.restLength}`;
+    mp.applyProp('restLength', 99);
+    mp.applyProp('stiffness', 500);
+    mp.applyProp('damping', -5);
+    mp.applyProp('impulse', 50);
+    if (!near(dis.restLength, 24) || !near(dis.stiffness, 200) || !near(dis.damping, 0) || !near(dis.impulse, 20)) return `el panel no limitó los valores del distance: ${dis.restLength}, ${dis.stiffness}, ${dis.damping}, ${dis.impulse}`;
+
+    // Los cambios se ven al momento en las definiciones y se guardan en el proyecto.
+    const saved = mp.getState();
+    if (saved.colliders.length !== 3 || saved.joints.length !== 3) return 'getState perdió definiciones tras editar';
+    const lastPoly = saved.colliders.find((c) => c.id === poly.id);
+    if (!lastPoly || lastPoly.points.length !== 3) return 'los vértices editados no se guardaron en el proyecto';
+    const lastBox = saved.colliders.find((c) => c.id === box.id);
+    if (!lastBox || !near(lastBox.w, 2) || !near(lastBox.angle, Math.PI / 2)) return 'la caja editada no se guardó en el proyecto';
+    const lastRev = saved.joints.find((j) => j.id === rev.id);
+    if (!lastRev || !near(lastRev.motorSpeed, 2.5) || !near(lastRev.damping, 6) || !near(lastRev.maxAngle, Math.PI / 6, 0.001)) return 'los cambios del revolute no se guardaron en el proyecto';
+    const lastPri = saved.joints.find((j) => j.id === pri.id);
+    if (!lastPri || !near(lastPri.minDistance, -1) || !near(lastPri.maxDistance, 16) || !near(lastPri.motorForce, 90)) return 'los cambios del prismático no se guardaron en el proyecto';
+    const lastDis = saved.joints.find((j) => j.id === dis.id);
+    if (!lastDis || !near(lastDis.restLength, 24) || !near(lastDis.stiffness, 200) || !near(lastDis.impulse, 20)) return 'los cambios del distance no se guardaron en el proyecto';
+    return true;
+  });
+
   test('inicio: pantalla amigable con botones grandes para todo el motor', () => {
     const calls = [];
     const hub = new HomeHub({

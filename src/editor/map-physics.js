@@ -39,6 +39,10 @@ export class MapPhysics {
     this.pendingJoint = null;
     this.dragging = false;
     this.hoverWorld = null;
+    this.gizmoDrag = null;
+    this.selectedVertex = -1;
+    this._gizmoCaptured = false;
+    this._gizmoPointerId = undefined;
     this.testing = false;
     this.testJoints = [];
     this.testPoses = new Map();
@@ -73,8 +77,8 @@ export class MapPhysics {
     if (this.overlay) this.overlay.style.display = 'none';
   }
 
-  _changed(label) {
-    if (typeof this.onChange === 'function') this.onChange(label);
+  _changed(label, coalesceKey = '') {
+    if (typeof this.onChange === 'function') this.onChange(label, coalesceKey);
     this.onUI?.();
   }
 
@@ -92,6 +96,8 @@ export class MapPhysics {
     this.pendingJoint = null;
     this.dragging = false;
     this.hoverWorld = null;
+    this.gizmoDrag = null;
+    this.selectedVertex = -1;
     this._stopTest();
     this.onUI?.();
   }
@@ -103,6 +109,9 @@ export class MapPhysics {
     this.draft = null;
     this.dragging = false;
     this.pendingJoint = null;
+    this.selected = null;
+    this.selectedVertex = -1;
+    this.gizmoDrag = null;
     if (this.testing) this._stopTest();
     this.onUI?.();
   }
@@ -117,6 +126,7 @@ export class MapPhysics {
     this.dragging = false;
     this.draft = null;
     this.pendingJoint = null;
+    this.gizmoDrag = null;
     this.hoverWorld = null;
     if (this.testing) this._stopTest();
     this._hideOverlay();
@@ -143,7 +153,7 @@ export class MapPhysics {
       distance: this.pendingJoint
         ? `Distancia: cuerpo A «${this.pendingJoint.label}» (${this.pendingJoint.tx},${this.pendingJoint.ty}). Toca el cuerpo B.`
         : 'Distancia: toca el primer cuerpo A sobre una entidad o edificio.',
-      select: 'Seleccionar: toca un collider o joint del viewport.',
+      select: 'Seleccionar: toca un collider o joint y arrastra sus tiradores (radio, esquinas, vértices, anclaje, eje o límites).',
       erase: 'Borrar: toca un collider o joint del viewport.',
     };
     let out = hints[this.tool] || total;
@@ -353,6 +363,7 @@ export class MapPhysics {
     }
     this.colliders.push(col);
     this.selected = { kind: 'collider', id: col.id };
+    this.selectedVertex = -1;
     this.onToast(`${col.name} añadido sobre ${target.label} (${target.tx},${target.ty}).`);
     this._changed(`Añadir collider ${shape}`);
     return col;
@@ -398,6 +409,7 @@ export class MapPhysics {
     }
     this.joints.push(joint);
     this.selected = { kind: 'joint', id: joint.id };
+    this.selectedVertex = -1;
     const label = type === 'revolute' ? 'revolute' : type === 'prismatic' ? 'prismático' : 'distancia';
     this.onToast(`${joint.name} (${label}) entre ${na.label} y ${nb.label}.`);
     this._changed(`Añadir joint ${type}`);
@@ -420,7 +432,11 @@ export class MapPhysics {
     const idx = this.colliders.findIndex((c) => c.id === id);
     if (idx < 0) return false;
     const [removed] = this.colliders.splice(idx, 1);
-    if (this.selected && this.selected.kind === 'collider' && this.selected.id === id) this.selected = null;
+    if (this.selected && this.selected.kind === 'collider' && this.selected.id === id) {
+      this.selected = null;
+      this.selectedVertex = -1;
+      this.gizmoDrag = null;
+    }
     if (this.testing) this._stopTest();
     this.onToast(`Collider eliminado: ${removed.name}.`);
     this._changed('Borrar collider');
@@ -431,7 +447,11 @@ export class MapPhysics {
     const idx = this.joints.findIndex((j) => j.id === id);
     if (idx < 0) return false;
     const [removed] = this.joints.splice(idx, 1);
-    if (this.selected && this.selected.kind === 'joint' && this.selected.id === id) this.selected = null;
+    if (this.selected && this.selected.kind === 'joint' && this.selected.id === id) {
+      this.selected = null;
+      this.selectedVertex = -1;
+      this.gizmoDrag = null;
+    }
     if (this.testing) this._stopTest();
     this.onToast(`Joint eliminado: ${removed.name}.`);
     this._changed('Borrar joint');
@@ -455,6 +475,8 @@ export class MapPhysics {
     this.colliders = [];
     this.joints = [];
     this.selected = null;
+    this.selectedVertex = -1;
+    this.gizmoDrag = null;
     this.draft = null;
     this.dragging = false;
     this.pendingJoint = null;
@@ -623,6 +645,448 @@ export class MapPhysics {
     }
   }
 
+  // ---------- Edición fina: gizmos y panel de propiedades ----------
+  selectedItem() {
+    if (!this.selected) return null;
+    return this.selected.kind === 'collider'
+      ? this.colliders.find((c) => c.id === this.selected.id) || null
+      : this.joints.find((j) => j.id === this.selected.id) || null;
+  }
+
+  // Tiradores del elemento seleccionado (posiciones en tiles del mundo).
+  _gizmoHandles() {
+    const sel = this.selected;
+    if (!sel) return [];
+    const out = [];
+    if (sel.kind === 'collider') {
+      const col = this.colliders.find((c) => c.id === sel.id);
+      if (!col) return out;
+      const pose = this._colliderPose(col);
+      const geom = this._colliderWorld(col, pose);
+      if (col.shape === 'circle') {
+        out.push({ kind: 'radius', x: geom.cx + col.radius, y: geom.cy });
+      } else if (col.shape === 'box') {
+        const hw = col.w / 2, hh = col.h / 2;
+        const angle = (Number(col.angle) || 0) + (pose.delta || 0);
+        const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+        for (let i = 0; i < corners.length; i++) {
+          const r = rotate(corners[i][0] * hw, corners[i][1] * hh, angle);
+          out.push({ kind: 'corner', index: i, x: geom.cx + r.x, y: geom.cy + r.y });
+        }
+      } else {
+        const pts = geom.points || [];
+        const n = pts.length;
+        for (let i = 0; i < n; i++) out.push({ kind: 'vertex', index: i, x: pts[i].x, y: pts[i].y });
+        if (n >= 3 && n < MAP_PHYSICS_LIMIT.points) {
+          for (let i = 0; i < n; i++) {
+            const a = pts[i], b = pts[(i + 1) % n];
+            out.push({ kind: 'midpoint', index: i, x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+          }
+        }
+      }
+      return out;
+    }
+    const joint = this.joints.find((j) => j.id === sel.id);
+    if (!joint) return out;
+    const gw = this._jointWorld(joint);
+    if (joint.type === 'revolute') {
+      const r = Math.max(0.25, gw.radius || 0.25);
+      out.push({ kind: 'anchor', x: gw.pivot.x, y: gw.pivot.y });
+      out.push({ kind: 'limitMin', x: gw.pivot.x + Math.cos(gw.minAngle) * r, y: gw.pivot.y + Math.sin(gw.minAngle) * r });
+      out.push({ kind: 'limitMax', x: gw.pivot.x + Math.cos(gw.maxAngle) * r, y: gw.pivot.y + Math.sin(gw.maxAngle) * r });
+    } else if (joint.type === 'prismatic') {
+      // El anclaje se dibuja al lado del eje para no tapar el tirador del límite.
+      const perp = { x: -gw.axis.y, y: gw.axis.x };
+      out.push({ kind: 'anchor', x: gw.anchor.x + perp.x * 0.42, y: gw.anchor.y + perp.y * 0.42 });
+      out.push({ kind: 'axis', x: gw.anchor.x + gw.axis.x * 0.9, y: gw.anchor.y + gw.axis.y * 0.9 });
+      out.push({ kind: 'limitMin', x: gw.start.x, y: gw.start.y });
+      out.push({ kind: 'limitMax', x: gw.end.x, y: gw.end.y });
+    } else {
+      const dx = gw.b.x - gw.a.x, dy = gw.b.y - gw.a.y;
+      const len = Math.hypot(dx, dy) || 1;
+      out.push({ kind: 'length', x: gw.a.x + (dx / len) * joint.restLength, y: gw.a.y + (dy / len) * joint.restLength });
+    }
+    return out;
+  }
+
+  _handleAt(world) {
+    if (!this.selected || this.testing || !world) return null;
+    const renderer = this.engine?.renderer;
+    if (!renderer || typeof renderer.worldToScreen !== 'function') return null;
+    const p = renderer.worldToScreen(world.x, world.y);
+    let best = null, bestD = 18 * 18;
+    for (const h of this._gizmoHandles()) {
+      const s = renderer.worldToScreen(h.x, h.y);
+      const dx = s.x - p.x, dy = s.y - p.y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestD) { bestD = d2; best = h; }
+    }
+    return best;
+  }
+
+  _gizmoStart(handle, world, e) {
+    const item = this.selectedItem();
+    if (!item) return;
+    this.gizmoDrag = { handle, item, start: { x: world.x, y: world.y } };
+    this._gizmoCaptured = false;
+    this._gizmoPointerId = e && e.pointerId !== undefined ? e.pointerId : undefined;
+    const canvas = this.engine?.canvas;
+    if (canvas?.setPointerCapture && this._gizmoPointerId !== undefined) {
+      try { canvas.setPointerCapture(this._gizmoPointerId); this._gizmoCaptured = true; } catch (err) { this._gizmoCaptured = false; }
+    }
+    this.onUI?.();
+  }
+
+  _endGizmo() {
+    this.gizmoDrag = null;
+    const canvas = this.engine?.canvas;
+    if (this._gizmoCaptured && canvas?.releasePointerCapture && this._gizmoPointerId !== undefined) {
+      try { canvas.releasePointerCapture(this._gizmoPointerId); } catch (err) { /* ignorar */ }
+    }
+    this._gizmoCaptured = false;
+    this._gizmoPointerId = undefined;
+  }
+
+  _addVertexAtEdge(col, edgeIndex) {
+    const pts = col.points || [];
+    if (pts.length >= MAP_PHYSICS_LIMIT.points) {
+      this.onToast('Máximo 12 vértices por polígono.');
+      return -1;
+    }
+    const a = pts[edgeIndex], b = pts[(edgeIndex + 1) % pts.length];
+    if (!a || !b) return -1;
+    pts.splice(edgeIndex + 1, 0, [round3((a[0] + b[0]) / 2), round3((a[1] + b[1]) / 2)]);
+    return edgeIndex + 1;
+  }
+
+  _activateHandle(handle, world, e) {
+    const col = this.selected?.kind === 'collider' ? this.selectedItem() : null;
+    if (handle.kind === 'midpoint' && col && col.shape === 'polygon') {
+      const idx = this._addVertexAtEdge(col, handle.index);
+      if (idx < 0) return false;
+      this.selectedVertex = idx;
+      this.onToast('Vértice añadido: arrástralo para colocarlo.');
+      this._changed('Collider: añadir vértice', `phy:${col.id}`);
+      this._gizmoStart({ kind: 'vertex', index: idx }, world, e);
+      return true;
+    }
+    this.selectedVertex = handle.kind === 'vertex' ? handle.index : -1;
+    this._gizmoStart(handle, world, e);
+    this.onUI?.();
+    return true;
+  }
+
+  _gizmoMove(world) {
+    const drag = this.gizmoDrag;
+    if (!drag || !world) return;
+    const sel = this.selected;
+    const item = drag.item;
+    const h = drag.handle;
+    if (!sel || !item) return;
+    if (sel.kind === 'collider') {
+      const col = item;
+      if (!this.colliders.includes(col)) return;
+      const tp = this._drawPose(col.target);
+      const toLocal = (x, y) => rotate(x - tp.x, y - tp.y, -(tp.delta || 0));
+      if (h.kind === 'radius') {
+        const pose = this._colliderPose(col);
+        const r = Math.hypot(world.x - pose.x, world.y - pose.y);
+        col.radius = round3(Math.max(0.1, Math.min(8, r)));
+        this._changed('Editar collider: radio', `phy:${col.id}:radius`);
+      } else if (h.kind === 'corner') {
+        const sx = h.index === 0 || h.index === 3 ? -1 : 1;
+        const sy = h.index === 0 || h.index === 1 ? -1 : 1;
+        const local = toLocal(world.x, world.y);
+        const c = rotate(local.x - col.ox, local.y - col.oy, -(Number(col.angle) || 0));
+        const ox0 = -sx * (col.w / 2), oy0 = -sy * (col.h / 2);
+        let qx = c.x, qy = c.y;
+        // La esquina arrastrada no cruza la opuesta y respeta el máximo de 16 tiles.
+        if ((qx - ox0) * sx < 0.1) qx = ox0 + sx * 0.1;
+        if ((qy - oy0) * sy < 0.1) qy = oy0 + sy * 0.1;
+        if ((qx - ox0) * sx > 16) qx = ox0 + sx * 16;
+        if ((qy - oy0) * sy > 16) qy = oy0 + sy * 16;
+        const wNew = (qx - ox0) * sx, hNew = (qy - oy0) * sy;
+        const cLocal = rotate((qx + ox0) / 2, (qy + oy0) / 2, Number(col.angle) || 0);
+        col.ox = round3(Math.max(-16, Math.min(16, col.ox + cLocal.x)));
+        col.oy = round3(Math.max(-16, Math.min(16, col.oy + cLocal.y)));
+        col.w = round3(wNew);
+        col.h = round3(hNew);
+        this._changed('Editar collider: tamaño', `phy:${col.id}:box`);
+      } else if (h.kind === 'vertex') {
+        const pts = col.points || [];
+        if (!pts[h.index]) return;
+        const p = toLocal(world.x, world.y);
+        pts[h.index] = [round3(Math.max(-16, Math.min(16, p.x))), round3(Math.max(-16, Math.min(16, p.y)))];
+        this._changed('Editar collider: vértice', `phy:${col.id}:vertex:${h.index}`);
+      }
+      return;
+    }
+    const joint = item;
+    if (!this.joints.includes(joint)) return;
+    if (h.kind === 'anchor') {
+      if (!drag.anchor) drag.anchor = { x: joint.anchorX, y: joint.anchorY };
+      joint.anchorX = round3(Math.max(-9999, Math.min(9999, drag.anchor.x + (world.x - drag.start.x))));
+      joint.anchorY = round3(Math.max(-9999, Math.min(9999, drag.anchor.y + (world.y - drag.start.y))));
+      this._changed('Editar joint: anclaje', `phy:${joint.id}:anchor`);
+    } else if (h.kind === 'axis' && joint.type === 'prismatic') {
+      const dx = world.x - joint.anchorX, dy = world.y - joint.anchorY;
+      const len = Math.hypot(dx, dy);
+      if (len < 0.05) return;
+      joint.axisX = round3(dx / len);
+      joint.axisY = round3(dy / len);
+      this._changed('Editar joint: eje', `phy:${joint.id}:axis`);
+    } else if (h.kind === 'limitMin' || h.kind === 'limitMax') {
+      if (joint.type === 'revolute') {
+        const gw = this._jointWorld(joint);
+        const ang = Math.atan2(world.y - gw.pivot.y, world.x - gw.pivot.x) - gw.restAngle;
+        const rel = Math.atan2(Math.sin(ang), Math.cos(ang));
+        if (h.kind === 'limitMin') joint.minAngle = round3(Math.max(-Math.PI, Math.min(0, rel)));
+        else joint.maxAngle = round3(Math.min(Math.PI, Math.max(0, rel)));
+      } else if (joint.type === 'prismatic') {
+        const ax = Number(joint.axisX) || 0, ay = Number(joint.axisY) || 0;
+        const al = Math.hypot(ax, ay) || 1;
+        const proj = (world.x - joint.anchorX) * (ax / al) + (world.y - joint.anchorY) * (ay / al);
+        if (h.kind === 'limitMin') joint.minDistance = round3(Math.max(-16, Math.min(joint.maxDistance - 0.1, proj)));
+        else joint.maxDistance = round3(Math.max(joint.minDistance + 0.1, Math.min(16, proj)));
+      } else return;
+      this._changed('Editar joint: límites', `phy:${joint.id}:limits`);
+    } else if (h.kind === 'length' && joint.type === 'distance') {
+      const gw = this._jointWorld(joint);
+      const d = Math.hypot(world.x - gw.a.x, world.y - gw.a.y);
+      joint.restLength = round3(Math.max(0.1, Math.min(24, d)));
+      this._changed('Editar joint: longitud', `phy:${joint.id}:length`);
+    }
+  }
+
+  // Borra el vértice seleccionado del polígono (necesita al menos 3 vértices).
+  deleteSelectedVertex() {
+    const col = this.selected?.kind === 'collider' ? this.selectedItem() : null;
+    if (!col || col.shape !== 'polygon') return false;
+    const pts = col.points || [];
+    if (this.selectedVertex < 0 || this.selectedVertex >= pts.length) {
+      this.onToast('Toca un vértice del polígono para seleccionarlo.');
+      return false;
+    }
+    if (pts.length <= 3) {
+      this.onToast('El polígono necesita al menos 3 vértices.');
+      return false;
+    }
+    pts.splice(this.selectedVertex, 1);
+    this.selectedVertex = -1;
+    this.onToast('Vértice borrado.');
+    this._changed('Collider: borrar vértice', `phy:${col.id}`);
+    return true;
+  }
+
+  _renderGizmos(ctx, toS) {
+    if (!this.selected || this.tool === 'off' || this.tool === 'erase' || this.testing) return;
+    const sel = this.selected;
+    const item = this.selectedItem();
+    if (!item) return;
+    const handles = this._gizmoHandles();
+    if (!handles.length) return;
+    const active = this.gizmoDrag ? this.gizmoDrag.handle : null;
+    const isActive = (h) => !!active && active.kind === h.kind && (active.index === undefined || active.index === h.index);
+    ctx.save();
+    if (sel.kind === 'collider') {
+      const col = item;
+      if (col.shape === 'circle') {
+        const pose = this._colliderPose(col);
+        const c = toS(pose.x, pose.y);
+        for (const h of handles) {
+          if (h.kind !== 'radius') continue;
+          const s = toS(h.x, h.y);
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = 'rgba(255,210,125,.55)';
+          ctx.lineWidth = 1.3;
+          ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+          ctx.setLineDash([]);
+          this._drawHandle(ctx, s, 'circle', '#ffd27d', isActive(h));
+        }
+      } else if (col.shape === 'box') {
+        for (const h of handles) if (h.kind === 'corner') this._drawHandle(ctx, toS(h.x, h.y), 'square', '#ffd27d', isActive(h));
+      } else {
+        for (const h of handles) {
+          const s = toS(h.x, h.y);
+          if (h.kind === 'vertex') this._drawHandle(ctx, s, 'square', '#ffd27d', h.index === this.selectedVertex || isActive(h));
+          else if (h.kind === 'midpoint') this._drawHandle(ctx, s, 'plus', 'rgba(143,229,191,.9)', isActive(h));
+        }
+      }
+    } else {
+      const joint = item;
+      const gw = this._jointWorld(joint);
+      const find = (kind) => handles.find((h) => h.kind === kind) || null;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.3;
+      if (joint.type === 'revolute') {
+        const pv = toS(gw.pivot.x, gw.pivot.y);
+        ctx.strokeStyle = 'rgba(143,229,191,.5)';
+        for (const kind of ['limitMin', 'limitMax']) {
+          const h = find(kind);
+          if (!h) continue;
+          const s = toS(h.x, h.y);
+          ctx.beginPath(); ctx.moveTo(pv.x, pv.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        for (const h of handles) {
+          const s = toS(h.x, h.y);
+          if (h.kind === 'anchor') this._drawHandle(ctx, s, 'diamond', '#ffd27d', isActive(h));
+          else if (h.kind === 'limitMin' || h.kind === 'limitMax') this._drawHandle(ctx, s, 'square', '#8fe5bf', isActive(h));
+        }
+      } else if (joint.type === 'prismatic') {
+        const an = toS(gw.anchor.x, gw.anchor.y);
+        ctx.strokeStyle = 'rgba(127,200,248,.55)';
+        for (const kind of ['axis', 'limitMin', 'limitMax']) {
+          const h = find(kind);
+          if (!h) continue;
+          const s = toS(h.x, h.y);
+          ctx.beginPath(); ctx.moveTo(an.x, an.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+        }
+        ctx.setLineDash([]);
+        for (const h of handles) {
+          const s = toS(h.x, h.y);
+          if (h.kind === 'anchor') this._drawHandle(ctx, s, 'diamond', '#ffd27d', isActive(h));
+          else if (h.kind === 'axis') this._drawHandle(ctx, s, 'circle', '#7fc8f8', isActive(h));
+          else if (h.kind === 'limitMin' || h.kind === 'limitMax') this._drawHandle(ctx, s, 'square', '#8fe5bf', isActive(h));
+        }
+      } else {
+        const a = toS(gw.a.x, gw.a.y);
+        for (const h of handles) {
+          if (h.kind !== 'length') continue;
+          const s = toS(h.x, h.y);
+          ctx.strokeStyle = 'rgba(143,229,191,.5)';
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+          this._drawHandle(ctx, s, 'circle', '#8fe5bf', isActive(h));
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawHandle(ctx, s, shape, color, filled = false) {
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = color;
+    ctx.fillStyle = filled ? color : 'rgba(8, 26, 21, .92)';
+    if (shape === 'square') {
+      ctx.beginPath(); ctx.rect(s.x - 7, s.y - 7, 14, 14); ctx.fill(); ctx.stroke();
+    } else if (shape === 'diamond') {
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - 8); ctx.lineTo(s.x + 8, s.y); ctx.lineTo(s.x, s.y + 8); ctx.lineTo(s.x - 8, s.y);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+    } else if (shape === 'plus') {
+      ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(s.x - 3.5, s.y); ctx.lineTo(s.x + 3.5, s.y);
+      ctx.moveTo(s.x, s.y - 3.5); ctx.lineTo(s.x, s.y + 3.5);
+      ctx.stroke();
+    } else {
+      ctx.beginPath(); ctx.arc(s.x, s.y, 7.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ---------- Panel de propiedades ----------
+  propSpecs() {
+    const item = this.selectedItem();
+    const sel = this.selected;
+    if (!item || !sel) return [];
+    const out = [];
+    const add = (prop, label, min, max, step, kind = 'num') => out.push({ prop, label, min, max, step, kind });
+    if (sel.kind === 'collider') {
+      if (item.shape === 'circle') add('radius', 'Radio', 0.1, 8, 0.05);
+      else if (item.shape === 'box') {
+        add('w', 'Ancho', 0.1, 16, 0.05);
+        add('h', 'Alto', 0.1, 16, 0.05);
+        add('angle', 'Ángulo (°)', -360, 360, 5, 'deg');
+      } else add('angle', 'Ángulo (°)', -360, 360, 5, 'deg');
+      add('enabled', 'Activado', 0, 1, 1, 'check');
+      return out;
+    }
+    if (item.type === 'revolute') {
+      add('minAngle', 'Límite mín (°)', -180, 0, 5, 'deg');
+      add('maxAngle', 'Límite máx (°)', 0, 180, 5, 'deg');
+      add('motorSpeed', 'Velocidad motor', 0.2, 6, 0.1);
+      add('motorTorque', 'Fuerza motor', 0, 200, 5);
+      add('damping', 'Amortiguación', 0, 30, 0.5);
+    } else if (item.type === 'prismatic') {
+      add('minDistance', 'Límite mín', -16, 16, 0.1);
+      add('maxDistance', 'Límite máx', -16, 16, 0.1);
+      add('motorSpeed', 'Velocidad motor', 0.1, 6, 0.1);
+      add('motorForce', 'Fuerza motor', 0, 300, 5);
+      add('damping', 'Amortiguación', 0, 30, 0.5);
+    } else {
+      add('restLength', 'Longitud reposo', 0.1, 24, 0.1);
+      add('stiffness', 'Rigidez', 1, 200, 1);
+      add('damping', 'Amortiguación', 0, 30, 0.5);
+      add('impulse', 'Impulso', 0.5, 20, 0.5);
+    }
+    add('enabled', 'Activado', 0, 1, 1, 'check');
+    return out;
+  }
+
+  // Valor que muestra el panel para una propiedad (ángulos en grados).
+  propDisplay(prop) {
+    const item = this.selectedItem();
+    if (!item) return null;
+    if (prop === 'enabled') return item.enabled !== false;
+    const spec = this.propSpecs().find((s) => s.prop === prop);
+    const v = Number(item[prop]);
+    if (!Number.isFinite(v)) return null;
+    if (spec && spec.kind === 'deg') return Math.round((v * 180) / Math.PI);
+    return Number(v.toFixed(3));
+  }
+
+  // Cambia una propiedad del elemento seleccionado con los mismos límites que
+  // la normalización. Devuelve true si el valor cambió (overlay, proyecto e
+  // historial se actualizan al instante con _changed).
+  applyProp(prop, value) {
+    const item = this.selectedItem();
+    const sel = this.selected;
+    if (!item || !sel) return false;
+    const key = `phy:${item.id}:${prop}`;
+    if (prop === 'enabled') {
+      const v = !!value;
+      if ((item.enabled !== false) === v) return false;
+      item.enabled = v;
+      this._changed(`Editar ${sel.kind === 'collider' ? 'collider' : 'joint'}: activado`, key);
+      return true;
+    }
+    const spec = this.propSpecs().find((s) => s.prop === prop);
+    if (!spec) return false;
+    let v = Number(value);
+    if (!Number.isFinite(v)) return false;
+    if (spec.kind === 'deg') v = (v * Math.PI) / 180;
+    const name = spec.label.replace(/\s*\(°\)$/, '').toLowerCase();
+    if (sel.kind === 'collider') {
+      const col = item;
+      if (prop === 'radius') v = Math.max(0.1, Math.min(8, v));
+      else if (prop === 'w' || prop === 'h') v = Math.max(0.1, Math.min(16, v));
+      else if (prop === 'angle') v = Math.max(-Math.PI * 2, Math.min(Math.PI * 2, v));
+      const nv = round3(v);
+      if (Number(col[prop]) === nv) return false;
+      col[prop] = nv;
+      this._changed(`Editar collider: ${name}`, key);
+      return true;
+    }
+    const j = item;
+    if (prop === 'minAngle') v = Math.max(-Math.PI, Math.min(0, v));
+    else if (prop === 'maxAngle') v = Math.max(0, Math.min(Math.PI, v));
+    else if (prop === 'minDistance') v = Math.max(-16, Math.min(j.maxDistance - 0.1, v));
+    else if (prop === 'maxDistance') v = Math.max(j.minDistance + 0.1, Math.min(16, v));
+    else if (prop === 'motorSpeed' || prop === 'motorTorque' || prop === 'motorForce') v = Math.max(spec.min, Math.min(spec.max, v));
+    else if (prop === 'damping') v = Math.max(0, Math.min(30, v));
+    else if (prop === 'stiffness') v = Math.max(1, Math.min(200, v));
+    else if (prop === 'impulse') v = Math.max(0.5, Math.min(20, v));
+    else if (prop === 'restLength') v = Math.max(0.1, Math.min(24, v));
+    const nv = round3(v);
+    if (Number(j[prop]) === nv) return false;
+    j[prop] = nv;
+    this._changed(`Editar joint: ${name}`, key);
+    return true;
+  }
+
   // ---------- Puntero sobre el viewport ----------
   _worldPoint(e) {
     const engine = this.engine;
@@ -682,9 +1146,15 @@ export class MapPhysics {
     const w = this._worldPoint(e);
     if (!w) return;
     this.hoverWorld = w;
+    // Los tiradores del elemento seleccionado tienen prioridad sobre el pincel.
+    if (!this.testing && this.tool !== 'erase') {
+      const handle = this._handleAt(w);
+      if (handle && this._activateHandle(handle, w, e)) return;
+    }
     if (this.tool === 'select') {
       const hit = this._pickAt(w);
       this.selected = hit || null;
+      this.selectedVertex = -1;
       if (hit) {
         const name = hit.kind === 'collider'
           ? this.colliders.find((c) => c.id === hit.id)?.name
@@ -773,6 +1243,7 @@ export class MapPhysics {
     const w = this._worldPoint(e);
     if (!w) return;
     this.hoverWorld = w;
+    if (this.gizmoDrag) { this._gizmoMove(w); return; }
     if (this.dragging && this.draft && (this.draft.shape === 'circle' || this.draft.shape === 'box')) {
       const t = this.draft.target;
       this.draft.ex = Math.max(-16, Math.min(16, w.x - (t.tx + 0.5)));
@@ -787,6 +1258,11 @@ export class MapPhysics {
   }
 
   pointerUp() {
+    if (this.gizmoDrag) {
+      this._endGizmo();
+      this.onUI?.();
+      return;
+    }
     if (!this.dragging || !this.draft) return;
     const d = this.draft;
     this.dragging = false;
@@ -816,6 +1292,10 @@ export class MapPhysics {
   pointerLeave() {
     this.hoverWorld = null;
     if (this.dragging) this.pointerUp();
+    if (this.gizmoDrag && !this._gizmoCaptured) {
+      this._endGizmo();
+      this.onUI?.();
+    }
   }
 
   closePolygon() {
@@ -1001,6 +1481,9 @@ export class MapPhysics {
         ctx.fillText(joint.name, b.x + 9, b.y - 9 - labelRow * 11);
       }
     }
+
+    // Tiradores del elemento seleccionado (edición fina con gizmos).
+    this._renderGizmos(ctx, toS);
 
     // Borrador en curso
     if (this.draft) {

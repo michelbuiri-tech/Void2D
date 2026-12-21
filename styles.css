@@ -1049,3 +1049,9 @@ input[type="range"] { height: 28px; }
   .studio-body:not(.show-graph) .studio-left .studio-dock-head,
   .studio-body:not(.show-graph) .studio-left .studio-graph-tools { display: none; }
 }
+
+/* Panel de propiedades de colliders y joints (edición fina con gizmos) */
+.editor-section .phy-props { margin: 10px 0 0; padding: 10px 11px; border-style: dashed; border-color: rgba(158, 189, 173, 0.24); background: #0f1612; }
+.phy-props h3 { margin-bottom: 6px; }
+.phy-props .field-row { margin: 6px 0; }
+.phy-props input[type="checkbox"] { justify-self: start; }

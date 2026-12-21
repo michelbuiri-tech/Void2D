@@ -399,7 +399,7 @@ export class Studio {
       this._recordHistory(`Mapa: ${names[tool] || tool}`, 'mapa', `mapa:${tool}`);
     };
     e.onMapRulesEdit = (label, key) => this._recordHistory(`Mapa: ${label || 'reglas'}`, 'mapa', `mapa:${key || label || 'reglas'}`);
-    e.onMapPhysicsEdit = (label) => this._recordHistory(`Mapa: ${label || 'colliders y joints'}`, 'mapa');
+    e.onMapPhysicsEdit = (label, key) => this._recordHistory(`Mapa: ${label || 'colliders y joints'}`, 'mapa', key ? `mapa:${key}` : '');
     e.onDataEdit = (label) => this._recordHistory(`Datos: ${label || 'aplicar'}`, 'datos');
     e.onUiEdit = (label) => {
       const text = label || 'cambios';
