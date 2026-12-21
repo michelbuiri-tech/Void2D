@@ -1,0 +1,195 @@
+// Cliente multijugador de Probon: WebSocket autoritativo, interés espacial,
+// protocolo versionado y predicción/reconciliación del jugador local.
+import { FP } from '../core/fixed.js';
+
+export const PROTOCOL_VERSION = 1;
+const DIR_NAMES = ['down', 'left', 'right', 'up'];
+
+export class NetClient {
+  constructor(options = {}) {
+    this.game = options.game;
+    this.engine = options.engine;
+    this.onStatus = options.onStatus || (() => {});
+    this.onPeers = options.onPeers || (() => {});
+    this.onLog = options.onLog || (() => {});
+    this.ws = null;
+    this.url = '';
+    this.name = 'Explorador';
+    this.id = 0;
+    this.connected = false;
+    this.seq = 0;
+    this.timer = null;
+    this.remote = new Map();
+    this.lastSnapshot = 0;
+    this.lastPeers = [];
+    this.serverTime = 0;
+  }
+
+  connect(url) {
+    this.disconnect();
+    if (!url) { this.onStatus('URL inválida', 'err'); return; }
+    this.url = url;
+    try {
+      this.ws = new WebSocket(url);
+    } catch (err) {
+      this.onStatus(`No se pudo abrir WebSocket: ${err.message}`, 'err');
+      return;
+    }
+    this.onStatus('Conectando…', 'warn');
+    this.ws.addEventListener('open', () => {
+      this.connected = true;
+      this.onStatus('Conectado, esperando bienvenida…', 'warn');
+      this._send({ t: 'hello', v: PROTOCOL_VERSION, name: this.name });
+      this.timer = setInterval(() => this._sendInput(), 50);
+    });
+    this.ws.addEventListener('message', (ev) => {
+      let msg;
+      try { msg = JSON.parse(String(ev.data)); } catch (err) { return; }
+      this._onMessage(msg);
+    });
+    this.ws.addEventListener('error', () => {
+      this.onStatus('Error de conexión. ¿Está el servidor Probon activo?', 'err');
+    });
+    this.ws.addEventListener('close', () => {
+      this.connected = false;
+      clearInterval(this.timer);
+      this.timer = null;
+      this.id = 0;
+      this._clearRemote();
+      this.onStatus('Desconectado del servidor.', 'warn');
+    });
+  }
+
+  disconnect() {
+    if (this.ws) {
+      try { this.ws.close(); } catch (err) { /* ignorar */ }
+      this.ws = null;
+    }
+    clearInterval(this.timer);
+    this.timer = null;
+    this.connected = false;
+    this.id = 0;
+    this._clearRemote();
+    this.onStatus('Sin conexión', 'warn');
+  }
+
+  _send(obj) {
+    if (!this.ws || this.ws.readyState !== 1) return;
+    try { this.ws.send(JSON.stringify(obj)); } catch (err) { /* se pierde un mensaje */ }
+  }
+
+  _sendInput() {
+    if (!this.connected || !this.ws || !this.game || !this.engine) return;
+    const mv = this.engine.input.moveVector();
+    const t = this.game.ecs.component('transform');
+    const pid = this.game.playerId;
+    const a = this.game.ecs.component('actor');
+    this.seq++;
+    this._send({
+      t: 'input', v: PROTOCOL_VERSION, seq: this.seq,
+      dx: mv.x, dy: mv.y,
+      dir: a ? a.dir[pid] : 0,
+    });
+  }
+
+  _onMessage(msg) {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL_VERSION) {
+      this.onStatus(`Versión de protocolo incompatible: servidor ${msg.v}, cliente ${PROTOCOL_VERSION}`, 'err');
+      return;
+    }
+    if (msg.t === 'welcome') {
+      this.id = msg.id;
+      this.onStatus(`Conectado como jugador ${this.id} · seed ${msg.seed} · protocolo v${msg.v}`, 'ok');
+      if (this.game && Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
+      if (this.game && msg.weather) this.game.weather.kind = msg.weather;
+      return;
+    }
+    if (msg.t === 'snapshot') {
+      this._onSnapshot(msg);
+      return;
+    }
+    if (msg.t === 'error') {
+      this.onStatus(String(msg.message || 'Error del servidor'), 'err');
+    }
+  }
+
+  _onSnapshot(msg) {
+    if (!this.game || !this.engine) return;
+    this.lastSnapshot = performance.now();
+    const players = Array.isArray(msg.players) ? msg.players : [];
+    if (Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
+    if (msg.weather && typeof msg.weather === 'string') {
+      if (this.game.weather.kind !== msg.weather) {
+        this.game.weather.kind = msg.weather;
+        this.game.weather.timer = 40;
+      }
+    }
+    const me = players.find((p) => p.id === this.id);
+    const playerId = this.game.playerId;
+    if (me && playerId && this.game.ecs.alive[playerId]) {
+      const t = this.game.ecs.component('transform');
+      const erx = me.x * FP - t.x[playerId];
+      const ery = me.y * FP - t.y[playerId];
+      const err = Math.hypot(erx, ery);
+      // Predicción local + reconciliación con el servidor autoritativo.
+      if (err > 1.15 * FP) {
+        t.x[playerId] = Math.round(me.x * FP);
+        t.y[playerId] = Math.round(me.y * FP);
+      } else if (err > 0.12 * FP) {
+        t.x[playerId] += Math.round(erx * 0.12);
+        t.y[playerId] += Math.round(ery * 0.12);
+      }
+    }
+    const seen = new Set();
+    for (const p of players) {
+      if (p.id === this.id) continue;
+      seen.add(p.id);
+      this._upsertRemote(p);
+    }
+    for (const id of [...this.remote.keys()]) {
+      if (!seen.has(id)) {
+        const ent = this.remote.get(id);
+        if (ent && this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
+        this.remote.delete(id);
+      }
+    }
+    const list = players.filter((p) => p.id !== this.id).map((p) => ({
+      id: p.id, x: p.x, y: p.y, name: p.name || `Jugador ${p.id}`,
+    }));
+    this.lastPeers = list;
+    this.onPeers(list);
+  }
+
+  _upsertRemote(p) {
+    const game = this.game;
+    if (!game || !game.engine) return;
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
+    let ent = this.remote.get(p.id);
+    const dir = Math.max(0, Math.min(3, p.dir | 0));
+    const frame = `player_${DIR_NAMES[dir]}0`;
+    if (!ent || !game.ecs.alive[ent]) {
+      ent = game.engine.spawnSprite({
+        x: p.x, y: p.y, frame, layer: 1, shadow: 55, outline: 1,
+        tint: 0xbfe6ffff, alpha: 255, unlit: 0,
+      });
+      if (ent) this.remote.set(p.id, ent);
+    } else {
+      const t = game.ecs.component('transform');
+      t.x[ent] = Math.round(p.x * FP);
+      t.y[ent] = Math.round(p.y * FP);
+      const s = game.ecs.component('sprite');
+      if (s) s.frame[ent] = game.engine.atlas.frameId(frame);
+    }
+  }
+
+  _clearRemote() {
+    if (!this.game) return;
+    for (const ent of this.remote.values()) {
+      if (this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
+    }
+    this.remote.clear();
+    this.lastPeers = [];
+    this.onPeers([]);
+  }
+}

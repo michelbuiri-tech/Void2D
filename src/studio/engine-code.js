@@ -1,0 +1,289 @@
+// Código del motor: editor y ejecutor de ProbonScript dentro de Probon.
+// El usuario escribe aquí el código que corre en el motor real con acceso a
+// game, engine, studio, editor, graph, gallery, optimizer, ui y audio.
+// Las IA vinculadas (FreeMilk, FreeBuff u otra) reciben este código en su
+// prompt y pueden escribirlo (write_code) o ejecutarlo (run_code).
+import { ScriptRuntime } from '../scripting/probon-script.js';
+
+export const ENGINE_CODE_KEY = 'probon.engine.code';
+export const ENGINE_CODE_FILE = 'codigo-del-motor.pbs';
+
+export const ENGINE_CODE_TEMPLATE = `// Código del motor · ProbonScript
+// Se ejecuta dentro de Probon con game, engine, studio, editor, graph, gallery,
+// optimizer, ui, audio, mods, player() y toast(msg).
+// FreeMilk y FreeBuff reciben este texto en el prompt y pueden reemplazarlo o
+// ejecutarlo con el comando run_code.
+
+let p = player();
+if (p != null) print("Jugador en", p.tx, p.ty, "· hora", game.timeOfDay);
+
+// Ejemplo inmediato: cae la noche y el jugador recibe 5 bayas.
+game.setTimeOfDay(0.9);
+game.addItem("berry", 5);
+
+// Lógica viva: se ejecuta en cada tick del motor mientras el juego corre.
+on("tick", fn() {
+  if (game.playerEnergy < 45) {
+    game.playerEnergy = min(100, game.playerEnergy + 0.02);
+  }
+});
+
+print("Código del motor listo.");
+`;
+
+function now() {
+  return (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+}
+
+function shallow(value, depth, seen) {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'string') return JSON.stringify(value);
+  if (t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+  if (t === 'function') return 'fn';
+  if (t !== 'object') return String(value);
+  if (seen.has(value)) return '[circular]';
+  if (depth >= 2) return Array.isArray(value) ? `[…${value.length}]` : '{…}';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      const items = value.slice(0, 8).map((v) => shallow(v, depth + 1, seen));
+      if (value.length > 8) items.push(`…${value.length - 8} más`);
+      return `[${items.join(', ')}]`;
+    }
+    const keys = Object.keys(value);
+    const parts = [];
+    for (const k of keys.slice(0, 10)) {
+      let v;
+      try { v = value[k]; } catch (err) { v = '[error]'; }
+      parts.push(`${k}: ${shallow(v, depth + 1, seen)}`);
+    }
+    if (keys.length > 10) parts.push('…');
+    return `{${parts.join(', ')}}`;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function formatValue(value, max = 300) {
+  if (value === undefined) return 'undefined';
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'string') return value.length > max ? `${value.slice(0, max)}…` : value;
+  if (t === 'number' || t === 'boolean' || t === 'bigint') return String(value);
+  if (t === 'function') return 'fn';
+  // Funciones de ProbonScript: no tiene sentido mostrar su estructura interna.
+  if (t === 'object' && Array.isArray(value.params) && value.body && value.closure) {
+    return `fn(${(value.params || []).join(', ')}) { … }`;
+  }
+  const out = shallow(value, 0, new Set());
+  return out.length > max ? `${out.slice(0, max)}…` : out;
+}
+
+export class EngineCode {
+  constructor(options = {}) {
+    this.studio = options.studio || null;
+    this.storage = options.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    this._game = options.game || null;
+    this._engine = options.engine || null;
+    this.code = '';
+    this.runtime = null;
+    this.lastResult = null;
+    this.lastError = null;
+    this.lastLogs = [];
+    this.history = [];
+    this.hookErrors = new Map();
+    this.onChange = null;
+    this.onRun = null;
+    this.onLog = null;
+    this._load();
+  }
+
+  get game() { return this.studio?.game || this._game || null; }
+  get engine() { return this.studio?.engine || this._engine || null; }
+  get active() { return !!(this.runtime && this.runtime.hooks && this.runtime.hooks.length); }
+
+  _load() {
+    let saved = null;
+    try { saved = this.storage?.getItem?.(ENGINE_CODE_KEY) ?? null; } catch (err) { saved = null; }
+    if (typeof saved === 'string') this.code = saved;
+    else this.code = ENGINE_CODE_TEMPLATE;
+  }
+
+  _persist() {
+    try { this.storage?.setItem?.(ENGINE_CODE_KEY, this.code); } catch (err) { /* almacenamiento no disponible */ }
+  }
+
+  getCode() { return this.code; }
+
+  setCode(source, options = {}) {
+    const value = String(source ?? '');
+    if (value !== this.code && this.runtime) this.runtime = null;
+    this.code = value;
+    if (options.persist !== false) this._persist();
+    if (options.notify !== false && typeof this.onChange === 'function') {
+      try { this.onChange(value); } catch (err) { /* ignorar */ }
+    }
+    return { ok: true, lines: value.split('\n').length };
+  }
+
+  _host() {
+    const studio = this.studio;
+    const runner = this;
+    return {
+      filename: ENGINE_CODE_FILE,
+      log: (...args) => runner._log(args),
+      onError: (err) => runner._hookError(err),
+      toast: (message) => { if (studio?.onToast) studio.onToast(String(message ?? '')); },
+      player: () => {
+        const g = runner.game;
+        try {
+          if (!g || typeof g._entityTile !== 'function') return null;
+          const p = g._entityTile(g.playerId);
+          return p ? { tx: p.tx, ty: p.ty, id: g.playerId } : null;
+        } catch (err) { return null; }
+      },
+      game: this.game,
+      engine: this.engine,
+      studio,
+      editor: studio?.editor || null,
+      graph: studio?.graph || null,
+      gallery: studio?.gallery || null,
+      shaderGraph: studio?.shaderGraph || null,
+      optimizer: studio?.optimizer || null,
+      diagnostics: studio?.diagnostics || null,
+      ui: studio?.ui || null,
+      audio: studio?.audio || null,
+      mods: studio?.mods || null,
+    };
+  }
+
+  run(source = null, options = {}) {
+    const explicit = source !== null && source !== undefined;
+    const code = explicit ? String(source) : this.code;
+    if (explicit) this.setCode(code, { notify: options.notify !== false });
+    this.lastLogs = [];
+    this.lastError = null;
+    this.hookErrors.clear();
+    const runtime = new ScriptRuntime(this._host());
+    runtime.maxSteps = 250000;
+    const started = now();
+    let value;
+    let ok = true;
+    try {
+      value = runtime.run(code);
+      this.runtime = runtime;
+    } catch (err) {
+      ok = false;
+      this.runtime = null;
+      this.lastError = this._errorInfo(err);
+    }
+    const ms = Math.round((now() - started) * 100) / 100;
+    const result = {
+      ok,
+      value: ok ? formatValue(value) : null,
+      rawValue: ok ? value : null,
+      logs: this.lastLogs.slice(),
+      error: this.lastError,
+      hooks: ok ? runtime.hooks.map((h) => h.event) : [],
+      ms,
+      lines: code.split('\n').length,
+      file: ENGINE_CODE_FILE,
+    };
+    this.lastResult = result;
+    this._record(result, code);
+    if (!ok) {
+      const info = this.lastError || { file: ENGINE_CODE_FILE, line: 0, col: 0, message: 'error' };
+      const full = `${info.file}${info.line ? ':' + info.line : ''}${info.col ? ':' + info.col : ''} · ${info.message}`;
+      this.studio?.log?.(`Código del motor → ${full}`, 'err');
+      try {
+        this.studio?.diagnostics?.capture?.(new Error(info.message), {
+          source: 'código del motor', file: info.file, line: info.line, col: info.col,
+          hint: 'Revisa la línea indicada en Studio → IA → Código del motor y pulsa Ejecutar en el motor.',
+        });
+      } catch (err) { /* ignorar */ }
+    } else if (this.studio?.log) {
+      const ev = result.hooks.length ? ` · eventos: ${result.hooks.join(', ')}` : '';
+      const val = result.value && result.value !== 'undefined' && result.value !== 'null' ? ' · ' + result.value : '';
+      this.studio.log(`Código del motor → ok en ${ms} ms${ev}${val}`, 'ok');
+    }
+    if (typeof this.onRun === 'function') {
+      try { this.onRun(result); } catch (err) { /* ignorar */ }
+    }
+    return result;
+  }
+
+  tick(dt = 0) {
+    const runtime = this.runtime;
+    if (!runtime || !runtime.hooks.length) return 0;
+    return runtime.emit('tick', { dt, engine: this.engine, game: this.game }).length;
+  }
+
+  stop() {
+    const had = this.active;
+    if (!this.runtime) return false;
+    this.runtime = null;
+    return had;
+  }
+
+  _record(result, code) {
+    const info = result.error;
+    const entry = {
+      time: Date.now(),
+      ok: result.ok,
+      ms: result.ms,
+      lines: result.lines,
+      source: code.length > 1500 ? `${code.slice(0, 1500)}…` : code,
+      value: result.ok ? result.value : null,
+      message: result.ok
+        ? (result.value || '')
+        : `${info?.file || ENGINE_CODE_FILE}${info?.line ? ':' + info.line : ''} · ${info?.message || 'error'}`,
+      hooks: result.hooks,
+    };
+    this.history.push(entry);
+    if (this.history.length > 30) this.history.shift();
+  }
+
+  _errorInfo(err) {
+    return {
+      name: err?.name || 'Error',
+      message: err?.detail || err?.message || String(err),
+      full: err?.message || String(err),
+      file: err?.file || ENGINE_CODE_FILE,
+      line: Number(err?.line) || 0,
+      col: Number(err?.col) || 0,
+    };
+  }
+
+  _log(args) {
+    const line = args.map((a) => formatValue(a)).join(' ');
+    this.lastLogs.push(line);
+    if (this.lastLogs.length > 80) this.lastLogs.shift();
+    if (this.studio?.log) this.studio.log(`Código del motor · ${line}`, '');
+    else if (typeof console !== 'undefined') console.log('[Código del motor]', line);
+    if (typeof this.onLog === 'function') {
+      try { this.onLog(line); } catch (err) { /* ignorar */ }
+    }
+  }
+
+  _hookError(err) {
+    const info = this._errorInfo(err);
+    this.lastError = info;
+    const key = `${info.file}:${info.line}:${info.message}`;
+    const time = Date.now();
+    if (time - (this.hookErrors.get(key) || 0) < 2000) return;
+    this.hookErrors.set(key, time);
+    if (this.hookErrors.size > 40) {
+      const oldest = [...this.hookErrors.entries()].sort((a, b) => a[1] - b[1])[0];
+      if (oldest) this.hookErrors.delete(oldest[0]);
+    }
+    this.studio?.log?.(`Código del motor (on) → ${info.file}${info.line ? ':' + info.line : ''} · ${info.message}`, 'err');
+    try {
+      this.studio?.diagnostics?.capture?.(new Error(info.message), {
+        source: 'código del motor', file: info.file, line: info.line, col: info.col,
+        hint: 'Error en un evento on("tick") del Código del motor: revisa la línea indicada.',
+      });
+    } catch (e) { /* ignorar */ }
+  }
+}

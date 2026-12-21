@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#071512">
+  <title>Probon · Motor 2D</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <svg class="svg-defs" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="cb-protanopia"><feColorMatrix type="matrix" values=".567 .433 0 0 0 .558 .442 0 0 0 0 .242 .758 0 0 0 0 0 1 0"/></filter>
+      <filter id="cb-deuteranopia"><feColorMatrix type="matrix" values=".625 .375 0 0 0 .7 .3 0 0 0 0 .3 .7 0 0 0 0 0 1 0"/></filter>
+      <filter id="cb-tritanopia"><feColorMatrix type="matrix" values=".95 .05 0 0 0 0 .433 .567 0 0 0 .475 .525 0 0 0 0 0 1 0"/></filter>
+    </defs>
+  </svg>
+
+  <div id="app" class="ui-layer">
+    <canvas id="game" aria-label="Mundo de Probon"></canvas>
+    <div id="vignette" aria-hidden="true"></div>
+
+    <header id="topbar" class="chrome">
+      <div class="brand" aria-label="Probon, motor 2D">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span class="brand-copy"><strong>PROBON</strong><small>motor 2D</small></span>
+      </div>
+      <div class="top-stats" aria-label="Estado del motor">
+        <span class="pill" title="Fotogramas por segundo"><b id="statFps">60</b> FPS</span>
+        <span class="pill" title="Entidades activas"><b id="statEntities">0</b> ent</span>
+        <span class="pill hide-narrow" title="Chunks cargados"><b id="statChunks">0</b> chunks</span>
+        <span class="pill hide-narrow" id="statTime">Día 1 · 08:00</span>
+        <span class="pill hide-narrow" id="statWeather">Despejado</span>
+      </div>
+      <nav class="top-actions" aria-label="Acciones">
+        <button type="button" class="btn ghost" id="btnEditor" data-focusable>Studio</button>
+        <button type="button" class="btn ghost" id="btnSettings" data-focusable>Ajustes</button>
+        <button type="button" class="btn ghost" id="btnMultiplayer" data-focusable>Multijugador</button>
+        <button type="button" class="btn ghost" id="btnSave" data-focusable>Guardar</button>
+        <button type="button" class="btn accent" id="btnPause" data-focusable>Pausa</button>
+      </nav>
+    </header>
+
+    <aside id="leftHud" class="hud-column left">
+      <section class="hud-card quest-card" id="questPanel" aria-live="polite">
+        <button class="card-title" type="button" id="questToggle" aria-expanded="true">
+          <span>Diario</span><span class="chev">▾</span>
+        </button>
+        <div class="card-body" id="questBody"></div>
+      </section>
+      <section class="hud-card colony-card" id="colonyPanel">
+        <button class="card-title" type="button" id="colonyToggle" aria-expanded="false">
+          <span>Colonia</span><span class="chev">▸</span>
+        </button>
+        <div class="card-body" id="colonyBody" hidden></div>
+      </section>
+    </aside>
+
+    <aside id="rightHud" class="hud-column right">
+      <section class="hud-card minimap-card hide-narrow">
+        <canvas id="minimap" width="132" height="132" aria-label="Minimapa"></canvas>
+        <div class="minimap-caption" id="minimapCaption">Probon · seed 1337</div>
+      </section>
+      <section class="hud-card player-card">
+        <div class="vital-row"><span>Vida</span><div class="bar"><i id="healthFill"></i></div><b id="healthText">100</b></div>
+        <div class="vital-row"><span>Energía</span><div class="bar energy"><i id="energyFill"></i></div><b id="energyText">100</b></div>
+        <div class="vital-row"><span>Hambre</span><div class="bar hunger"><i id="hungerFill"></i></div><b id="hungerText">100</b></div>
+      </section>
+    </aside>
+
+    <div id="hotbar" aria-label="Inventario rápido"></div>
+    <div id="joystick" class="joystick" role="application" aria-label="Joystick de movimiento">
+      <div id="joystickStick" class="joystick-stick"></div>
+    </div>
+    <div id="touchControls" class="touch-controls" aria-label="Controles táctiles">
+      <button type="button" class="touch-btn" data-touch="interact" data-focusable aria-label="Interactuar">E</button>
+      <button type="button" class="touch-btn" data-touch="build" data-focusable aria-label="Construir">B</button>
+      <button type="button" class="touch-btn" data-touch="craft" data-focusable aria-label="Crafteo">Tab</button>
+      <button type="button" class="touch-btn wide" data-touch="attack" data-focusable aria-label="Atacar o cavar">⚔</button>
+    </div>
+    <div id="toolHint" class="hint">WASD mover · E interactuar · Clic cavar/atacar · Tab crafteo · B construir</div>
+    <div id="subtitles" class="subtitles" aria-live="polite" aria-atomic="true"></div>
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <div id="crosshair" aria-hidden="true"></div>
+
+    <section id="craftPanel" class="modal-panel corners hidden" role="dialog" aria-label="Crafteo">
+      <header class="panel-head"><h2>Crafteo</h2><button type="button" class="icon-btn" data-close="craftPanel" aria-label="Cerrar">✕</button></header>
+      <div id="craftBody" class="panel-body"></div>
+    </section>
+
+    <section id="dialoguePanel" class="modal-panel dialogue hidden" role="dialog" aria-label="Diálogo">
+      <header class="panel-head"><h2 id="dialogueSpeaker">Anciano</h2><span id="dialogueStep" class="muted"></span></header>
+      <p id="dialogueText"></p>
+      <div id="dialogueChoices" class="dialogue-choices"></div>
+    </section>
+
+    <section id="multiplayerPanel" class="modal-panel corners hidden" role="dialog" aria-label="Multijugador">
+      <header class="panel-head"><h2>Multijugador autoritativo</h2><button type="button" class="icon-btn" data-close="multiplayerPanel" aria-label="Cerrar">✕</button></header>
+      <div class="panel-body" id="multiplayerBody"></div>
+    </section>
+
+    <section id="settingsPanel" class="modal-panel wide corners hidden" role="dialog" aria-label="Ajustes">
+      <header class="panel-head"><h2>Ajustes</h2><button type="button" class="icon-btn" data-close="settingsPanel" aria-label="Cerrar">✕</button></header>
+      <div class="panel-body" id="settingsBody"></div>
+    </section>
+
+    <section id="pauseBanner" class="pause-banner hidden" aria-live="polite">
+      <strong>Simulación en pausa</strong>
+      <span>El render sigue activo. Pulsa Pausa para reanudar.</span>
+    </section>
+
+    <aside id="editorDrawer" class="editor-drawer hidden" aria-label="Editor de Probon">
+      <header class="editor-head">
+        <div><strong>Editor</strong><span id="editorSubtitle" class="muted">Escena</span></div>
+        <div class="editor-head-actions">
+          <button type="button" class="btn ghost" id="editorPauseSim" data-focusable>Pausar</button>
+          <button type="button" class="btn accent" id="editorClose" data-focusable>Volver al juego</button>
+        </div>
+      </header>
+      <nav id="editorTabs" class="editor-tabs" aria-label="Herramientas del editor"></nav>
+      <div id="editorBody" class="editor-body"></div>
+    </aside>
+
+    <section id="loading" class="loading" aria-live="polite">
+      <div class="loading-inner">
+        <div class="loading-mark">P</div>
+        <h1>PROBON</h1>
+        <p id="loadingStep">Iniciando runtime 2D…</p>
+        <div class="loading-bar"><i id="loadingFill"></i></div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

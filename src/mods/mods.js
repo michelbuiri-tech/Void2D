@@ -1,0 +1,225 @@
+// Gestor de mods de Probon por capas. Cada mod tiene su propio runtime de
+// ProbonScript, su archivo lógico y validación con errores por línea.
+import { ScriptRuntime, ScriptSyntaxError, ScriptRuntimeError } from '../scripting/probon-script.js';
+
+export const BUILTIN_MOD_ID = 'baya-lunar';
+
+export const BUILTIN_MOD_SOURCE = `// Mod de ejemplo de Probon: añade una baya lunar, una receta de hoguera,
+// una misión y una pequeña mecánica nocturna con scripting real.
+defineItem("lunaBerry", "Baya lunar", 0x8fc7ff, "food", 18, 1);
+defineRecipe("lunaBerry", 1, "campfire", "berry", 2, "mushroom", 1);
+addQuest(
+  "luna",
+  "Baya lunar",
+  "Cocina una baya lunar en una hoguera. El Anciano quiere ver una.",
+  "lunaBerry", 1, "questCharm", 1
+);
+
+on("tick", fn() {
+  if (game.timeOfDay > 0.78 || game.timeOfDay < 0.22) {
+    if (game.countItem("lunaBerry") > 0) {
+      game.playerEnergy = min(100, game.playerEnergy + 0.03);
+    }
+  }
+});
+`;
+
+const COMMON_COMPLETIONS = [
+  'defineItem', 'defineRecipe', 'addQuest', 'on', 'fn', 'let', 'if', 'return',
+  'game', 'game.timeOfDay', 'game.playerEnergy', 'game.playerHunger',
+  'game.countItem', 'game.day', 'game.weather', 'min', 'max', 'len', 'print',
+];
+
+export class ModManager {
+  constructor(game) {
+    this.game = game;
+    this.mods = new Map();
+    this.order = [];
+    this.errors = new Map();
+    this.repl = null;
+    this.hostBase = {};
+  }
+
+  _hostFor(mod) {
+    const game = this.game;
+    const manager = this;
+    const host = {
+      filename: mod.file,
+      game,
+      defineItem: (...args) => {
+        const result = game.defineModItem(...args);
+        if (result === false) {
+          // En hot-reload la definición puede existir ya; es válido.
+          const id = args[0];
+          if (!id || !game.data.items[id]) throw new Error(`defineItem falló para '${id}'`);
+        }
+        return result;
+      },
+      defineRecipe: (...args) => {
+        const result = game.defineModRecipe(...args);
+        if (result === null) throw new Error('defineRecipe necesita salida, estación y pares de ingredientes');
+        return result;
+      },
+      addQuest: (...args) => {
+        const result = game.defineModQuest(...args);
+        if (result === false) {
+          const id = args[0];
+          if (!id || !game.questManager.has(id)) throw new Error(`addQuest falló para '${id}'`);
+        }
+        return result;
+      },
+      log: (...args) => {
+        console.log(`[${mod.id}]`, ...args);
+      },
+      onError: (err) => {
+        manager.errors.set(mod.id, err);
+        mod.lastRuntimeError = err.message;
+        if (manager.game.hooks && manager.game.hooks.onModError) {
+          manager.game.hooks.onModError(mod.id, err.message);
+        }
+      },
+      min: (...a) => Math.min(...a),
+      max: (...a) => Math.max(...a),
+      abs: (a) => Math.abs(a),
+      floor: (a) => Math.floor(a),
+      ceil: (a) => Math.ceil(a),
+      len: (a) => (typeof a === 'string' || Array.isArray(a) ? a.length : (a ? Object.keys(a).length : 0)),
+      print: (...args) => console.log(`[${mod.id}]`, ...args),
+      str: (a) => String(a),
+      num: (a) => Number(a),
+    };
+    this.hostBase = host;
+    return host;
+  }
+
+  addMod(id, name, source, layer = 0) {
+    if (!id) return false;
+    const mod = {
+      id: String(id),
+      name: name || String(id),
+      layer: layer | 0,
+      enabled: true,
+      source: String(source || ''),
+      file: `mods/${id}.pbs`,
+      runtime: null,
+      error: null,
+      lastRuntimeError: null,
+    };
+    this.mods.set(mod.id, mod);
+    this.order = [...this.mods.values()].sort((a, b) => a.layer - b.layer || a.name.localeCompare(b.name)).map((m) => m.id);
+    return this.reload(mod.id, mod.source);
+  }
+
+  loadBuiltin() {
+    if (this.mods.has(BUILTIN_MOD_ID)) return true;
+    return this.addMod(BUILTIN_MOD_ID, 'Baya lunar', BUILTIN_MOD_SOURCE, 0);
+  }
+
+  addCustom(source, name = 'Mod personalizado') {
+    const id = 'custom';
+    if (this.mods.has(id)) {
+      return this.reload(id, source);
+    }
+    return this.addMod(id, name, source, 1);
+  }
+
+  reload(id, source = null) {
+    const mod = this.mods.get(id);
+    if (!mod) return false;
+    if (source !== null && source !== undefined) mod.source = String(source);
+    const oldRuntime = mod.runtime;
+    const oldSource = mod.source;
+    const runtime = new ScriptRuntime(this._hostFor(mod));
+    try {
+      runtime.run(mod.source);
+      mod.runtime = runtime;
+      mod.error = null;
+      mod.lastRuntimeError = null;
+      this.errors.delete(id);
+      this._ensureRepl();
+      return true;
+    } catch (err) {
+      // En hot-reload, si la nueva versión falla se conserva la anterior.
+      mod.runtime = oldRuntime;
+      mod.source = oldSource;
+      mod.error = err.message;
+      mod.lastRuntimeError = err.message;
+      this.errors.set(id, err);
+      return false;
+    }
+  }
+
+  removeMod(id) {
+    const mod = this.mods.get(id);
+    if (!mod) return false;
+    if (mod.id === BUILTIN_MOD_ID) return false;
+    this.mods.delete(id);
+    this.order = this.order.filter((x) => x !== id);
+    this.errors.delete(id);
+    this.repl = null;
+    return true;
+  }
+
+  setEnabled(id, enabled) {
+    const mod = this.mods.get(id);
+    if (!mod) return false;
+    mod.enabled = !!enabled;
+    if (mod.enabled && !mod.runtime) return this.reload(id);
+    return true;
+  }
+
+  emit(event, payload = null) {
+    let count = 0;
+    for (const id of this.order) {
+      const mod = this.mods.get(id);
+      if (!mod || !mod.enabled || !mod.runtime) continue;
+      mod.runtime.emit(event, payload);
+      count++;
+      if (mod.lastRuntimeError) {
+        this.errors.set(id, new ScriptRuntimeError(mod.lastRuntimeError, 0, mod.file));
+      }
+    }
+    return count;
+  }
+
+  list() {
+    return this.order.map((id) => {
+      const m = this.mods.get(id);
+      return {
+        id: m.id, name: m.name, layer: m.layer, enabled: m.enabled,
+        error: m.error, source: m.source, file: m.file,
+      };
+    });
+  }
+
+  get(id) {
+    return this.mods.get(id) || null;
+  }
+
+  getCompletions(prefix = '') {
+    const p = String(prefix || '').toLowerCase();
+    const out = new Set(COMMON_COMPLETIONS);
+    const srcRuntime = [...this.mods.values()].map((m) => m.runtime).find(Boolean);
+    if (srcRuntime) for (const c of srcRuntime.getCompletions(prefix)) out.add(c);
+    return [...out]
+      .filter((c) => p === '' || c.toLowerCase().startsWith(p) || (p.endsWith('.') && c.startsWith('game.')) || c.toLowerCase().includes(p))
+      .sort()
+      .slice(0, 40);
+  }
+
+  _ensureRepl() {
+    if (this.repl) return this.repl;
+    const host = this._hostFor({ id: 'repl', file: 'repl.pbs' });
+    this.repl = new ScriptRuntime(host);
+    return this.repl;
+  }
+
+  runREPL(code) {
+    this._ensureRepl();
+    return this.repl.runREPL(code);
+  }
+
+  getErrors() {
+    return [...this.errors.values()].map((e) => e.message || String(e));
+  }
+}

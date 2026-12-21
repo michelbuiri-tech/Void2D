@@ -1,0 +1,363 @@
+// UI declarativa del motor: layouts, temas, anclajes con desplazamiento,
+// nodos de imagen con 9-slice, accesibilidad y foco.
+export const THEMES = {
+  bosque: { forest: '#43c08f', deep: '#0f6047', panel: '#081813', ink: '#e9f5ee' },
+  ambar: { forest: '#f0b758', deep: '#8b5d22', panel: '#1b1307', ink: '#fff1d6' },
+  oceano: { forest: '#67b7ff', deep: '#245e99', panel: '#07121f', ink: '#e7f3ff' },
+  contraste: { forest: '#ffffff', deep: '#c9c9c9', panel: '#000000', ink: '#ffffff' },
+};
+
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function rounded(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+export class UISystem {
+  constructor() {
+    this.theme = 'bosque';
+    this.mounted = new Map();
+    this.nineCache = new Map();
+  }
+
+  applyTheme(name) {
+    if (!THEMES[name]) return false;
+    this.theme = name;
+    const t = THEMES[name];
+    const root = document.documentElement;
+    root.style.setProperty('--forest', t.forest);
+    root.style.setProperty('--forest-deep', t.deep);
+    root.style.setProperty('--ink', t.ink);
+    root.style.setProperty('--text', t.ink);
+    root.style.setProperty('--surface', t.panel);
+    root.dataset.theme = name;
+    return true;
+  }
+
+  getThemes() {
+    return Object.keys(THEMES);
+  }
+
+  // Acepta {top,right,bottom,left}, [top,right,bottom,left] o un número.
+  normalizeNineSlice(ns, fallback = 16) {
+    let top = fallback, right = fallback, bottom = fallback, left = fallback;
+    if (typeof ns === 'number') {
+      top = right = bottom = left = ns;
+    } else if (Array.isArray(ns)) {
+      top = num(ns[0], fallback); right = num(ns[1], top); bottom = num(ns[2], top); left = num(ns[3], right);
+    } else if (ns && typeof ns === 'object') {
+      top = num(ns.top, fallback);
+      right = num(ns.right, top);
+      bottom = num(ns.bottom, top);
+      left = num(ns.left, right);
+    }
+    const c = (v) => Math.max(0, Math.min(32, Math.round(v)));
+    return { top: c(top), right: c(right), bottom: c(bottom), left: c(left) };
+  }
+
+  // Textura procedural 9-slice en data URL, por tema. El centro se estira y
+  // las esquinas/bordes conservan la decoración.
+  nineSliceDataURL(themeName = this.theme) {
+    const theme = THEMES[themeName] || THEMES.bosque;
+    const key = `n9:${themeName}`;
+    if (this.nineCache.has(key)) return this.nineCache.get(key);
+    const c = document.createElement('canvas');
+    c.width = 96;
+    c.height = 96;
+    const ctx = c.getContext('2d');
+    ctx.clearRect(0, 0, 96, 96);
+    const grad = ctx.createLinearGradient(0, 0, 0, 96);
+    grad.addColorStop(0, theme.panel);
+    grad.addColorStop(1, '#030b08');
+    ctx.fillStyle = grad;
+    rounded(ctx, 5, 5, 86, 86, 14);
+    ctx.fill();
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = theme.forest;
+    rounded(ctx, 5.5, 5.5, 85, 85, 14);
+    ctx.stroke();
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+    rounded(ctx, 10.5, 10.5, 75, 75, 10);
+    ctx.stroke();
+    const accent = theme.forest;
+    for (const [x, y, sx, sy] of [[14, 14, 1, 1], [82, 14, -1, 1], [14, 82, 1, -1], [82, 82, -1, -1]]) {
+      ctx.fillStyle = accent;
+      ctx.fillRect(sx > 0 ? x : x - 7, sy > 0 ? y : y - 7, 7, 2);
+      ctx.fillRect(sx > 0 ? x : x - 2, sy > 0 ? y : y - 7, 2, 7);
+      ctx.fillStyle = 'rgba(255,255,255,0.35)';
+      ctx.fillRect(sx > 0 ? x + 2 : x - 4, sy > 0 ? y + 2 : y - 4, 2, 2);
+    }
+    const glow = ctx.createRadialGradient(48, 48, 2, 48, 48, 46);
+    glow.addColorStop(0, 'rgba(255,255,255,0.045)');
+    glow.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = glow;
+    rounded(ctx, 8, 8, 80, 80, 11);
+    ctx.fill();
+    const url = c.toDataURL('image/png');
+    this.nineCache.set(key, url);
+    return url;
+  }
+
+  applyNineSliceToElement(el, node, options = {}) {
+    if (!el || !node) return false;
+    const slice = node.nineSlice || node.slice;
+    if (!slice) return false;
+    const m = this.normalizeNineSlice(slice, options.fallback ?? 16);
+    const src = node.src || this.nineSliceDataURL(options.theme || this.theme);
+    el.dataset.uiImage = '';
+    el.dataset.uiPanel = '1';
+    el.style.borderStyle = 'solid';
+    el.style.borderColor = 'transparent';
+    el.style.borderWidth = `${m.top}px ${m.right}px ${m.bottom}px ${m.left}px`;
+    el.style.borderImageSource = `url("${src}")`;
+    el.style.borderImageSlice = `${m.top} ${m.right} ${m.bottom} ${m.left} fill`;
+    el.style.borderImageWidth = `${m.top}px ${m.right}px ${m.bottom}px ${m.left}px`;
+    el.style.borderImageRepeat = 'stretch';
+    el.style.borderImageOutset = '0';
+    el.style.boxSizing = 'border-box';
+    el.style.backgroundColor = 'transparent';
+    el.style.backgroundImage = 'none';
+    el.style.borderRadius = '0px';
+    return true;
+  }
+
+  findNineSliceNode(layout) {
+    let tree = layout;
+    if (typeof layout === 'string') {
+      try { tree = JSON.parse(layout); } catch (err) { return null; }
+    }
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return null;
+      if (node.nineSlice || node.slice) return node;
+      for (const child of node.children || []) {
+        const found = visit(child);
+        if (found) return found;
+      }
+      return null;
+    };
+    return visit(tree);
+  }
+
+  // Aplica el panel 9-slice del layout al HUD del diario y/o del crafteo.
+  applyHudLayout(layout, targets = ['questPanel']) {
+    const node = this.findNineSliceNode(layout);
+    if (!node) return 0;
+    const ids = Array.isArray(targets) ? targets : [targets];
+    let applied = 0;
+    for (const id of ids) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      if (this.applyNineSliceToElement(el, node)) applied++;
+    }
+    return applied;
+  }
+
+  applyAnchor(el, node) {
+    if (!node || !node.anchor) return;
+    el.style.position = 'absolute';
+    const a = String(node.anchor);
+    if (a === 'center') {
+      el.style.left = '50%';
+      el.style.top = '50%';
+    } else {
+      if (a.includes('top')) el.style.top = '10px';
+      if (a.includes('bottom')) el.style.bottom = '10px';
+      if (a.includes('left')) el.style.left = '10px';
+      if (a.includes('right')) el.style.right = '10px';
+    }
+    el.dataset.anchor = a;
+    this.positionElement(el, node);
+  }
+
+  positionElement(el, node) {
+    if (!el || !node || !node.anchor) return;
+    const x = num(node.offsetX, 0);
+    const y = num(node.offsetY, 0);
+    if (String(node.anchor) === 'center') {
+      el.style.transform = `translate(calc(-50% + ${x}px), calc(-50% + ${y}px))`;
+    } else {
+      el.style.transform = `translate(${x}px, ${y}px)`;
+    }
+  }
+
+  // tree: { type, text, children, anchor, offsetX, offsetY, props, nineSlice, src }
+  _el(node, actions) {
+    const type = node.type || 'panel';
+    if (type === 'row' || type === 'column' || type === 'panel' || type === 'image') {
+      const el = document.createElement(type === 'panel' ? 'section' : 'div');
+      el.className = type === 'row' ? 'ui-row' : type === 'column' ? 'ui-col' : type === 'image' ? 'ui-image' : 'ui-panel';
+      if (type === 'row') { el.style.display = 'flex'; el.style.gap = '8px'; el.style.alignItems = 'center'; }
+      if (type === 'column') { el.style.display = 'flex'; el.style.flexDirection = 'column'; el.style.gap = '8px'; }
+      if (type === 'panel') {
+        el.style.padding = '10px'; el.style.border = '1px solid var(--border)';
+        el.style.borderRadius = '10px'; el.style.background = 'rgba(0,0,0,0.16)';
+        el.style.display = 'flex'; el.style.flexDirection = 'column'; el.style.gap = '8px';
+      }
+      if (type === 'image') {
+        if (node.nineSlice || node.slice) {
+          this.applyNineSliceToElement(el, node);
+          el.style.padding = '9px';
+          el.style.display = 'flex';
+          el.style.flexDirection = 'column';
+          el.style.gap = '8px';
+          el.style.color = 'var(--ink)';
+          el.style.overflow = 'visible';
+        } else if (node.src) {
+          el.style.backgroundImage = `url("${node.src}")`;
+          el.style.backgroundSize = 'contain';
+          el.style.backgroundRepeat = 'no-repeat';
+          el.style.backgroundPosition = 'center';
+          el.style.minHeight = '24px';
+        }
+        el.dataset.uiImage = '';
+      }
+      const p = node.props || {};
+      if (p.width !== undefined) el.style.width = typeof p.width === 'number' ? `${p.width}px` : p.width;
+      if (p.height !== undefined) el.style.height = typeof p.height === 'number' ? `${p.height}px` : p.height;
+      if (p.minWidth !== undefined) el.style.minWidth = typeof p.minWidth === 'number' ? `${p.minWidth}px` : p.minWidth;
+      if (p.minHeight !== undefined) el.style.minHeight = typeof p.minHeight === 'number' ? `${p.minHeight}px` : p.minHeight;
+      if (p.gap) el.style.gap = typeof p.gap === 'number' ? `${p.gap}px` : p.gap;
+      if (p.justify) el.style.justifyContent = p.justify;
+      if (p.align) el.style.alignItems = p.align;
+      if (p.className) el.classList.add(...String(p.className).split(/\s+/));
+      this.applyAnchor(el, node);
+      for (const child of node.children || []) el.appendChild(this._el(child, actions));
+      return el;
+    }
+    if (type === 'label') {
+      const el = document.createElement('span');
+      el.textContent = node.text ?? '';
+      el.style.fontSize = `${node.size || 11}px`;
+      el.style.color = node.dim ? 'var(--muted)' : 'var(--ink)';
+      if (node.bold) el.style.fontWeight = '700';
+      return el;
+    }
+    if (type === 'button') {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.className = `btn ${node.accent ? 'accent' : 'ghost'}`;
+      el.textContent = node.text ?? 'Botón';
+      el.dataset.focusable = '';
+      if (node.action) {
+        const fn = actions[node.action];
+        if (fn) el.addEventListener('click', () => fn(node));
+        else el.disabled = true;
+      }
+      if (node.disabled) el.disabled = true;
+      return el;
+    }
+    if (type === 'progress') {
+      const el = document.createElement('div');
+      el.style.height = '7px'; el.style.borderRadius = '5px'; el.style.background = 'rgba(255,255,255,0.09)'; el.style.overflow = 'hidden';
+      const fill = document.createElement('i');
+      const v = Math.max(0, Math.min(1, Number(node.value) || 0));
+      fill.style.display = 'block'; fill.style.height = '100%'; fill.style.width = `${v * 100}%`;
+      fill.style.background = 'linear-gradient(90deg, var(--forest), var(--amber))';
+      el.appendChild(fill);
+      if (node.label) {
+        const wrap = document.createElement('div');
+        wrap.style.display = 'flex'; wrap.style.justifyContent = 'space-between';
+        const a = document.createElement('span'); a.textContent = node.label; a.style.fontSize = '10px'; a.style.color = 'var(--muted)';
+        const b = document.createElement('b'); b.textContent = `${Math.round(v * 100)}%`; b.style.fontSize = '10px';
+        wrap.append(a, b);
+        const out = document.createElement('div'); out.append(wrap, el);
+        return out;
+      }
+      return el;
+    }
+    if (type === 'divider') {
+      const el = document.createElement('div');
+      el.style.height = '1px'; el.style.background = 'var(--border)'; el.style.margin = '4px 0';
+      return el;
+    }
+    if (type === 'spacer') {
+      const el = document.createElement('div');
+      el.style.flex = '1'; el.style.minHeight = `${node.height || 8}px`;
+      return el;
+    }
+    const span = document.createElement('span');
+    span.textContent = node.text ?? '';
+    return span;
+  }
+
+  mount(container, tree, actions = {}) {
+    if (!container) return null;
+    container.innerHTML = '';
+    container.style.position = 'relative';
+    const el = this._el(tree, actions);
+    container.appendChild(el);
+    this.mounted.set(container, tree);
+    return el;
+  }
+}
+
+export class FocusNavigator {
+  constructor() {
+    this.lastScope = null;
+  }
+
+  _focusable(scope) {
+    const root = scope || document;
+    return [...root.querySelectorAll('[data-focusable]')].filter((el) => {
+      if (el.disabled) return false;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      const style = getComputedStyle(el);
+      return style.visibility !== 'hidden' && style.display !== 'none';
+    });
+  }
+
+  _scope(el) {
+    return el ? el.closest('[role="dialog"], #editorDrawer, #topbar, #hotbar, #craftPanel, #dialoguePanel, #settingsPanel, #multiplayerPanel') || document.body : document.body;
+  }
+
+  move(fromEl, dir) {
+    const scope = this._scope(fromEl || document.activeElement);
+    const list = this._focusable(scope);
+    if (!list.length) return false;
+    let idx = list.indexOf(fromEl || document.activeElement);
+    if (idx < 0) idx = 0;
+    const r = fromEl ? fromEl.getBoundingClientRect() : null;
+    if (dir === 'next' || dir === 'prev') {
+      const step = dir === 'next' ? 1 : -1;
+      const next = list[(idx + step + list.length) % list.length];
+      next.focus();
+      return true;
+    }
+    let best = null, bestScore = Infinity;
+    const cur = r || { left: window.innerWidth / 2, top: window.innerHeight / 2, right: window.innerWidth / 2, bottom: window.innerHeight / 2, width: 0, height: 0 };
+    const cx = cur.left + cur.width / 2, cy = cur.top + cur.height / 2;
+    for (const el of list) {
+      if (el === fromEl) continue;
+      const b = el.getBoundingClientRect();
+      const ex = b.left + b.width / 2, ey = b.top + b.height / 2;
+      const dx = ex - cx, dy = ey - cy;
+      let ok = false, primary = 0, secondary = 0;
+      if (dir === 'right' && dx > 2) { ok = true; primary = dx; secondary = Math.abs(dy); }
+      if (dir === 'left' && dx < -2) { ok = true; primary = -dx; secondary = Math.abs(dy); }
+      if (dir === 'down' && dy > 2) { ok = true; primary = dy; secondary = Math.abs(dx); }
+      if (dir === 'up' && dy < -2) { ok = true; primary = -dy; secondary = Math.abs(dx); }
+      if (!ok) continue;
+      const score = primary + secondary * 2.2;
+      if (score < bestScore) { bestScore = score; best = el; }
+    }
+    if (best) { best.focus(); return true; }
+    return false;
+  }
+
+  next(scope) { return this.move(scope ? scope.querySelector('[data-focusable],button') : document.activeElement, 'next'); }
+}

@@ -1,0 +1,1906 @@
+// Editor integrado de Probon: escenas, datos, rigging, animación, UI,
+// partículas, física, scripting/mods, importación, consola, perfil e inspector.
+import { TILE_DEFS, Tile } from '../core/worldgen.js';
+import {
+  AUTOTILE_GROUPS, AUTOTILE_NAMES, autotileFrameName, canonicalAutotileMask,
+  defaultAutotileRules, normalizeAutotileRules, parseConnectsText,
+} from '../core/autotile.js';
+import { defaultWangRules, wangFrameName } from '../core/wang.js';
+import { BUILDING_ORDER, WEATHER_NAMES } from '../game/data.js';
+import { FP } from '../core/fixed.js';
+import { ParticleSystem } from '../render/particles.js';
+import { RigLab } from './rig-lab.js';
+import { PhysicsLab } from './physics-lab.js';
+import { importJsonByKind, importAtlasSheet } from './importers.js';
+import { runTests } from '../tests/tests.js';
+import { BUILTIN_MOD_ID } from '../mods/mods.js';
+
+const EDITOR_TABS = [
+  ['mapa', 'Mapa'],
+  ['datos', 'Datos'],
+  ['rig', 'Rig'],
+  ['anim', 'Animación'],
+  ['ui', 'UI'],
+  ['particulas', 'Partículas'],
+  ['fisica', 'Física'],
+  ['script', 'Script / Mods'],
+  ['importar', 'Importar'],
+  ['consola', 'Consola'],
+  ['perfil', 'Perfil'],
+  ['inspector', 'Inspector'],
+];
+
+const UI_ANCHORS = [
+  ['top-left', 'Arriba izquierda'],
+  ['top-right', 'Arriba derecha'],
+  ['bottom-left', 'Abajo izquierda'],
+  ['bottom-right', 'Abajo derecha'],
+  ['center', 'Centro'],
+];
+
+const UI_LAYOUT_DEFAULT = JSON.stringify({
+  type: 'image',
+  anchor: 'bottom-right',
+  offsetX: 0,
+  offsetY: 0,
+  nineSlice: { top: 16, right: 16, bottom: 16, left: 16 },
+  props: { width: 220, height: 168 },
+  children: [
+    { type: 'label', text: 'Panel 9-slice de Probon', bold: true, size: 12 },
+    { type: 'label', text: 'Arrastra este panel en la vista previa.', dim: true },
+    { type: 'progress', label: 'Energía del motor', value: 0.78 },
+    {
+      type: 'row',
+      children: [
+        { type: 'button', text: 'Probar', accent: true, action: 'hello' },
+        { type: 'button', text: 'Cerrar', action: 'close' },
+      ],
+    },
+  ],
+}, null, 2);
+
+const CUSTOM_MOD_TEMPLATE = `// Mod personalizado de Probon · capa 1
+// Este script añade una pequeña lógica de juego sin tocar el núcleo.
+on("tick", fn() {
+  if (game.weather.kind == "storm") {
+    game.playerEnergy = min(100, game.playerEnergy + 0.01);
+  }
+});
+`;
+
+const PROFILE_TABS = {
+  mapa: 'Editor de escenas: pincel de tiles, autotiling por 8 vecinos con 47 variantes, transiciones Wang de dos terrenos, colocación de objetos y cursor con snapping.',
+  datos: 'Editor de datos: ítems, recetas, edificios, enemigos y biomas en JSON versionado.',
+  rig: 'Editor de rigging: huesos, pesos de malla, IK y rest pose.',
+  anim: 'Editor de animación: timeline, curvas Bézier, eventos, onion skin y poses.',
+  ui: 'Editor de UI declarativa: layouts, anclajes y temas del motor.',
+  particulas: 'Editor de partículas: estallidos, colisiones y fuerzas.',
+  fisica: 'Laboratorio de física: joints, motores, tela, cuerda y fluido.',
+  script: 'Scripting y mods por capas con ProbonScript, hot-reload y validación.',
+  importar: 'Integración con Tiled, LDtk, reimportación real de PNG/atlas de Aseprite y TexturePacker, Spine y DragonBones.',
+  consola: 'Consola en runtime y REPL del lenguaje de scripting.',
+  perfil: 'Perfilador por sistema, memoria y telemetría de sesión.',
+  inspector: 'Inspector de entidades ECS en tiempo real.',
+};
+
+function parseHexColor(hex) {
+  const s = String(hex || '#ffd27d').replace('#', '');
+  const n = parseInt(s.length === 3 ? s.split('').map((c) => c + c).join('') : s, 16);
+  if (!Number.isFinite(n)) return [1, 0.8, 0.45, 1];
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255, 1];
+}
+
+function fmt(v) {
+  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : v.toFixed(3);
+  if (typeof v === 'string') return v;
+  if (v === null || v === undefined) return '—';
+  return JSON.stringify(v);
+}
+
+export class Editor {
+  constructor(options = {}) {
+    this.engine = options.engine;
+    this.game = options.game;
+    this.mods = options.mods;
+    this.audio = options.audio || null;
+    this.ui = options.ui;
+    this.focus = options.focus;
+    this.onToast = options.onToast || (() => {});
+    this.onSubtitle = options.onSubtitle || (() => {});
+    this.onClose = options.onClose || (() => {});
+    this.root = document.getElementById('editorDrawer');
+    this.tabsEl = document.getElementById('editorTabs');
+    this.bodyEl = document.getElementById('editorBody');
+    this.subtitleEl = document.getElementById('editorSubtitle');
+    this.openState = false;
+    this.tab = 'mapa';
+    this.tabButtons = [];
+    this.originalPaused = false;
+    this.originalBlock = false;
+    this.rigLab = new RigLab({
+      audio: this.audio,
+      onToast: (m) => this.onToast(m),
+      onSubtitle: (m, s) => this.onSubtitle(m, s),
+      onEvent: (name) => { this.onToast(`Evento de animación: ${name}`); this.onSubtitle(`Evento de animación: ${name}`, 1.5); },
+    });
+    this.physicsLab = new PhysicsLab();
+    this.consoleLog = [];
+    this.consoleHistory = [];
+    this.currentModId = BUILTIN_MOD_ID;
+    this.stressIds = [];
+    this.inspectedId = this.game.playerId;
+    this.particlePreview = null;
+    this.profileTimer = 0;
+    this.mapPointerDown = false;
+    this.mapHover = false;
+    this.lastPainted = '';
+    this.mapTool = {
+      tool: 'paint', tile: Tile.Grass, brush: 1, building: 'workbench',
+    };
+    this.autotileGroup = 'path';
+    this.uiLayoutText = UI_LAYOUT_DEFAULT;
+    this.hudTargets = new Set();
+    this.atlasImports = [];
+    this._createMapCursor();
+    this._bindRoot();
+    this._bindMapCanvas();
+    this.buildTabs();
+  }
+
+  isOpen() { return this.openState; }
+
+  _bindRoot() {
+    if (!this.root) return;
+    const close = this.root.querySelector('#editorClose');
+    if (close) close.addEventListener('click', () => this.close());
+    const pause = this.root.querySelector('#editorPauseSim');
+    if (pause) pause.addEventListener('click', () => {
+      this.engine.setPaused(!this.engine.paused);
+      pause.textContent = this.engine.paused ? 'Reanudar' : 'Pausar';
+      this.onToast(this.engine.paused ? 'Simulación pausada.' : 'Simulación reanudada.');
+    });
+  }
+
+  _createMapCursor() {
+    const el = document.createElement('div');
+    el.style.position = 'fixed';
+    el.style.zIndex = '7';
+    el.style.pointerEvents = 'none';
+    el.style.display = 'none';
+    el.style.border = '2px solid rgba(159,255,194,.9)';
+    el.style.boxShadow = '0 0 0 1px rgba(0,0,0,.55), inset 0 0 12px rgba(159,255,194,.18)';
+    el.style.borderRadius = '3px';
+    el.style.background = 'rgba(159,255,194,.08)';
+    document.getElementById('app')?.appendChild(el);
+    this.mapCursor = el;
+  }
+
+  _bindMapCanvas() {
+    const canvas = this.engine.canvas;
+    if (!canvas) return;
+    canvas.addEventListener('pointerdown', (e) => {
+      if (!this.openState || this.tab !== 'mapa' || e.button !== 0) return;
+      this.mapPointerDown = true;
+      this.lastPainted = '';
+      this._applyMapAtEvent(e);
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!this.openState || this.tab !== 'mapa') { this._hideMapCursor(); return; }
+      this.mapHover = true;
+      this._updateMapCursor(e);
+      if (this.mapPointerDown && (e.buttons & 1)) this._applyMapAtEvent(e);
+    });
+    const end = () => { this.mapPointerDown = false; };
+    canvas.addEventListener('pointerup', end);
+    canvas.addEventListener('pointercancel', end);
+    canvas.addEventListener('pointerleave', () => { this.mapHover = false; this.mapPointerDown = false; this._hideMapCursor(); });
+  }
+
+  _hideMapCursor() {
+    if (this.mapCursor) this.mapCursor.style.display = 'none';
+  }
+
+  _worldFromEvent(e) {
+    const rect = this.engine.canvas.getBoundingClientRect();
+    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
+    return this.engine.renderer.screenToWorld(sx, sy);
+  }
+
+  _updateMapCursor(e) {
+    if (!this.mapCursor || !this.openState || this.tab !== 'mapa') return;
+    const w = this._worldFromEvent(e);
+    const tx = Math.floor(w.x), ty = Math.floor(w.y);
+    const rect = this.engine.canvas.getBoundingClientRect();
+    const p = this.engine.renderer.worldToScreen(tx, ty);
+    const z = this.engine.camera.zoom;
+    const size = 32 * z;
+    const tool = this.mapTool.tool;
+    let ok = true;
+    if (tool === 'build') ok = this.game._canPlaceAt(tx, ty, false);
+    if (tool === 'paint') ok = true;
+    this.mapCursor.style.display = 'block';
+    this.mapCursor.style.left = `${rect.left + p.x}px`;
+    this.mapCursor.style.top = `${rect.top + p.y}px`;
+    this.mapCursor.style.width = `${size}px`;
+    this.mapCursor.style.height = `${size}px`;
+    const color = tool === 'delete' ? '255,154,154' : ok ? '159,255,194' : '255,120,120';
+    this.mapCursor.style.borderColor = `rgba(${color},.95)`;
+    this.mapCursor.style.background = `rgba(${color},.10)`;
+    this.mapCursor.style.boxShadow = `0 0 0 1px rgba(0,0,0,.55), inset 0 0 12px rgba(${color},.18)`;
+  }
+
+  _applyMapAtEvent(e) {
+    const w = this._worldFromEvent(e);
+    const tx = Math.floor(w.x), ty = Math.floor(w.y);
+    const key = `${tx},${ty}`;
+    if (this.lastPainted === key) return;
+    this.lastPainted = key;
+    this._applyMapAt(tx, ty);
+  }
+
+  _applyMapAt(tx, ty) {
+    const t = this.mapTool;
+    if (t.tool === 'paint' || t.tool === 'autotile') {
+      let paintTile = t.tile;
+      if (t.tool === 'autotile') {
+        const rule = this._autotileRules()[this.autotileGroup];
+        if (!rule) { this.onToast('No hay regla de autotiling para este grupo.'); return; }
+        paintTile = rule.tile;
+      }
+      const r = Math.max(0, Math.floor(t.brush / 2));
+      for (let dy = -r; dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          if (dx * dx + dy * dy > r * r + r) continue;
+          this.game.world.setTile(tx + dx, ty + dy, paintTile);
+        }
+      }
+      this.game._hudDirty = true;
+    } else if (t.tool === 'build') {
+      if (!this.game._canPlaceAt(tx, ty, false)) {
+        this.onToast('No se puede construir en esa casilla.');
+        return;
+      }
+      const ent = this.game._createBuilding(t.building, tx, ty, 0);
+      if (!ent) { this.onToast('No se pudo colocar el objeto.'); return; }
+      this.audio?.play('place');
+      this.game.updateQuests();
+      this.onToast(`${this.game.data.buildings[t.building]?.name || t.building} colocada por el editor.`);
+    } else if (t.tool === 'delete') {
+      let removed = false;
+      for (const [id, rec] of [...this.game.buildings]) {
+        if (rec.tx === tx && rec.ty === ty) {
+          this.game._removeBuilding(id);
+          removed = true;
+          break;
+        }
+      }
+      if (!removed) {
+        const ids = this.game.ecs.query(['resource']);
+        const r = this.game.ecs.component('resource');
+        for (let i = 0; i < ids.length; i++) {
+          if (r.tx[ids[i]] === tx && r.ty[ids[i]] === ty) {
+            this.game._removeResourceEntity(ids[i]);
+            removed = true;
+            break;
+          }
+        }
+      }
+      if (removed) this.audio?.play('break');
+      else this.onToast('No hay objeto que borrar en esa casilla.');
+    }
+    this.game._hudDirty = true;
+  }
+
+  open(tab = null) {
+    if (this.openState) {
+      if (tab) this.showTab(tab);
+      return;
+    }
+    this.openState = true;
+    this.originalPaused = this.engine.paused;
+    this.originalBlock = this.engine.input.blockGameInput;
+    this.engine.setPaused(true);
+    this.engine.input.blockGameInput = true;
+    this.engine.input.clearClicks();
+    this.root?.classList.remove('hidden');
+    this.mapPointerDown = false;
+    const pause = this.root?.querySelector('#editorPauseSim');
+    if (pause) pause.textContent = 'Reanudar';
+    this.showTab(tab || this.tab || 'mapa');
+    this.onToast('Editor abierto. Simulación pausada; usa Pausar/Reanudar dentro del editor.');
+    this.audio?.ui('open');
+  }
+
+  close() {
+    if (!this.openState) return;
+    this._teardownTab();
+    this.openState = false;
+    this.root?.classList.add('hidden');
+    this._hideMapCursor();
+    this.mapPointerDown = false;
+    this.engine.input.clearClicks();
+    this.engine.setPaused(this.originalPaused);
+    this.engine.input.blockGameInput = this.originalBlock;
+    const pause = this.root?.querySelector('#editorPauseSim');
+    if (pause) pause.textContent = this.engine.paused ? 'Reanudar' : 'Pausar';
+    this.onToast('Editor cerrado.');
+    this.audio?.ui('close');
+    this.onClose();
+  }
+
+  buildTabs() {
+    if (!this.tabsEl) return;
+    this.tabsEl.innerHTML = '';
+    this.tabButtons = EDITOR_TABS.map(([id, label]) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = label;
+      b.dataset.tab = id;
+      b.dataset.focusable = '';
+      b.addEventListener('click', () => this.showTab(id));
+      this.tabsEl.appendChild(b);
+      return b;
+    });
+  }
+
+  _teardownTab() {
+    if (this.rigLab.active) this.rigLab.unmount();
+    if (this.physicsLab.active) this.physicsLab.unmount();
+    this.particlePreview = null;
+    this._hideMapCursor();
+  }
+
+  showTab(id) {
+    if (!EDITOR_TABS.some(([tid]) => tid === id)) return;
+    if (this.openState && this.tab !== id) this._teardownTab();
+    this.tab = id;
+    for (const b of this.tabButtons) b.classList.toggle('active', b.dataset.tab === id);
+    if (this.subtitleEl) this.subtitleEl.textContent = PROFILE_TABS[id] || '';
+    if (!this.bodyEl) return;
+    this.bodyEl.innerHTML = '';
+    this.bodyEl.scrollTop = 0;
+    switch (id) {
+      case 'mapa': this._buildMapTab(); break;
+      case 'datos': this._buildDataTab(); break;
+      case 'rig': this.rigLab.mount(this.bodyEl, 'rig'); break;
+      case 'anim': this.rigLab.mount(this.bodyEl, 'anim'); break;
+      case 'ui': this._buildUiTab(); break;
+      case 'particulas': this._buildParticlesTab(); break;
+      case 'fisica': this.physicsLab.mount(this.bodyEl); break;
+      case 'script': this._buildScriptTab(); break;
+      case 'importar': this._buildImportTab(); break;
+      case 'consola': this._buildConsoleTab(); break;
+      case 'perfil': this._buildProfileTab(); break;
+      case 'inspector': this._buildInspectorTab(); break;
+    }
+  }
+
+  // ---------- Mapa ----------
+  _buildMapTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Pincel de escena</h3>
+        <div class="field-row"><label>Herramienta</label><select id="mapTool">
+          <option value="paint">Pintar tile</option>
+          <option value="autotile">Autotiling (grupo)</option>
+          <option value="build">Colocar objeto</option>
+          <option value="delete">Borrar objeto</option>
+        </select></div>
+        <div class="field-row"><label>Tile</label><select id="mapTile">${TILE_DEFS.map((t) => `<option value="${t.id}"${t.id === this.mapTool.tile ? ' selected' : ''}>${t.name}${t.solid ? ' · sólido' : ''}</option>`).join('')}</select></div>
+        <div class="field-row"><label>Pincel</label><select id="mapBrush"><option value="1">1 × 1</option><option value="3">3 × 3</option><option value="5">5 × 5</option></select></div>
+        <div class="field-row"><label>Objeto</label><select id="mapBuilding">${BUILDING_ORDER.map((id) => `<option value="${id}">${this.game.data.buildings[id]?.name || id}</option>`).join('')}</select></div>
+        <div class="tool-row"><span class="muted">Clic o arrastra sobre el mundo. Rejilla y snapping de 1 tile. El cursor se muestra en verde si la colocación es válida.</span></div>
+      </div>
+      <div class="editor-section" id="autotileSection">
+        <h3>Autotiling 2D por vecinos</h3>
+        <p class="muted">47 variantes por grupo según los 8 vecinos: lados, esquinas y esquinas interiores. El render elige la variante al vuelo; pintar un tile conecta con los vecinos existentes.</p>
+        <div class="field-row"><label>Grupo</label><select id="autoGroup">${AUTOTILE_GROUPS.map((id) => `<option value="${id}"${id === this.autotileGroup ? ' selected' : ''}>${AUTOTILE_NAMES[id]}</option>`).join('')}</select></div>
+        <div class="field-row"><label>Regla activa</label><input type="checkbox" id="autoEnabled"></div>
+        <div class="field-row"><label>Tile base</label><select id="autoTile">${TILE_DEFS.map((t) => `<option value="${t.id}">${t.name} · ${t.id}</option>`).join('')}</select></div>
+        <div class="field-row"><label>Conecta con</label><input type="text" id="autoConnects" placeholder="7, 8..." autocomplete="off" spellcheck="false"></div>
+        <div class="tool-row"><button type="button" class="btn ghost small" id="autoReset" data-focusable>Restaurar reglas por defecto</button><span class="muted" id="autoStatus"></span></div>
+        <div class="tool-row" style="align-items:flex-start;gap:10px">
+          <canvas id="autoPreview" width="168" height="168" style="width:168px;height:168px;border:1px solid var(--border);border-radius:8px;background:repeating-conic-gradient(rgba(255,255,255,.04) 0% 25%, transparent 0% 50%) 50% / 14px 14px;image-rendering:pixelated;display:block"></canvas>
+          <span class="muted" style="max-width:150px">Vista previa de una forma en cruz y una pieza aislada. Cambia el tile o los vecinos y observa bordes, esquinas y cortes interiores.</span>
+        </div>
+      </div>
+      <div class="editor-section" id="wangSection">
+        <h3>Wang de dos bordes (biomas)</h3>
+        <p class="muted">Elige dos terrenos: el terreno de borde entra en el terreno base por los lados N/E/S/W donde hay vecino de borde. Las 16 piezas (lados, esquinas y transiciones) se resuelven en el render en tiempo real; el autotiling de 8 vecinos sigue disponible para el resto de casos.</p>
+        <div class="field-row"><label>Regla activa</label><input type="checkbox" id="wangEnabled"></div>
+        <div class="field-row"><label>Terreno base</label><select id="wangBase">${TILE_DEFS.map((t) => `<option value="${t.id}">${t.name} · ${t.id}</option>`).join('')}</select></div>
+        <div class="field-row"><label>Terreno borde</label><select id="wangEdge">${TILE_DEFS.map((t) => `<option value="${t.id}">${t.name} · ${t.id}</option>`).join('')}</select></div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="wangBrushBase" data-focusable>Pincel con base</button>
+          <button type="button" class="btn ghost small" id="wangBrushEdge" data-focusable>Pincel con borde</button>
+          <button type="button" class="btn ghost small" id="wangReset" data-focusable>Restaurar</button>
+          <span class="muted" id="wangStatus"></span>
+        </div>
+        <div class="tool-row" style="align-items:flex-start;gap:10px">
+          <canvas id="wangPreview" width="136" height="136" style="width:136px;height:136px;border:1px solid var(--border);border-radius:8px;background:repeating-conic-gradient(rgba(255,255,255,.04) 0% 25%, transparent 0% 50%) 50% / 14px 14px;image-rendering:pixelated;display:block"></canvas>
+          <span class="muted" style="max-width:158px">16 piezas: 0 = todo base; 15 = base rodeada de borde. N=1, E=2, S=4, W=8. Cambia los terrenos y observa las transiciones; los botones preparan el pincel con cada terreno.</span>
+        </div>
+      </div>
+      <div class="editor-section">
+        <h3>Escena actual</h3>
+        <div class="stat-line"><span>Semilla</span><b>${this.engine.seed}</b></div>
+        <div class="stat-line"><span>Chunks cargados</span><b>${this.engine.stream.stats.loaded}</b></div>
+        <div class="stat-line"><span>Habitaciones</span><b>${this.game.buildings.size}</b></div>
+        <div class="stat-line"><span>Recursos en chunks</span><b>${this.game.chunkResources.size}</b></div>
+        <div class="tool-row"><button type="button" class="btn ghost small" id="mapCamera" data-focusable>Centrar cámara en el jugador</button></div>
+      </div>
+    `;
+    const tool = this.bodyEl.querySelector('#mapTool');
+    const tile = this.bodyEl.querySelector('#mapTile');
+    const brush = this.bodyEl.querySelector('#mapBrush');
+    const building = this.bodyEl.querySelector('#mapBuilding');
+    if (tool) tool.addEventListener('change', () => { this.mapTool.tool = tool.value; });
+    if (tile) tile.addEventListener('change', () => { this.mapTool.tile = Number(tile.value); });
+    if (brush) brush.addEventListener('change', () => { this.mapTool.brush = Number(brush.value); });
+    if (building) building.addEventListener('change', () => { this.mapTool.building = building.value; });
+    const cam = this.bodyEl.querySelector('#mapCamera');
+    if (cam) cam.addEventListener('click', () => {
+      const p = this.game._entityTile(this.game.playerId);
+      this.engine.camera.x = p.tx + 0.5; this.engine.camera.y = p.ty + 0.5;
+    });
+    this._bindAutotileSection();
+    this._bindWangSection();
+  }
+
+  _autotileRules() {
+    if (!this.game.world.autotileRules) {
+      this.game.world.autotileRules = defaultAutotileRules();
+    }
+    return this.game.world.autotileRules;
+  }
+
+  _loadAutotileFields() {
+    if (!this.bodyEl) return;
+    const rules = this._autotileRules();
+    const group = AUTOTILE_GROUPS.includes(this.autotileGroup) ? this.autotileGroup : 'path';
+    this.autotileGroup = group;
+    const rule = rules[group];
+    const gs = this.bodyEl.querySelector('#autoGroup');
+    const en = this.bodyEl.querySelector('#autoEnabled');
+    const ts = this.bodyEl.querySelector('#autoTile');
+    const cs = this.bodyEl.querySelector('#autoConnects');
+    const st = this.bodyEl.querySelector('#autoStatus');
+    if (gs) gs.value = group;
+    if (en) en.checked = !!rule.enabled;
+    if (ts) ts.value = String(rule.tile);
+    if (cs) cs.value = rule.connects.join(', ');
+    if (st) st.textContent = `${rule.name} · tile ${rule.tile} · conecta ${rule.connects.join(', ') || 'nada'} · ${rule.enabled ? 'activa' : 'inactiva'}`;
+    this._refreshAutotilePreview();
+  }
+
+  _bindAutotileSection() {
+    const gs = this.bodyEl?.querySelector('#autoGroup');
+    const en = this.bodyEl?.querySelector('#autoEnabled');
+    const ts = this.bodyEl?.querySelector('#autoTile');
+    const cs = this.bodyEl?.querySelector('#autoConnects');
+    const reset = this.bodyEl?.querySelector('#autoReset');
+    const mark = () => {
+      this.game._hudDirty = true;
+      this._loadAutotileFields();
+    };
+    if (gs) gs.addEventListener('change', () => { this.autotileGroup = gs.value; this._loadAutotileFields(); });
+    if (en) en.addEventListener('change', () => {
+      const rule = this._autotileRules()[this.autotileGroup];
+      if (rule) rule.enabled = en.checked;
+      mark();
+    });
+    if (ts) ts.addEventListener('change', () => {
+      const rule = this._autotileRules()[this.autotileGroup];
+      if (rule) rule.tile = Number(ts.value) | 0;
+      mark();
+    });
+    if (cs) cs.addEventListener('input', () => {
+      const rule = this._autotileRules()[this.autotileGroup];
+      if (rule) rule.connects = parseConnectsText(cs.value);
+      const st = this.bodyEl?.querySelector('#autoStatus');
+      if (st && rule) st.textContent = `${rule.name} · tile ${rule.tile} · conecta ${rule.connects.join(', ') || 'nada'} · ${rule.enabled ? 'activa' : 'inactiva'}`;
+      this._refreshAutotilePreview();
+      this.game._hudDirty = true;
+    });
+    if (reset) reset.addEventListener('click', () => {
+      this.game.world.autotileRules = defaultAutotileRules();
+      this._loadAutotileFields();
+      this.onToast('Reglas de autotiling restauradas.');
+    });
+    this._loadAutotileFields();
+  }
+
+  _refreshAutotilePreview() {
+    const canvas = this.bodyEl?.querySelector('#autoPreview');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const cell = 24, size = 7;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const cells = new Set();
+    for (let y = 0; y < size; y++) cells.add(`3,${y}`);
+    for (let x = 0; x < size; x++) cells.add(`${x},3`);
+    cells.add('5,5');
+    const group = this.autotileGroup;
+    const rules = this._autotileRules();
+    const rule = rules[group];
+    const connected = new Set(rule ? rule.connects : []);
+    const selfConnects = !!(rule && connected.has(rule.tile));
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const inside = cells.has(`${x},${y}`);
+        if (!inside) continue;
+        let mask = 0;
+        if (selfConnects) {
+          if (x > 0 && cells.has(`${x - 1},${y}`)) mask |= 8;
+          if (x < size - 1 && cells.has(`${x + 1},${y}`)) mask |= 2;
+          if (y > 0 && cells.has(`${x},${y - 1}`)) mask |= 1;
+          if (y < size - 1 && cells.has(`${x},${y + 1}`)) mask |= 4;
+          if (x < size - 1 && y > 0 && cells.has(`${x + 1},${y - 1}`)) mask |= 16;
+          if (x < size - 1 && y < size - 1 && cells.has(`${x + 1},${y + 1}`)) mask |= 32;
+          if (x > 0 && y < size - 1 && cells.has(`${x - 1},${y + 1}`)) mask |= 64;
+          if (x > 0 && y > 0 && cells.has(`${x - 1},${y - 1}`)) mask |= 128;
+        }
+        mask = canonicalAutotileMask(mask);
+        const frameName = autotileFrameName(group, mask);
+        const frame = this.engine.atlas.frames[frameName] || this.engine.atlas.frame('missing');
+        ctx.drawImage(this.engine.atlas.canvas, frame.x, frame.y, frame.w, frame.h, x * cell, y * cell, cell, cell);
+      }
+    }
+    if (rule && !rule.enabled) {
+      ctx.fillStyle = 'rgba(5,16,12,.55)';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#ffd391';
+      ctx.font = '9px monospace';
+      ctx.fillText('regla inactiva', 8, 16);
+    }
+    void connected;
+  }
+
+  refreshAutotilePanel() {
+    if (this.openState && this.tab === 'mapa') this._loadAutotileFields();
+  }
+
+  // ---------- Wang de dos bordes (transiciones de biomas) ----------
+  _wangRules() {
+    if (!this.game.world.wangRules) this.game.world.wangRules = defaultWangRules();
+    return this.game.world.wangRules;
+  }
+
+  refreshWangPanel() {
+    if (this.openState && this.tab === 'mapa') this._loadWangFields();
+  }
+
+  _loadWangFields() {
+    if (!this.bodyEl) return;
+    const rule = this._wangRules();
+    const en = this.bodyEl.querySelector('#wangEnabled');
+    const base = this.bodyEl.querySelector('#wangBase');
+    const edge = this.bodyEl.querySelector('#wangEdge');
+    const status = this.bodyEl.querySelector('#wangStatus');
+    if (en) en.checked = !!rule.enabled;
+    if (base && base.options && [...base.options].some((o) => Number(o.value) === Number(rule.baseTile))) base.value = String(rule.baseTile);
+    if (edge && edge.options && [...edge.options].some((o) => Number(o.value) === Number(rule.edgeTile))) edge.value = String(rule.edgeTile);
+    if (status) {
+      const baseName = TILE_DEFS[rule.baseTile]?.name || `Tile ${rule.baseTile}`;
+      const edgeName = TILE_DEFS[rule.edgeTile]?.name || `Tile ${rule.edgeTile}`;
+      status.textContent = `${rule.enabled ? 'Activa' : 'Inactiva'} · ${baseName} ← borde ${edgeName}`;
+    }
+    this._refreshWangPreview();
+  }
+
+  _useWangBrush(tileId) {
+    const id = Number(tileId) | 0;
+    this.mapTool.tool = 'paint';
+    this.mapTool.tile = id;
+    const tool = this.bodyEl?.querySelector('#mapTool');
+    if (tool) tool.value = 'paint';
+    const tile = this.bodyEl?.querySelector('#mapTile');
+    if (tile) tile.value = String(id);
+    this.onToast(`Pincel listo: ${TILE_DEFS[id]?.name || id}. Pinta con este terreno para resolver las transiciones Wang.`);
+  }
+
+  _refreshWangPreview() {
+    const canvas = this.bodyEl?.querySelector('#wangPreview');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    const rule = this._wangRules();
+    const base = Number.isInteger(Number(rule.baseTile)) ? Number(rule.baseTile) : 0;
+    const edge = Number.isInteger(Number(rule.edgeTile)) ? Number(rule.edgeTile) : 1;
+    let ensured = { ok: true, added: 0 };
+    if (this.engine?.atlas && typeof this.engine.atlas.ensureWangFrames === 'function') {
+      ensured = this.engine.atlas.ensureWangFrames(base, edge);
+      if (ensured && ensured.added) this.engine.renderer?.refreshAtlas?.();
+    }
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.imageSmoothingEnabled = false;
+    const cell = 28, gap = 4, margin = 4;
+    for (let mask = 0; mask < 16; mask++) {
+      const col = mask % 4, row = Math.floor(mask / 4);
+      const x = margin + col * (cell + gap);
+      const y = margin + row * (cell + gap);
+      let frame = this.engine?.atlas?.frames?.[wangFrameName(base, edge, mask)];
+      if (!frame && this.engine?.atlas) {
+        const fallbackName = this.engine.atlas.frameForTile ? this.engine.atlas.frameForTile(base, 0, 0, 0) : 'missing';
+        frame = this.engine.atlas.frame ? this.engine.atlas.frame(fallbackName) : null;
+      }
+      if (frame && this.engine?.atlas?.canvas) {
+        ctx.drawImage(this.engine.atlas.canvas, frame.x, frame.y, frame.w, frame.h, x, y, cell, cell);
+      }
+      ctx.strokeStyle = mask === 0 ? 'rgba(143,229,191,.45)' : 'rgba(153,202,177,.22)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, cell - 1, cell - 1);
+    }
+    const st = this.bodyEl?.querySelector('#wangStatus');
+    if (st && ensured && ensured.ok === false) {
+      st.textContent = 'No caben las 16 piezas Wang en el atlas; el render usará el tile base.';
+    }
+  }
+
+  _bindWangSection() {
+    const en = this.bodyEl?.querySelector('#wangEnabled');
+    const baseSel = this.bodyEl?.querySelector('#wangBase');
+    const edgeSel = this.bodyEl?.querySelector('#wangEdge');
+    const reset = this.bodyEl?.querySelector('#wangReset');
+    const brushBase = this.bodyEl?.querySelector('#wangBrushBase');
+    const brushEdge = this.bodyEl?.querySelector('#wangBrushEdge');
+    const apply = (toastMsg) => {
+      this.game._hudDirty = true;
+      this._loadWangFields();
+      if (toastMsg) this.onToast(toastMsg);
+    };
+    if (en) en.addEventListener('change', () => {
+      const rule = this._wangRules();
+      rule.enabled = en.checked;
+      apply(rule.enabled ? 'Reglas Wang activadas.' : 'Reglas Wang desactivadas.');
+    });
+    if (baseSel) baseSel.addEventListener('change', () => {
+      const rule = this._wangRules();
+      let b = Number(baseSel.value);
+      if (!Number.isInteger(b) || !TILE_DEFS[b]) b = rule.baseTile;
+      let e = Number(edgeSel?.value);
+      if (!Number.isInteger(e) || !TILE_DEFS[e]) e = rule.edgeTile;
+      if (b === e) {
+        const alt = TILE_DEFS.find((t) => t.id !== b);
+        e = alt ? alt.id : e;
+      }
+      rule.baseTile = b;
+      rule.edgeTile = e;
+      apply();
+    });
+    if (edgeSel) edgeSel.addEventListener('change', () => {
+      const rule = this._wangRules();
+      let e = Number(edgeSel.value);
+      if (!Number.isInteger(e) || !TILE_DEFS[e]) e = rule.edgeTile;
+      let b = Number(baseSel?.value);
+      if (!Number.isInteger(b) || !TILE_DEFS[b]) b = rule.baseTile;
+      if (b === e) {
+        const alt = TILE_DEFS.find((t) => t.id !== e);
+        b = alt ? alt.id : b;
+      }
+      rule.baseTile = b;
+      rule.edgeTile = e;
+      apply();
+    });
+    if (reset) reset.addEventListener('click', () => {
+      this.game.world.wangRules = defaultWangRules();
+      apply('Reglas Wang restauradas.');
+    });
+    if (brushBase) brushBase.addEventListener('click', () => {
+      const rule = this._wangRules();
+      this._useWangBrush(rule.baseTile);
+    });
+    if (brushEdge) brushEdge.addEventListener('click', () => {
+      const rule = this._wangRules();
+      this._useWangBrush(rule.edgeTile);
+    });
+    this._loadWangFields();
+  }
+
+  // ---------- Datos ----------
+  _buildDataTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Datos del juego</h3>
+        <p class="muted">JSON versionado de ítems, recetas, edificios, enemigos y biomas. Aplica para recargar el registro en runtime.</p>
+        <textarea id="dataJson" class="json-editor" style="min-height:260px" spellcheck="false"></textarea>
+      </div>
+      <div class="tool-row">
+        <button type="button" class="btn accent small" id="dataApply" data-focusable>Validar y aplicar</button>
+        <button type="button" class="btn ghost small" id="dataReload" data-focusable>Restaurar desde el juego</button>
+        <span class="muted" id="dataStatus"></span>
+      </div>
+    `;
+    const ta = this.bodyEl.querySelector('#dataJson');
+    const status = this.bodyEl.querySelector('#dataStatus');
+    if (ta) ta.value = JSON.stringify(this.game.data, null, 2);
+    this.bodyEl.querySelector('#dataApply')?.addEventListener('click', () => {
+      try {
+        const parsed = JSON.parse(ta.value);
+        this._validateData(parsed);
+        this.game.data.items = parsed.items;
+        this.game.data.recipes = parsed.recipes;
+        this.game.data.buildings = parsed.buildings;
+        this.game.data.enemies = parsed.enemies;
+        if (parsed.biomes) this.game.data.biomes = parsed.biomes;
+        for (const id of Object.keys(parsed.items)) this.game._registerItemId(id);
+        this.game._ensureHotbar();
+        this.game._hudDirty = true;
+        if (status) status.textContent = 'Datos aplicados en caliente.';
+        this.onToast('Datos aplicados en runtime.');
+        this.audio?.ui('click');
+      } catch (err) {
+        if (status) status.textContent = `Error: ${err.message}`;
+        this.onToast(`Datos inválidos: ${err.message}`);
+      }
+    });
+    this.bodyEl.querySelector('#dataReload')?.addEventListener('click', () => {
+      ta.value = JSON.stringify(this.game.data, null, 2);
+      if (status) status.textContent = 'JSON actualizado.';
+    });
+  }
+
+  _validateData(data) {
+    if (!data || typeof data !== 'object') throw new Error('El JSON debe ser un objeto.');
+    for (const key of ['items', 'recipes', 'buildings', 'enemies']) {
+      if (!data[key] || typeof data[key] !== 'object') throw new Error(`Falta el bloque "${key}".`);
+    }
+    for (const [id, item] of Object.entries(data.items)) {
+      if (!item || typeof item !== 'object' || !item.name) throw new Error(`Ítem inválido: ${id}`);
+      if (!item.frame) item.frame = `item_${id}`;
+      if (!(item.stack > 0)) item.stack = 99;
+    }
+    for (const [id, recipe] of Object.entries(data.recipes)) {
+      if (!recipe || !recipe.output || !recipe.inputs) throw new Error(`Receta inválida: ${id}`);
+      if (!data.items[recipe.output]) throw new Error(`Receta ${id}: salida desconocida "${recipe.output}".`);
+      for (const [inp, n] of Object.entries(recipe.inputs)) {
+        if (!data.items[inp]) throw new Error(`Receta ${id}: ingrediente desconocido "${inp}".`);
+        if (!(n > 0)) throw new Error(`Receta ${id}: cantidad inválida para ${inp}.`);
+      }
+    }
+    for (const [id, b] of Object.entries(data.buildings)) {
+      if (!b || !b.frame) throw new Error(`Edificio inválido: ${id}`);
+      if (!b.collider) throw new Error(`Edificio ${id}: falta collider.`);
+    }
+  }
+
+  // ---------- UI ----------
+  applyUiHud() {
+    if (!this.hudTargets || !this.hudTargets.size) return 0;
+    let applied = 0;
+    for (const id of this.hudTargets) {
+      if (this.ui.applyHudLayout(this.uiLayoutText, [id])) applied++;
+    }
+    return applied;
+  }
+
+  refreshUiTab() {
+    if (this.openState && this.tab === 'ui') this._buildUiTab();
+  }
+
+  _bindUiPreviewDrag(preview, node, ta, status, layout) {
+    const panel = preview.querySelector('[data-ui-panel]');
+    if (!panel) return false;
+    panel.style.touchAction = 'none';
+    panel.style.cursor = 'grab';
+    panel.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== undefined && ev.button !== 0) return;
+      if (ev.target && ev.target.closest && ev.target.closest('button')) return;
+      if (!node.anchor) {
+        node.anchor = 'top-left';
+        this.ui.applyAnchor(panel, node);
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      try { panel.setPointerCapture?.(ev.pointerId); } catch (err) { /* ignorar */ }
+      panel.style.cursor = 'grabbing';
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const startOffX = Number(node.offsetX) || 0;
+      const startOffY = Number(node.offsetY) || 0;
+      const move = (e) => {
+        node.offsetX = Math.round(startOffX + (e.clientX - startX));
+        node.offsetY = Math.round(startOffY + (e.clientY - startY));
+        this.ui.positionElement(panel, node);
+        this.uiLayoutText = JSON.stringify(layout, null, 2);
+        if (ta) ta.value = this.uiLayoutText;
+        const ox = this.bodyEl.querySelector('#uiOffsetX');
+        const oy = this.bodyEl.querySelector('#uiOffsetY');
+        if (ox) ox.value = String(node.offsetX);
+        if (oy) oy.value = String(node.offsetY);
+        if (status) status.textContent = `Panel en (${node.offsetX}, ${node.offsetY}). Suéltalo para fijarlo.`;
+      };
+      const end = (e) => {
+        panel.removeEventListener('pointermove', move);
+        panel.removeEventListener('pointerup', end);
+        panel.removeEventListener('pointercancel', end);
+        panel.style.cursor = 'grab';
+        try { if (e && e.pointerId !== undefined) panel.releasePointerCapture?.(e.pointerId); } catch (err) { /* ignorar */ }
+        this.uiLayoutText = JSON.stringify(layout, null, 2);
+        if (ta) ta.value = this.uiLayoutText;
+        this.applyUiHud();
+        if (status) status.textContent = `Panel colocado en (${Number(node.offsetX) || 0}, ${Number(node.offsetY) || 0}).`;
+        this.onToast('Posición del panel guardada en el layout.');
+      };
+      panel.addEventListener('pointermove', move);
+      panel.addEventListener('pointerup', end);
+      panel.addEventListener('pointercancel', end);
+    });
+    return true;
+  }
+
+  _buildUiTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>UI declarativa</h3>
+        <div class="field-row"><label>Tema</label><select id="uiTheme">${this.ui.getThemes().map((t) => `<option value="${t}"${t === this.ui.theme ? ' selected' : ''}>${t}</option>`).join('')}</select></div>
+        <div class="tool-row"><button type="button" class="btn ghost small" id="uiThemeApply" data-focusable>Aplicar tema al motor</button><span class="muted">Cambia variables globales y el marco 9-slice del panel.</span></div>
+      </div>
+      <div class="editor-section">
+        <h3>Panel 9-slice</h3>
+        <p class="muted">Arrastra el panel en la vista previa para colocarlo. Los márgenes ajustan las esquinas del marco sin escribir código.</p>
+        <div class="field-row"><label>Ancla</label><select id="uiAnchor">${UI_ANCHORS.map(([id, label]) => `<option value="${id}">${label}</option>`).join('')}</select></div>
+        <div class="editor-grid">
+          <div class="field-row"><label>Ancho</label><input type="number" id="uiWidth" min="64" max="640" step="1"></div>
+          <div class="field-row"><label>Alto</label><input type="number" id="uiHeight" min="48" max="640" step="1"></div>
+          <div class="field-row"><label>Offset X</label><input type="number" id="uiOffsetX" step="1"></div>
+          <div class="field-row"><label>Offset Y</label><input type="number" id="uiOffsetY" step="1"></div>
+        </div>
+        <div class="editor-grid">
+          <div class="field-row"><label>Margen ↑</label><input type="number" id="uiSliceTop" min="0" max="32" step="1"></div>
+          <div class="field-row"><label>Margen →</label><input type="number" id="uiSliceRight" min="0" max="32" step="1"></div>
+          <div class="field-row"><label>Margen ↓</label><input type="number" id="uiSliceBottom" min="0" max="32" step="1"></div>
+          <div class="field-row"><label>Margen ←</label><input type="number" id="uiSliceLeft" min="0" max="32" step="1"></div>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="uiApplyPanel" data-focusable>Aplicar cambios del panel</button>
+          <button type="button" class="btn ghost small" id="uiHudQuest" data-focusable>Usar en el diario</button>
+          <button type="button" class="btn ghost small" id="uiHudCraft" data-focusable>Usar en el crafteo</button>
+        </div>
+      </div>
+      <div class="editor-section">
+        <h3>Layout JSON</h3>
+        <textarea id="uiLayout" class="json-editor" style="min-height:180px" spellcheck="false"></textarea>
+        <div class="tool-row"><button type="button" class="btn accent small" id="uiApply" data-focusable>Aplicar layout</button><span class="muted" id="uiStatus"></span></div>
+      </div>
+      <div class="editor-section"><h3>Vista previa</h3><div id="uiPreview" class="ui-preview" style="min-height:240px;position:relative;overflow:hidden"></div></div>
+    `;
+    const ta = this.bodyEl.querySelector('#uiLayout');
+    const preview = this.bodyEl.querySelector('#uiPreview');
+    const status = this.bodyEl.querySelector('#uiStatus');
+    if (ta) ta.value = this.uiLayoutText;
+    const field = (sel) => this.bodyEl.querySelector(sel);
+    const syncControls = (node) => {
+      if (!node) return;
+      const ns = this.ui.normalizeNineSlice(node.nineSlice || node.slice, 16);
+      const anchor = field('#uiAnchor');
+      if (anchor) {
+        const a = String(node.anchor || 'top-left');
+        anchor.value = [...anchor.options].some((o) => o.value === a) ? a : 'top-left';
+      }
+      const props = node.props || {};
+      const w = field('#uiWidth');
+      const h = field('#uiHeight');
+      if (w) w.value = String(Number(props.width) || 220);
+      if (h) h.value = String(Number(props.height) || 168);
+      const ox = field('#uiOffsetX');
+      const oy = field('#uiOffsetY');
+      if (ox) ox.value = String(Number(node.offsetX) || 0);
+      if (oy) oy.value = String(Number(node.offsetY) || 0);
+      const setSlice = (sel, v) => { const el = field(sel); if (el) el.value = String(v); };
+      setSlice('#uiSliceTop', ns.top);
+      setSlice('#uiSliceRight', ns.right);
+      setSlice('#uiSliceBottom', ns.bottom);
+      setSlice('#uiSliceLeft', ns.left);
+    };
+    const renderPreview = () => {
+      if (!preview || !ta) return null;
+      try {
+        const layout = JSON.parse(ta.value);
+        if (!layout || typeof layout !== 'object') throw new Error('el layout debe ser un objeto');
+        this.uiLayoutText = ta.value;
+        this.ui.mount(preview, layout, {
+          hello: () => { this.onToast('Botón declarativo pulsado: hello.'); this.audio?.ui('click'); },
+          close: () => { this.onToast('Botón declarativo pulsado: close.'); this.audio?.ui('close'); },
+        });
+        const node = this.ui.findNineSliceNode(layout);
+        if (node) this._bindUiPreviewDrag(preview, node, ta, status, layout);
+        syncControls(node);
+        if (status) status.textContent = node ? 'Layout válido y montado. Arrastra el panel para colocarlo.' : 'Layout montado sin panel 9-slice.';
+        return { layout, node };
+      } catch (err) {
+        if (preview) preview.textContent = `Error de layout: ${err.message}`;
+        if (status) status.textContent = 'Error de JSON.';
+        return null;
+      }
+    };
+    const applyControls = () => {
+      if (!ta) return null;
+      let layout = null;
+      try {
+        layout = JSON.parse(ta.value);
+        if (!layout || typeof layout !== 'object') throw new Error('el layout debe ser un objeto');
+      } catch (err) {
+        if (status) status.textContent = `Error de JSON: ${err.message}`;
+        this.onToast(`Layout inválido: ${err.message}`);
+        return null;
+      }
+      const node = this.ui.findNineSliceNode(layout);
+      if (!node) {
+        if (status) status.textContent = 'No hay nodo image con nineSlice en el layout.';
+        this.onToast('Añade un nodo image con nineSlice para editarlo.');
+        return null;
+      }
+      const slice = (sel) => Math.max(0, Math.min(32, Math.round(Number(field(sel)?.value) || 0)));
+      node.nineSlice = {
+        top: slice('#uiSliceTop'),
+        right: slice('#uiSliceRight'),
+        bottom: slice('#uiSliceBottom'),
+        left: slice('#uiSliceLeft'),
+      };
+      if ('slice' in node) delete node.slice;
+      node.anchor = field('#uiAnchor')?.value || 'bottom-right';
+      node.offsetX = Math.round(Number(field('#uiOffsetX')?.value) || 0);
+      node.offsetY = Math.round(Number(field('#uiOffsetY')?.value) || 0);
+      node.props = { ...(node.props || {}) };
+      node.props.width = Math.max(64, Math.round(Number(field('#uiWidth')?.value) || 220));
+      node.props.height = Math.max(48, Math.round(Number(field('#uiHeight')?.value) || 168));
+      this.uiLayoutText = JSON.stringify(layout, null, 2);
+      ta.value = this.uiLayoutText;
+      renderPreview();
+      this.applyUiHud();
+      if (status) status.textContent = 'Panel 9-slice actualizado en la vista previa.';
+      this.onToast('Panel 9-slice actualizado.');
+      return node;
+    };
+    if (ta) ta.addEventListener('input', () => { this.uiLayoutText = ta.value; });
+    field('#uiApply')?.addEventListener('click', () => {
+      const res = renderPreview();
+      if (!res) return;
+      const applied = res.node ? this.applyUiHud() : 0;
+      if (!status) return;
+      if (!res.node) status.textContent = 'Layout aplicado a la vista previa (sin panel 9-slice).';
+      else status.textContent = applied ? 'Layout aplicado a la vista previa y al HUD.' : 'Layout aplicado a la vista previa.';
+    });
+    field('#uiApplyPanel')?.addEventListener('click', applyControls);
+    field('#uiThemeApply')?.addEventListener('click', () => {
+      const name = field('#uiTheme')?.value || 'bosque';
+      this.ui.applyTheme(name);
+      this.onToast(`Tema aplicado: ${name}`);
+      renderPreview();
+      this.applyUiHud();
+      if (status) status.textContent = `Tema aplicado: ${name}.`;
+    });
+    const applyHudTarget = (id, label) => {
+      if (ta) this.uiLayoutText = ta.value;
+      const applied = this.ui.applyHudLayout(this.uiLayoutText, [id]);
+      if (!applied) {
+        if (status) status.textContent = 'El layout necesita un nodo image con nineSlice.';
+        this.onToast(`No se pudo aplicar el panel al ${label}.`);
+        return;
+      }
+      this.hudTargets.add(id);
+      if (status) status.textContent = `Panel 9-slice aplicado al ${label}.`;
+      this.onToast(`Panel 9-slice aplicado al ${label}.`);
+    };
+    field('#uiHudQuest')?.addEventListener('click', () => applyHudTarget('questPanel', 'diario'));
+    field('#uiHudCraft')?.addEventListener('click', () => applyHudTarget('craftPanel', 'crafteo'));
+    renderPreview();
+  }
+
+  // ---------- Partículas ----------
+  _buildParticlesTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Editor de partículas</h3>
+        <div class="editor-grid">
+          <div class="field-row"><label>Cantidad</label><input type="number" id="pCount" min="1" max="200" value="28"></div>
+          <div class="field-row"><label>Velocidad</label><input type="number" id="pSpeed" min="0.1" max="12" step="0.1" value="4.2"></div>
+          <div class="field-row"><label>Vida</label><input type="number" id="pLife" min="0.1" max="6" step="0.1" value="0.9"></div>
+          <div class="field-row"><label>Gravedad</label><input type="number" id="pGravity" min="-8" max="12" step="0.1" value="2.2"></div>
+          <div class="field-row"><label>Tamaño</label><input type="number" id="pSize" min="2" max="30" step="1" value="8"></div>
+          <div class="field-row"><label>Color</label><input type="color" id="pColor" value="#ffd27d"></div>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="pLaunch" data-focusable>Lanzar estallido</button>
+          <button type="button" class="btn ghost small" id="pToWorld" data-focusable>Aplicar al mundo</button>
+          <button type="button" class="btn ghost small" id="pClear" data-focusable>Limpiar</button>
+        </div>
+      </div>
+      <canvas class="particle-stage" id="particleStage" width="360" height="160"></canvas>
+    `;
+    const canvas = this.bodyEl.querySelector('#particleStage');
+    const ctx = canvas ? canvas.getContext('2d') : null;
+    const system = new ParticleSystem(0x77aa11);
+    system.maxParticles = 380;
+    this.particlePreview = { system, canvas, ctx, active: true };
+    const params = () => ({
+      count: Math.max(1, Math.min(200, Number(this.bodyEl.querySelector('#pCount')?.value) || 28)),
+      speed: Math.max(0.1, Number(this.bodyEl.querySelector('#pSpeed')?.value) || 4.2),
+      life: Math.max(0.1, Number(this.bodyEl.querySelector('#pLife')?.value) || 0.9),
+      gravity: Number(this.bodyEl.querySelector('#pGravity')?.value) || 0,
+      size: Math.max(2, Number(this.bodyEl.querySelector('#pSize')?.value) || 8),
+      color: parseHexColor(this.bodyEl.querySelector('#pColor')?.value),
+    });
+    const launch = () => {
+      const p = params();
+      system.clear();
+      system.burst(0, 0, { count: p.count, speed: p.speed, life: p.life, size: p.size, gravity: p.gravity, drag: 2.4, color: p.color, frame: 'fx_spark', glow: 1.5 });
+      this.renderParticlePreview();
+    };
+    this.bodyEl.querySelector('#pLaunch')?.addEventListener('click', launch);
+    this.bodyEl.querySelector('#pClear')?.addEventListener('click', () => { system.clear(); this.renderParticlePreview(); });
+    this.bodyEl.querySelector('#pToWorld')?.addEventListener('click', () => {
+      const p = params();
+      const cam = this.engine.camera;
+      this.engine.particles.burst(cam.x, cam.y, {
+        count: p.count, speed: p.speed, life: p.life, size: p.size,
+        gravity: p.gravity, drag: 2.4, color: p.color, frame: 'fx_spark', glow: 1.5, collisions: true,
+      });
+      this.onToast('Estallido lanzado en el mundo.');
+    });
+    launch();
+  }
+
+  renderParticlePreview() {
+    const pp = this.particlePreview;
+    if (!pp || !pp.ctx || !pp.canvas) return;
+    const ctx = pp.ctx, W = pp.canvas.width, H = pp.canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#09221c'); g.addColorStop(1, '#05120f');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = 'rgba(153,202,177,0.1)';
+    for (let x = 0; x < W; x += 24) { ctx.beginPath(); ctx.moveTo(x + 0.5, 0); ctx.lineTo(x + 0.5, H); ctx.stroke(); }
+    for (let y = 0; y < H; y += 24) { ctx.beginPath(); ctx.moveTo(0, y + 0.5); ctx.lineTo(W, y + 0.5); ctx.stroke(); }
+    const scale = 26;
+    for (let i = 0; i < pp.system.particles.length; i++) {
+      const p = pp.system.particles[i];
+      const x = W / 2 + p.x * scale;
+      const y = H * 0.45 + p.y * scale;
+      const a = Math.max(0, Math.min(1, p.life / p.maxLife));
+      ctx.globalAlpha = a * (p.alpha ?? 1);
+      ctx.fillStyle = `rgb(${Math.round(p.color[0] * 255)},${Math.round(p.color[1] * 255)},${Math.round(p.color[2] * 255)})`;
+      ctx.beginPath();
+      ctx.arc(x, y, Math.max(1, p.size * 0.42), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = 'rgba(233,245,238,.55)';
+    ctx.font = '9px monospace';
+    ctx.fillText('partículas: ' + pp.system.particles.length, 8, 14);
+  }
+
+  // ---------- Script / Mods ----------
+  _buildScriptTab() {
+    const mods = this.mods.list();
+    if (!mods.some((m) => m.id === this.currentModId)) this.currentModId = mods[0]?.id || '';
+    const mod = this.mods.get(this.currentModId);
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Mods por capas</h3>
+        <div class="field-row"><label>Mod</label><select id="modSel">${mods.map((m) => `<option value="${m.id}"${m.id === this.currentModId ? ' selected' : ''}>${m.name} · capa ${m.layer}</option>`).join('')}</select></div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="modNew" data-focusable>Nuevo mod personalizado</button>
+          <span class="muted" id="modInfo">${mod ? `${mod.file} · ${mod.enabled ? 'activo' : 'inactivo'} · ProbonScript` : 'Sin mods'}</span>
+        </div>
+      </div>
+      <div class="editor-section">
+        <h3>ProbonScript</h3>
+        <textarea id="scriptCode" class="code-editor" style="min-height:230px" spellcheck="false" placeholder="// Edita el mod y aplica..."></textarea>
+        <div id="scriptSuggest" class="tool-row" style="margin-top:6px"></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="scriptApply" data-focusable>Validar y aplicar · hot reload</button>
+          <button type="button" class="btn ghost small" id="scriptReset" data-focusable>Descartar cambios</button>
+          <button type="button" class="btn ghost small" id="scriptSample" data-focusable>Ver ejemplo</button>
+        </div>
+        <p class="muted" id="scriptStatus"></p>
+      </div>
+    `;
+    const sel = this.bodyEl.querySelector('#modSel');
+    const ta = this.bodyEl.querySelector('#scriptCode');
+    const status = this.bodyEl.querySelector('#scriptStatus');
+    const info = this.bodyEl.querySelector('#modInfo');
+    const suggestions = this.bodyEl.querySelector('#scriptSuggest');
+    const setMod = (id) => {
+      this.currentModId = id;
+      const m = this.mods.get(id);
+      if (ta) ta.value = m ? m.source : '';
+      if (status) status.textContent = m?.error ? `Error de carga: ${m.error}` : '';
+      if (info) info.textContent = m ? `${m.file} · capa ${m.layer} · ${m.enabled ? 'activo' : 'inactivo'}` : 'Sin mods';
+      this._updateScriptSuggestions();
+    };
+    const insertSuggestion = (text) => {
+      if (!ta) return;
+      const start = ta.selectionStart || ta.value.length;
+      const end = ta.selectionEnd || ta.value.length;
+      ta.value = ta.value.slice(0, start) + text + ta.value.slice(end);
+      const pos = start + text.length;
+      ta.focus();
+      ta.setSelectionRange(pos, pos);
+      this._updateScriptSuggestions();
+    };
+    this._updateScriptSuggestions = () => {
+      if (!suggestions || !ta) return;
+      const before = ta.value.slice(0, ta.selectionStart || ta.value.length);
+      const m = before.match(/[A-Za-z0-9_.]*$/);
+      const prefix = m ? m[0] : '';
+      const list = this.mods.getCompletions(prefix);
+      suggestions.innerHTML = '';
+      for (const c of list.slice(0, 10)) {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = 'btn ghost small'; b.textContent = c; b.dataset.focusable = '';
+        b.addEventListener('click', () => insertSuggestion(c));
+        suggestions.appendChild(b);
+      }
+    };
+    if (sel) sel.addEventListener('change', () => setMod(sel.value));
+    if (ta) {
+      ta.addEventListener('input', () => this._updateScriptSuggestions());
+      ta.addEventListener('click', () => this._updateScriptSuggestions());
+      ta.addEventListener('keyup', () => this._updateScriptSuggestions());
+    }
+    setMod(this.currentModId);
+    this.bodyEl.querySelector('#scriptApply')?.addEventListener('click', () => {
+      const m = this.mods.get(this.currentModId);
+      if (!m || !ta) return;
+      const ok = this.mods.reload(m.id, ta.value);
+      const updated = this.mods.get(m.id);
+      if (ok) {
+        try {
+          if (m.id === 'custom') localStorage.setItem('probon.mod.custom', ta.value);
+        } catch (err) { /* almacenamiento no disponible */ }
+      }
+      if (status) status.textContent = ok ? 'Aplicado en caliente. El mod está activo.' : `Error: ${updated?.error || 'no se pudo cargar'}`;
+      this.onToast(ok ? `Mod recargado: ${m.name}` : `Error en ${m.name}: ${updated?.error}`);
+      if (info) info.textContent = `${updated.file} · capa ${updated.layer} · ${updated.enabled ? 'activo' : 'inactivo'}`;
+      this.audio?.ui(ok ? 'click' : 'error');
+    });
+    this.bodyEl.querySelector('#scriptReset')?.addEventListener('click', () => {
+      const m = this.mods.get(this.currentModId);
+      if (m && ta) { ta.value = m.source; this.onToast('Cambios descartados.'); }
+      this._updateScriptSuggestions();
+    });
+    this.bodyEl.querySelector('#scriptSample')?.addEventListener('click', () => {
+      const m = this.mods.get(this.currentModId);
+      if (m && ta) { ta.value = m.source; this.onToast('Source actual mostrado.'); }
+    });
+    this.bodyEl.querySelector('#modNew')?.addEventListener('click', () => {
+      if (this.mods.get('custom')) {
+        this.currentModId = 'custom';
+        const s = this.mods.get('custom');
+        if (ta) ta.value = s.source;
+        if (sel) { sel.value = 'custom'; }
+        this.onToast('Mod personalizado seleccionado.');
+        return;
+      }
+      const ok = this.mods.addCustom(CUSTOM_MOD_TEMPLATE, 'Mod personalizado');
+      if (ok) {
+        this.onToast('Mod personalizado creado en capa 1.');
+        this.currentModId = 'custom';
+        this.showTab('script');
+      } else {
+        this.onToast(`No se pudo crear el mod: ${this.mods.get('custom')?.error || 'error'}`);
+      }
+    });
+  }
+
+  _updateScriptSuggestions() {}
+
+  // ---------- Importar ----------
+  _rememberAtlasImport(record) {
+    if (!record) return;
+    const idx = this.atlasImports.findIndex((r) => r.name === record.name);
+    if (idx >= 0) this.atlasImports[idx] = record;
+    else this.atlasImports.push(record);
+  }
+
+  getAtlasImports() {
+    try { return JSON.parse(JSON.stringify(this.atlasImports || [])); } catch (err) { return []; }
+  }
+
+  _refreshImportAtlasUi() {
+    const select = this.bodyEl?.querySelector('#importFrameSelect');
+    const summary = this.bodyEl?.querySelector('#importAtlasSummary');
+    const spawn = this.bodyEl?.querySelector('#importSpawn');
+    const names = [];
+    const seen = new Set();
+    for (const rec of this.atlasImports || []) {
+      for (const name of rec.frameNames || []) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    if (select) {
+      const prev = select.value;
+      select.innerHTML = '';
+      if (!names.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'Sin frames importados';
+        select.appendChild(opt);
+        select.disabled = true;
+      } else {
+        for (const name of names) {
+          const opt = document.createElement('option');
+          opt.value = name;
+          opt.textContent = name;
+          select.appendChild(opt);
+        }
+        select.disabled = false;
+        if (names.includes(prev)) select.value = prev;
+      }
+      if (spawn) spawn.disabled = !names.length;
+    }
+    if (summary) {
+      const total = (this.atlasImports || []).length;
+      summary.textContent = total
+        ? `${total} hoja${total === 1 ? '' : 's'} · ${names.length} frame${names.length === 1 ? '' : 's'} en el proyecto.`
+        : 'Sin atlas externos importados.';
+    }
+  }
+
+  _spawnImportedSprite(frameName) {
+    if (!frameName) { this.onToast('Elige un frame importado.'); return false; }
+    if (!this.engine || !this.game || !this.engine.atlas) return false;
+    if (!this.engine.atlas.frames || !this.engine.atlas.frames[frameName]) {
+      this.onToast(`El frame "${frameName}" aún no está en el atlas; reimporta el PNG.`);
+      return false;
+    }
+    let pt = { tx: 0, ty: 0 };
+    try {
+      if (this.game._entityTile && this.game.playerId !== undefined) pt = this.game._entityTile(this.game.playerId) || pt;
+    } catch (err) { /* usar origen */ }
+    const id = this.engine.spawnSprite({
+      x: pt.tx + 1.5, y: pt.ty + 0.5, frame: frameName, layer: 1, outline: 1, shadow: 50,
+    });
+    if (id === undefined || id === null || id < 0) {
+      this.onToast(`No se pudo crear el sprite con "${frameName}".`);
+      return false;
+    }
+    this.game._hudDirty = true;
+    this.onToast(`Sprite creado con el frame importado "${frameName}" (entidad ${id}), sin reiniciar.`);
+    return true;
+  }
+
+  applyAtlasImports(records) {
+    const list = Array.isArray(records)
+      ? records.filter((r) => r && typeof r === 'object' && typeof r.imageDataURL === 'string' && typeof r.jsonText === 'string')
+      : [];
+    this.atlasImports = list.map((r) => ({
+      ...r,
+      frameNames: Array.isArray(r.frameNames) ? r.frameNames.slice() : [],
+    }));
+    this._refreshImportAtlasUi();
+    if (!this.atlasImports.length) return Promise.resolve({ ok: 0, failed: 0 });
+    let ok = 0, failed = 0;
+    const jobs = this.atlasImports.map((rec) => new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const res = importAtlasSheet(rec.kind || 'aseprite', rec.jsonText, img, this.engine, this.game);
+          rec.frameNames = res.names.slice();
+          ok++;
+        } catch (err) {
+          failed++;
+          this.onToast(`Atlas externo "${rec.name || 'atlas'}": ${err.message}`);
+        }
+        resolve();
+      };
+      img.onerror = () => {
+        failed++;
+        this.onToast(`Atlas externo "${rec.name || 'atlas'}": no se pudo decodificar el PNG guardado.`);
+        resolve();
+      };
+      img.src = rec.imageDataURL;
+    }));
+    return Promise.all(jobs).then(() => {
+      this._refreshImportAtlasUi();
+      if (ok) {
+        this.game._hudDirty = true;
+        this.onToast(`Atlas externos restaurados al cargar el proyecto: ${ok} hoja${ok === 1 ? '' : 's'}.`);
+      }
+      return { ok, failed };
+    });
+  }
+
+  _buildImportTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Reimportar PNG + atlas externo</h3>
+        <p class="muted">Aseprite o TexturePacker: carga la imagen PNG y su JSON de frames. Las regiones se registran en el atlas de Probon, se regeneran textura y mapa de normales y el render se actualiza sin reiniciar.</p>
+        <div class="field-row"><label>Formato</label><select id="importAtlasKind">
+          <option value="aseprite">Aseprite JSON</option>
+          <option value="texturepacker">TexturePacker JSON</option>
+        </select></div>
+        <div class="field-row"><label>PNG</label><input type="file" id="importPng" accept=".png,image/png"></div>
+        <div class="field-row"><label>JSON frames</label><input type="file" id="importAtlasJsonFile" accept=".json,application/json"></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="importAtlasApply" data-focusable>Reimportar en el atlas</button>
+          <span class="muted" id="importAtlasMsg">Sin PNG seleccionado.</span>
+        </div>
+      </div>
+      <div class="editor-section">
+        <h3>Frames importados en el proyecto</h3>
+        <div class="field-row"><label>Frame</label><select id="importFrameSelect"></select></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="importSpawn" data-focusable>Crear sprite en el juego</button>
+          <span class="muted" id="importAtlasSummary">Sin atlas externos importados.</span>
+        </div>
+        <p class="muted">El sprite se crea junto al jugador con el frame elegido; el render lo muestra al instante, sin reiniciar.</p>
+      </div>
+      <div class="editor-section">
+        <h3>Importar contenido</h3>
+        <div class="field-row"><label>Formato</label><select id="importKind">
+          <option value="tiled">Tiled JSON (mapa)</option>
+          <option value="ldtk">LDtk JSON (mapa)</option>
+          <option value="aseprite">Aseprite JSON (frames)</option>
+          <option value="texturepacker">TexturePacker JSON (atlas)</option>
+          <option value="spine">Spine JSON (esqueleto)</option>
+          <option value="dragonbones">DragonBones JSON (esqueleto)</option>
+        </select></div>
+        <div class="field-row"><label>Archivo</label><input type="file" id="importFile" accept=".json,application/json"></div>
+        <textarea id="importJson" class="json-editor" style="min-height:140px" spellcheck="false" placeholder="Pega aquí el JSON..."></textarea>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="importApply" data-focusable>Importar</button>
+          <span class="muted" id="importStatus"></span>
+        </div>
+        <p class="muted">Tiled/LDtk aplican la rejilla alrededor del jugador. Aseprite/TexturePacker sin PNG leen solo metadatos; para reimportarlos de verdad usa la sección PNG + atlas de arriba. Spine/DragonBones cargan un esqueleto en RigLab.</p>
+      </div>
+    `;
+    const kind = this.bodyEl.querySelector('#importKind');
+    const ta = this.bodyEl.querySelector('#importJson');
+    const status = this.bodyEl.querySelector('#importStatus');
+    const file = this.bodyEl.querySelector('#importFile');
+    if (file && ta) file.addEventListener('change', () => {
+      const f = file.files && file.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { ta.value = String(reader.result || ''); if (status) status.textContent = `Archivo cargado: ${f.name}`; };
+      reader.readAsText(f);
+    });
+    this.bodyEl.querySelector('#importApply')?.addEventListener('click', () => {
+      const k = kind?.value || 'tiled';
+      const text = ta?.value || '';
+      try {
+        let msg;
+        if (k === 'spine') { this.rigLab.importSpine(text); msg = 'Spine importado en RigLab.'; }
+        else if (k === 'dragonbones') { this.rigLab.importDragonBones(text); msg = 'DragonBones importado en RigLab.'; }
+        else msg = importJsonByKind(k, text, this.game);
+        if (status) status.textContent = msg;
+        this.onToast(msg);
+        this.audio?.ui('click');
+      } catch (err) {
+        if (status) status.textContent = `Error: ${err.message}`;
+        this.onToast(`Importación fallida: ${err.message}`);
+        this.audio?.ui('error');
+      }
+    });
+
+    const atlasMsg = this.bodyEl.querySelector('#importAtlasMsg');
+    let pngPending = null;
+    let atlasJson = { text: '', name: '' };
+    this.bodyEl.querySelector('#importPng')?.addEventListener('change', () => {
+      const input = this.bodyEl.querySelector('#importPng');
+      const f = input?.files && input.files[0];
+      pngPending = null;
+      if (!f) {
+        if (atlasMsg) atlasMsg.textContent = 'Sin PNG seleccionado.';
+        return;
+      }
+      if (!/^image\/png$/i.test(f.type || '') && !/\.png$/i.test(f.name || '')) {
+        if (atlasMsg) atlasMsg.textContent = `Error: "${f.name}" no es un PNG.`;
+        this.onToast('Selecciona un archivo PNG (.png).');
+        if (input) input.value = '';
+        return;
+      }
+      if (atlasMsg) atlasMsg.textContent = `Leyendo ${f.name}…`;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const dataURL = String(reader.result || '');
+        const img = new Image();
+        img.onload = () => {
+          pngPending = { name: f.name, dataURL, image: img };
+          if (atlasMsg) atlasMsg.textContent = `PNG cargado: ${f.name} (${img.naturalWidth || img.width}×${img.naturalHeight || img.height}).`;
+        };
+        img.onerror = () => {
+          pngPending = null;
+          if (atlasMsg) atlasMsg.textContent = `Error: no se pudo decodificar el PNG ${f.name}.`;
+          this.onToast(`PNG inválido: ${f.name}`);
+        };
+        img.src = dataURL;
+      };
+      reader.onerror = () => {
+        pngPending = null;
+        if (atlasMsg) atlasMsg.textContent = `Error al leer el PNG ${f.name}.`;
+      };
+      reader.readAsDataURL(f);
+    });
+    this.bodyEl.querySelector('#importAtlasJsonFile')?.addEventListener('change', () => {
+      const input = this.bodyEl.querySelector('#importAtlasJsonFile');
+      const f = input?.files && input.files[0];
+      if (!f) { atlasJson = { text: '', name: '' }; return; }
+      const reader = new FileReader();
+      reader.onload = () => {
+        atlasJson = { text: String(reader.result || ''), name: f.name };
+        if (atlasMsg) atlasMsg.textContent = `JSON cargado: ${f.name}.`;
+      };
+      reader.onerror = () => { if (atlasMsg) atlasMsg.textContent = `Error al leer el JSON ${f.name}.`; };
+      reader.readAsText(f);
+    });
+    this.bodyEl.querySelector('#importAtlasApply')?.addEventListener('click', () => {
+      if (!pngPending || !pngPending.image) {
+        if (atlasMsg) atlasMsg.textContent = 'Error: carga primero un PNG válido.';
+        this.onToast('Carga un PNG para reimportar el atlas.');
+        return;
+      }
+      if (!atlasJson.text) {
+        if (atlasMsg) atlasMsg.textContent = 'Error: carga el JSON de frames (Aseprite o TexturePacker).';
+        this.onToast('Carga el JSON de frames.');
+        return;
+      }
+      const atlasKind = this.bodyEl.querySelector('#importAtlasKind')?.value || 'aseprite';
+      try {
+        const res = importAtlasSheet(atlasKind, atlasJson.text, pngPending.image, this.engine, this.game);
+        this._rememberAtlasImport({
+          name: pngPending.name || 'atlas.png',
+          kind: res.kind,
+          jsonName: atlasJson.name || 'frames.json',
+          jsonText: atlasJson.text,
+          imageDataURL: pngPending.dataURL,
+          frameNames: res.names.slice(),
+        });
+        this._refreshImportAtlasUi();
+        if (atlasMsg) atlasMsg.textContent = res.message;
+        this.onToast(res.message);
+        this.audio?.ui('click');
+      } catch (err) {
+        if (atlasMsg) atlasMsg.textContent = `Error: ${err.message}`;
+        this.onToast(`Atlas externo: ${err.message}`);
+        this.audio?.ui('error');
+      }
+    });
+    this.bodyEl.querySelector('#importSpawn')?.addEventListener('click', () => {
+      const sel = this.bodyEl.querySelector('#importFrameSelect');
+      this._spawnImportedSprite(sel?.value || '');
+      this.audio?.ui('click');
+    });
+    this._refreshImportAtlasUi();
+  }
+
+  // ---------- Consola ----------
+  _buildConsoleTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Consola en runtime</h3>
+        <div class="log-list" id="consoleLog" role="log" aria-live="polite"></div>
+        <div class="tool-row" style="margin-top:7px">
+          <input type="text" id="consoleInput" placeholder="help · give wood 5 · weather storm · eval = 1+2" autocomplete="off" spellcheck="false" style="flex:1">
+          <button type="button" class="btn accent small" id="consoleRun" data-focusable>Ejecutar</button>
+        </div>
+        <p class="muted">REPL: escribe <b>=</b> seguido de una expresión o usa <b>eval</b>. Ejemplos: <b>stress sprites 10000</b>, <b>tp 8 4</b>, <b>time 0.85</b>.</p>
+      </div>
+    `;
+    this._renderConsoleLog();
+    const input = this.bodyEl.querySelector('#consoleInput');
+    const run = () => {
+      if (!input) return;
+      const line = input.value.trim();
+      if (!line) return;
+      input.value = '';
+      this.consoleHistory.push(line);
+      this.executeCommand(line);
+      input.focus();
+    };
+    this.bodyEl.querySelector('#consoleRun')?.addEventListener('click', run);
+    input?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); run(); }
+      else if (e.key === 'ArrowUp') {
+        if (!this.consoleHistory.length) return;
+        e.preventDefault();
+        this.consoleIndex = Math.max(-this.consoleHistory.length, (this.consoleIndex ?? -this.consoleHistory.length) - 1);
+        input.value = this.consoleHistory[(this.consoleHistory.length + this.consoleIndex) % this.consoleHistory.length] || '';
+      }
+    });
+  }
+
+  _log(text, type = '') {
+    const time = new Date().toLocaleTimeString('es-ES', { hour12: false });
+    this.consoleLog.push({ text: String(text), type, time });
+    if (this.consoleLog.length > 240) this.consoleLog.shift();
+    this._renderConsoleLog();
+  }
+
+  _renderConsoleLog() {
+    const el = this.bodyEl?.querySelector('#consoleLog');
+    if (!el) return;
+    el.innerHTML = '';
+    for (const line of this.consoleLog) {
+      const d = document.createElement('div');
+      d.className = line.type;
+      d.textContent = `[${line.time}] ${line.text}`;
+      el.appendChild(d);
+    }
+    el.scrollTop = el.scrollHeight;
+  }
+
+  executeCommand(line) {
+    this._log(`> ${line}`, '');
+    const trimmed = line.trim();
+    if (trimmed.startsWith('=')) {
+      try {
+        const v = this.mods.runREPL(trimmed.slice(1));
+        this._log(`= ${fmt(v)}`, 'ok');
+      } catch (err) { this._log(err.message, 'err'); }
+      return;
+    }
+    const parts = trimmed.split(/\s+/);
+    const cmd = (parts[0] || '').toLowerCase();
+    const arg = (i, def = '') => parts[i] ?? def;
+    const rest = (start) => parts.slice(start).join(' ');
+    const player = () => this.game._entityTile(this.game.playerId);
+    const ok = (t) => this._log(t, 'ok');
+    const err = (t) => this._log(t, 'err');
+    switch (cmd) {
+      case 'help':
+        ok('give <item> [n] · weather <clear|cloudy|rain|storm|snow> · time <0..1|day|night> · tp <x> <y>');
+        ok('spawn colonist|enemy · stress sprites [n] · stress clear · mods · reload_script [id] · eval <código>');
+        ok('save · seed · profile · inspect [id] · test · clear · pause · resume');
+        break;
+      case 'give': {
+        const id = arg(1), n = Math.max(1, parseInt(arg(2, '1'), 10) || 1);
+        if (!this.game.data.items[id]) { err(`Ítem desconocido: ${id}`); break; }
+        this.game.addItem(id, n); this.game._ensureHotbar(); this.game.updateQuests();
+        ok(`+${n} ${this.game.data.items[id].name} (tienes ${this.game.countItem(id)}).`);
+        break;
+      }
+      case 'weather': {
+        const k = arg(1).toLowerCase();
+        if (!WEATHER_NAMES[k]) { err('Clima desconocido. Usa: clear, cloudy, rain, storm, snow.'); break; }
+        this.game.setWeather(k); ok(`Clima: ${WEATHER_NAMES[k]}.`); break;
+      }
+      case 'time': {
+        const v = arg(1).toLowerCase();
+        if (v === 'day') this.game.setTimeOfDay(0.45);
+        else if (v === 'night') this.game.setTimeOfDay(0.9);
+        else if (v === 'dawn') this.game.setTimeOfDay(0.28);
+        else if (v === 'sunset') this.game.setTimeOfDay(0.74);
+        else this.game.setTimeOfDay(parseFloat(v));
+        ok(`Hora del mundo: ${this.game.getHudState().timeText}.`); break;
+      }
+      case 'tp': {
+        const tx = Math.round(parseFloat(arg(1, '0'))), ty = Math.round(parseFloat(arg(2, '0')));
+        if (!Number.isFinite(tx) || !Number.isFinite(ty)) { err('Uso: tp <x> <y>'); break; }
+        const t = this.game.ecs.component('transform');
+        t.x[this.game.playerId] = Math.round((tx + 0.5) * FP);
+        t.y[this.game.playerId] = Math.round((ty + 0.5) * FP);
+        this.game.removedResources.add(`${tx},${ty}`);
+        const chunk = this.engine.stream.primeSync(tx, ty, 1);
+        this.engine.camera.x = tx + 0.5; this.engine.camera.y = ty + 0.5;
+        ok(`Jugador en (${tx},${ty}) · ${chunk.length} chunks asegurados.`);
+        break;
+      }
+      case 'spawn': {
+        const what = arg(1).toLowerCase();
+        const p = player();
+        if (what === 'colonist') {
+          const spot = this.game._findFreeTileNear(p.tx, p.ty, 1, 3);
+          if (!spot) { err('No hay casilla libre.'); break; }
+          const id = this.game._createColonist(Math.round((spot.tx + 0.5) * FP), Math.round((spot.ty + 0.5) * FP));
+          ok(`Colono creado: ${id}.`);
+        } else if (what === 'enemy') {
+          const id = this.game._spawnEnemyNearPlayer();
+          ok(id ? `Limo creado: ${id}.` : 'No se pudo crear el limo.');
+        } else err('Uso: spawn colonist|enemy');
+        break;
+      }
+      case 'stress': {
+        const what = arg(1).toLowerCase();
+        if (what === 'clear') { this.clearStress(); ok('Estrés eliminado.'); break; }
+        if (what === 'sprites') { const n = parseInt(arg(2, '10000'), 10) || 10000; this.runSpriteStress(n); ok(`Stress de ${n} sprites creado.`); break; }
+        err('Uso: stress sprites [n] | stress clear');
+        break;
+      }
+      case 'mods': {
+        ok(this.mods.list().map((m) => `${m.id} (capa ${m.layer}, ${m.enabled ? 'activo' : 'inactivo'}${m.error ? ', error: ' + m.error : ''})`).join(' · '));
+        break;
+      }
+      case 'reload_script': {
+        const id = arg(1) || BUILTIN_MOD_ID;
+        const okr = this.mods.reload(id);
+        if (okr) ok(`Script recargado: ${id}`); else err(`Error al recargar ${id}: ${this.mods.get(id)?.error || 'no existe'}`);
+        break;
+      }
+      case 'reload_data':
+        this.game._ensureHotbar(); this.game._hudDirty = true; ok('Datos y catálogo refrescados en runtime.'); break;
+      case 'save':
+        ok(this.game.save() ? 'Partida guardada.' : 'No se pudo guardar.'); break;
+      case 'seed':
+        ok(`Seed: ${this.engine.seed} · chunks: ${this.engine.stream.stats.loaded}`); break;
+      case 'profile': {
+        const r = this.engine.profiler.report({
+          fps: this.engine.fps, drawCalls: this.engine.renderer.drawCalls,
+          entities: this.engine.ecs.aliveCount, chunks: this.engine.stream.stats.loaded,
+        });
+        ok(`FPS ${r.fps?.toFixed?.(1) || this.engine.fps.toFixed(1)} · frame ${r.frameAvg.toFixed(2)} ms (p95 ${r.frameP95.toFixed(2)}) · mem ${r.memoryMB.toFixed(1)} MB · drawCalls ${r.drawCalls}`);
+        for (const s of r.systems.slice(0, 6)) ok(`  ${s.name}: avg ${s.avg.toFixed(3)} ms · p95 ${s.p95.toFixed(3)} · max ${s.max.toFixed(3)}`);
+        break;
+      }
+      case 'inspect': {
+        const id = parseInt(arg(1, String(this.game.playerId)), 10);
+        if (!this.engine.ecs.alive[id]) { err(`Entidad ${id} no está viva.`); break; }
+        this.inspectedId = id;
+        ok(`Entidad ${id}: ${this.describeEntity(id)}`);
+        break;
+      }
+      case 'test': {
+        try {
+          const results = runTests(this.engine, this.game);
+          let pass = 0;
+          for (const r of results) { this._log(`${r.ok ? 'OK' : 'FALLO'} · ${r.name}${r.ok ? '' : ' · ' + r.message}`, r.ok ? 'ok' : 'err'); if (r.ok) pass++; }
+          ok(`Pruebas: ${pass}/${results.length} correctas.`);
+        } catch (e) { err(`Pruebas fallaron al ejecutarse: ${e.message}`); }
+        break;
+      }
+      case 'clear': this.consoleLog = []; this._renderConsoleLog(); break;
+      case 'pause': this.engine.setPaused(true); ok('Simulación pausada.'); break;
+      case 'resume': this.engine.setPaused(false); ok('Simulación reanudada.'); break;
+      case 'eval': {
+        try { ok(fmt(this.mods.runREPL(rest(1)))); } catch (e) { err(e.message); }
+        break;
+      }
+      default:
+        err(`Comando desconocido: ${cmd}. Escribe 'help'.`);
+    }
+    this.game._hudDirty = true;
+  }
+
+  describeEntity(id) {
+    const ecs = this.engine.ecs;
+    const parts = [];
+    for (const [name, comp] of ecs.components) {
+      if (!(ecs.masks[id] & comp.bit)) continue;
+      parts.push(`${name}(${comp.specs.map((s) => `${s.field}=${fmt(comp.arrays[s.field][id])}`).join(' ')})`);
+    }
+    return parts.join(' ');
+  }
+
+  runSpriteStress(n = 10000) {
+    this.clearStress();
+    const max = Math.min(n, 14000);
+    const cols = Math.ceil(Math.sqrt(max));
+    const spacing = 0.27;
+    const cam = this.engine.camera;
+    const total = Math.min(max, 14000);
+    const rows = Math.ceil(total / cols);
+    const x0 = cam.x - (cols * spacing) / 2;
+    const y0 = cam.y - (rows * spacing) / 2;
+    let made = 0;
+    for (let i = 0; i < total; i++) {
+      const cx = i % cols, cy = Math.floor(i / cols);
+      const id = this.engine.spawnSprite({
+        x: x0 + cx * spacing, y: y0 + cy * spacing, frame: 'item_wood',
+        layer: 2, alpha: 190, unlit: 1, shadow: 0, outline: 0, glow: 0.25,
+      });
+      if (id) { this.stressIds.push(id); made++; }
+    }
+    this.onToast(`Stress: ${made} sprites creados en un batch; draw calls y perfil en Perfil.`);
+    this.game._hudDirty = true;
+    return made;
+  }
+
+  clearStress() {
+    for (const id of this.stressIds) if (this.engine.ecs.alive[id]) this.engine.ecs.destroy(id);
+    this.stressIds = [];
+    this.onToast('Stress de sprites eliminado.');
+  }
+
+  // ---------- Perfil ----------
+  _buildProfileTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Perfilador del motor</h3>
+        <div id="profileReport" class="log-list" style="max-height:260px"></div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="profRefresh" data-focusable>Actualizar</button>
+          <button type="button" class="btn ghost small" id="profStress" data-focusable>Stress 10k sprites</button>
+          <button type="button" class="btn ghost small" id="profClear" data-focusable>Limpiar stress</button>
+        </div>
+      </div>
+      <div class="editor-section">
+        <h3>Telemetría de sesión</h3>
+        <div id="telemetry" class="log-list" style="max-height:150px"></div>
+      </div>
+    `;
+    this.bodyEl.querySelector('#profRefresh')?.addEventListener('click', () => this.renderProfile());
+    this.bodyEl.querySelector('#profStress')?.addEventListener('click', () => { this.runSpriteStress(10000); this.renderProfile(); });
+    this.bodyEl.querySelector('#profClear')?.addEventListener('click', () => { this.clearStress(); this.renderProfile(); });
+    this.renderProfile();
+  }
+
+  renderProfile() {
+    const rep = this.bodyEl?.querySelector('#profileReport');
+    if (rep) {
+      const r = this.engine.profiler.report({
+        fps: this.engine.fps, drawCalls: this.engine.renderer.drawCalls,
+        visibleSprites: this.engine.renderer.visibleSpriteCount,
+        entities: this.engine.ecs.aliveCount, chunks: this.engine.stream.stats.loaded,
+        chunkMs: this.engine.world.lastChunkMs,
+      });
+      const lines = [
+        `FPS ${(r.fps ?? this.engine.fps).toFixed(1)} · frame avg ${r.frameAvg.toFixed(2)} ms · p95 ${r.frameP95.toFixed(2)} ms · max ${r.frameMax.toFixed(2)} ms`,
+        `entidades ${r.entities} · drawCalls ${r.drawCalls} · sprites visibles ${r.visibleSprites ?? 0} · chunks ${r.chunks} · memoria ${r.memoryMB.toFixed(1)} MB`,
+        `último chunk ${(r.chunkMs ?? 0).toFixed(2)} ms · carga máxima ${this.engine.world.maxChunkMs.toFixed(2)} ms`,
+      ];
+      for (const s of r.systems) {
+        lines.push(`${s.name.padEnd(12, ' ')} avg ${s.avg.toFixed(3)} ms · p95 ${s.p95.toFixed(3)} · max ${s.max.toFixed(3)} · n=${s.samples}`);
+      }
+      rep.innerHTML = '';
+      for (const line of lines) {
+        const d = document.createElement('div');
+        d.textContent = line;
+        d.className = line.startsWith('FPS') ? 'ok' : '';
+        rep.appendChild(d);
+      }
+    }
+    const tel = this.bodyEl?.querySelector('#telemetry');
+    if (tel) {
+      const t = this.game.getTelemetry();
+      tel.innerHTML = '';
+      const d = document.createElement('div');
+      d.textContent = `Tiempo ${t.playSeconds.toFixed(0)} s · recolectado ${t.counters.harvested} · fabricado ${t.counters.crafted} · colocado ${t.counters.placed} · muertes ${t.counters.deaths} · kills ${t.counters.kills} · chunks ${this.engine.stream.stats.loaded}`;
+      tel.appendChild(d);
+    }
+  }
+
+  // ---------- Inspector ----------
+  _buildInspectorTab() {
+    this.bodyEl.innerHTML = `
+      <div class="editor-section">
+        <h3>Inspector ECS en vivo</h3>
+        <div class="tool-row">
+          <input type="number" id="inspId" min="1" value="${this.inspectedId || 1}" style="width:92px">
+          <button type="button" class="btn accent small" id="inspGo" data-focusable>Inspeccionar</button>
+          <button type="button" class="btn ghost small" id="inspPlayer" data-focusable>Jugador</button>
+          <button type="button" class="btn ghost small" id="inspNear" data-focusable>Más cercana</button>
+        </div>
+        <div id="inspBody" class="log-list" style="max-height:300px"></div>
+      </div>
+      <div class="editor-section">
+        <h3>Editar componentes</h3>
+        <div class="editor-grid">
+          <div class="field-row"><label>X (tile)</label><input type="number" id="inspX" step="0.01"></div>
+          <div class="field-row"><label>Y (tile)</label><input type="number" id="inspY" step="0.01"></div>
+          <div class="field-row"><label>Vida</label><input type="number" id="inspHp" step="1"></div>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="inspApply" data-focusable>Aplicar cambios</button>
+          <button type="button" class="btn ghost small" id="inspRefresh" data-focusable>Refrescar</button>
+          <button type="button" class="btn danger small" id="inspDelete" data-focusable>Eliminar entidad</button>
+        </div>
+      </div>
+    `;
+    const idInput = this.bodyEl.querySelector('#inspId');
+    const setInspect = (id) => {
+      this.inspectedId = id | 0;
+      if (idInput) idInput.value = String(this.inspectedId);
+      this.renderInspector();
+    };
+    this.bodyEl.querySelector('#inspGo')?.addEventListener('click', () => setInspect(parseInt(idInput?.value, 10) || 0));
+    this.bodyEl.querySelector('#inspPlayer')?.addEventListener('click', () => setInspect(this.game.playerId));
+    this.bodyEl.querySelector('#inspNear')?.addEventListener('click', () => {
+      const id = this.nearestEntity();
+      if (id) setInspect(id); else this.onToast('No hay entidades cercanas.');
+    });
+    this.bodyEl.querySelector('#inspRefresh')?.addEventListener('click', () => this.renderInspector());
+    this.bodyEl.querySelector('#inspApply')?.addEventListener('click', () => {
+      const ecs = this.engine.ecs;
+      const id = this.inspectedId;
+      if (!ecs.alive[id]) return;
+      const x = parseFloat(this.bodyEl.querySelector('#inspX')?.value);
+      const y = parseFloat(this.bodyEl.querySelector('#inspY')?.value);
+      if (ecs.has(id, 'transform') && Number.isFinite(x) && Number.isFinite(y)) {
+        ecs.component('transform').x[id] = Math.round(x * FP);
+        ecs.component('transform').y[id] = Math.round(y * FP);
+      }
+      const hp = parseInt(this.bodyEl.querySelector('#inspHp')?.value, 10);
+      if (ecs.has(id, 'health') && Number.isFinite(hp)) {
+        const h = ecs.component('health');
+        h.hp[id] = Math.max(0, Math.min(h.maxHp[id], hp));
+      }
+      this.onToast(`Entidad ${id} actualizada en vivo.`);
+      this.game._hudDirty = true;
+      this.renderInspector();
+    });
+    this.bodyEl.querySelector('#inspDelete')?.addEventListener('click', () => {
+      const id = this.inspectedId;
+      if (!this.engine.ecs.alive[id]) return;
+      if (this.game.buildings.has(id)) this.game._removeBuilding(id);
+      else this.engine.ecs.destroy(id);
+      this.onToast(`Entidad ${id} eliminada.`);
+      this.inspectedId = this.game.playerId;
+      this.renderInspector();
+    });
+    this.renderInspector();
+  }
+
+  nearestEntity() {
+    const ecs = this.engine.ecs;
+    const ids = ecs.query(['transform']);
+    const t = ecs.component('transform');
+    const p = this.game._entityTile(this.game.playerId);
+    const px = p.tx + 0.5, py = p.ty + 0.5;
+    let best = 0, bestD = 36;
+    for (const id of ids) {
+      if (id === this.game.playerId || id === this.game.ghostId) continue;
+      const x = t.x[id] / FP, y = t.y[id] / FP;
+      const d = Math.hypot(x - px, y - py);
+      if (d < bestD) { bestD = d; best = id; }
+    }
+    return best;
+  }
+
+  renderInspector() {
+    const ecs = this.engine.ecs;
+    const id = this.inspectedId;
+    const body = this.bodyEl?.querySelector('#inspBody');
+    const xI = this.bodyEl?.querySelector('#inspX');
+    const yI = this.bodyEl?.querySelector('#inspY');
+    const hpI = this.bodyEl?.querySelector('#inspHp');
+    if (!body) return;
+    body.innerHTML = '';
+    if (!id || !ecs.alive[id]) {
+      body.textContent = 'Entidad no viva. Elige el jugador o pulsa Más cercana.';
+      return;
+    }
+    const st = ecs.stats();
+    const info = document.createElement('div');
+    info.className = 'ok';
+    info.textContent = `Entidad ${id} · vivas ${st.alive} · libres ${st.free} · componentes ${st.components}`;
+    body.appendChild(info);
+    for (const [name, comp] of ecs.components) {
+      if (!(ecs.masks[id] & comp.bit)) continue;
+      const d = document.createElement('div');
+      d.className = 'warn';
+      d.textContent = `[${name}]`;
+      body.appendChild(d);
+      for (const spec of comp.specs) {
+        const row = document.createElement('div');
+        row.textContent = `  ${spec.field}: ${fmt(comp.arrays[spec.field][id])}`;
+        body.appendChild(row);
+      }
+    }
+    if (ecs.has(id, 'transform')) {
+      const t = ecs.component('transform');
+      if (xI) xI.value = (t.x[id] / FP).toFixed(2);
+      if (yI) yI.value = (t.y[id] / FP).toFixed(2);
+    } else {
+      if (xI) xI.value = '';
+      if (yI) yI.value = '';
+    }
+    if (ecs.has(id, 'health')) {
+      const h = ecs.component('health');
+      if (hpI) hpI.value = String(h.hp[id]);
+    } else if (hpI) hpI.value = '';
+  }
+
+  // ---------- frame ----------
+  frame(dt) {
+    if (!this.openState) return;
+    if (this.tab === 'rig' || this.tab === 'anim') this.rigLab.update(dt);
+    else if (this.tab === 'fisica') this.physicsLab.update(dt);
+    else if (this.tab === 'particulas' && this.particlePreview) {
+      this.particlePreview.system.update(dt, null);
+      this.renderParticlePreview();
+    } else if (this.tab === 'perfil') {
+      this.profileTimer -= dt;
+      if (this.profileTimer <= 0) { this.profileTimer = 0.35; this.renderProfile(); }
+    } else if (this.tab === 'inspector') {
+      // refresco ligero de valores sin reconstruir el foco
+      this.profileTimer -= dt;
+      if (this.profileTimer <= 0) { this.profileTimer = 0.35; this.renderInspector(); }
+    }
+  }
+}

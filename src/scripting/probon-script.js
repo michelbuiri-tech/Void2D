@@ -1,0 +1,845 @@
+// ProbonScript: lenguaje integrado, intérprete por árbol, tipado opcional,
+// REPL, hot-reload y errores con archivo/línea para mods.
+export class ScriptSyntaxError extends Error {
+  constructor(message, line = 1, col = 1, file = 'mod') {
+    super(`${file}:${line}:${col} · ${message}`);
+    this.name = 'ScriptSyntaxError';
+    this.line = line;
+    this.col = col;
+    this.file = file;
+    this.detail = message;
+  }
+}
+
+export class ScriptRuntimeError extends Error {
+  constructor(message, line = 0, file = 'mod') {
+    super(`${file}:${line} · ${message}`);
+    this.name = 'ScriptRuntimeError';
+    this.line = line;
+    this.file = file;
+    this.detail = message;
+  }
+}
+
+const KEYWORDS = new Set([
+  'let', 'const', 'var', 'fn', 'return', 'if', 'else', 'while', 'for',
+  'break', 'continue', 'true', 'false', 'null', 'on', 'in',
+]);
+
+class Tok {
+  constructor(type, value, line, col) {
+    this.type = type; this.value = value; this.line = line; this.col = col;
+  }
+}
+
+function lex(source, file = 'mod') {
+  const tokens = [];
+  let i = 0, line = 1, col = 1;
+  const n = source.length;
+  const push = (type, value, l = line, c = col) => tokens.push(new Tok(type, value, l, c));
+  const advance = () => {
+    const c = source[i++];
+    if (c === '\n') { line++; col = 1; } else col++;
+    return c;
+  };
+  while (i < n) {
+    let c = source[i];
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') { advance(); continue; }
+    if (c === '/' && source[i + 1] === '/') {
+      while (i < n && source[i] !== '\n') advance();
+      continue;
+    }
+    if (c === '/' && source[i + 1] === '*') {
+      advance(); advance();
+      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) advance();
+      if (i < n) { advance(); advance(); }
+      continue;
+    }
+    const l = line, co = col;
+    if (c === '"' || c === "'") {
+      const quote = c; advance();
+      let s = '';
+      while (i < n && source[i] !== quote) {
+        let ch = source[i];
+        if (ch === '\n') throw new ScriptSyntaxError('cadena sin cerrar', l, co, file);
+        if (ch === '\\') {
+          advance();
+          const e = source[i];
+          if (e === 'n') s += '\n'; else if (e === 't') s += '\t'; else if (e === 'r') s += '\r';
+          else if (e === '"' || e === "'" || e === '\\') s += e; else s += e || '';
+          advance();
+        } else { s += ch; advance(); }
+      }
+      if (source[i] !== quote) throw new ScriptSyntaxError('cadena sin cerrar', l, co, file);
+      advance();
+      push('str', s, l, co);
+      continue;
+    }
+    if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(source[i + 1] || ''))) {
+      let start = i;
+      if (c === '0' && (source[i + 1] === 'x' || source[i + 1] === 'X')) {
+        advance(); advance();
+        while (i < n && /[0-9a-fA-F_]/.test(source[i])) advance();
+        push('num', Number(source.slice(start, i).replace(/_/g, '')), l, co);
+        continue;
+      }
+      while (i < n && /[0-9_]/.test(source[i])) advance();
+      if (source[i] === '.' && /[0-9]/.test(source[i + 1] || '')) {
+        advance(); while (i < n && /[0-9_]/.test(source[i])) advance();
+      }
+      if (source[i] === 'e' || source[i] === 'E') {
+        advance(); if (source[i] === '+' || source[i] === '-') advance();
+        while (i < n && /[0-9]/.test(source[i])) advance();
+      }
+      const raw = source.slice(start, i).replace(/_/g, '');
+      const num = Number(raw);
+      if (!Number.isFinite(num)) throw new ScriptSyntaxError('número inválido', l, co, file);
+      push('num', num, l, co);
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let start = i;
+      while (i < n && /[A-Za-z0-9_$]/.test(source[i])) advance();
+      push('ident', source.slice(start, i), l, co);
+      continue;
+    }
+    const three = source.slice(i, i + 3);
+    if (['===', '!==', '...'].includes(three)) { advance(); advance(); advance(); push('op', three, l, co); continue; }
+    const two = source.slice(i, i + 2);
+    if (['==', '!=', '<=', '>=', '&&', '||', '+=', '-=', '*=', '/=', '++', '--', '=>'].includes(two)) {
+      advance(); advance(); push('op', two, l, co); continue;
+    }
+    if ('{}()[];,:?.+-*/%<>=!'.includes(c)) {
+      advance(); push('op', c, l, co); continue;
+    }
+    throw new ScriptSyntaxError(`carácter inesperado '${c}'`, l, co, file);
+  }
+  tokens.push(new Tok('eof', '', line, col));
+  return tokens;
+}
+
+class Parser {
+  constructor(tokens, file = 'mod') {
+    this.tokens = tokens;
+    this.i = 0;
+    this.file = file;
+  }
+  peek(k = 0) { return this.tokens[Math.min(this.tokens.length - 1, this.i + k)]; }
+  at(value) { return this.peek().value === value; }
+  atType(type) { return this.peek().type === type; }
+  match(value) {
+    if (this.at(value)) { this.i++; return true; }
+    return false;
+  }
+  expect(value) {
+    if (!this.match(value)) {
+      const t = this.peek();
+      throw new ScriptSyntaxError(`se esperaba '${value}'`, t.line, t.col, this.file);
+    }
+    return this.tokens[this.i - 1];
+  }
+  expectIdent() {
+    const t = this.peek();
+    if (t.type !== 'ident' || KEYWORDS.has(t.value)) {
+      throw new ScriptSyntaxError('se esperaba un identificador', t.line, t.col, this.file);
+    }
+    this.i++;
+    return t.value;
+  }
+  _line() { return this.peek().line; }
+  _node(type, fields) { return { type, line: this._line(), ...fields }; }
+
+  parseProgram() {
+    const body = [];
+    while (!this.atType('eof')) body.push(this.parseStatement());
+    return { type: 'Program', body, line: 1 };
+  }
+
+  parseStatement() {
+    const tok = this.peek();
+    const l = tok.line;
+    if (tok.value === 'let' || tok.value === 'const' || tok.value === 'var') {
+      this.i++;
+      const name = this.expectIdent();
+      if (this.match(':')) this.skipType();
+      let init = null;
+      if (this.match('=')) init = this.parseExpression();
+      this.expect(';');
+      return { type: 'VarDecl', kind: tok.value, name, init, line: l };
+    }
+    if (tok.value === 'fn') {
+      this.i++;
+      const name = this.expectIdent();
+      const params = this.parseParams();
+      const body = this.parseBlock();
+      return { type: 'FunctionDecl', name, params, body, line: l };
+    }
+    if (tok.value === 'return') {
+      this.i++;
+      let value = null;
+      if (!this.at(';') && !this.at('}') && !this.atType('eof')) value = this.parseExpression();
+      this.expect(';');
+      return { type: 'Return', value, line: l };
+    }
+    if (tok.value === 'if') {
+      this.i++;
+      this.expect('(');
+      const test = this.parseExpression();
+      this.expect(')');
+      const cons = this.parseStatement();
+      let alt = null;
+      if (this.match('else')) alt = this.parseStatement();
+      return { type: 'If', test, cons, alt, line: l };
+    }
+    if (tok.value === 'while') {
+      this.i++;
+      this.expect('(');
+      const test = this.parseExpression();
+      this.expect(')');
+      const body = this.parseStatement();
+      return { type: 'While', test, body, line: l };
+    }
+    if (tok.value === 'for') {
+      this.i++;
+      this.expect('(');
+      let init = null;
+      if (this.at('let') || this.at('const') || this.at('var')) {
+        const kind = this.peek().value; this.i++;
+        const name = this.expectIdent();
+        if (this.match(':')) this.skipType();
+        let value = null;
+        if (this.match('=')) value = this.parseExpression();
+        init = { type: 'VarDecl', kind, name, init: value, line: l };
+      } else if (!this.at(';')) {
+        init = { type: 'ExprStmt', expr: this.parseExpression(), line: l };
+      }
+      this.expect(';');
+      let test = null;
+      if (!this.at(';')) test = this.parseExpression();
+      this.expect(';');
+      let update = null;
+      if (!this.at(')')) update = this.parseExpression();
+      this.expect(')');
+      const body = this.parseStatement();
+      return { type: 'For', init, test, update, body, line: l };
+    }
+    if (tok.value === 'break' || tok.value === 'continue') {
+      this.i++;
+      this.expect(';');
+      return { type: tok.value === 'break' ? 'Break' : 'Continue', line: l };
+    }
+    if (tok.value === '{') return this.parseBlock();
+    const expr = this.parseExpression();
+    this.expect(';');
+    return { type: 'ExprStmt', expr, line: l };
+  }
+
+  skipType() {
+    // Tipado opcional: se acepta y se ignora en tiempo de ejecución.
+    if (this.atType('ident')) this.i++;
+    while (this.at('[') || this.at('?')) {
+      if (this.match('[')) { this.expect(']'); } else { this.i++; }
+    }
+  }
+
+  parseParams() {
+    this.expect('(');
+    const params = [];
+    if (!this.at(')')) {
+      for (;;) {
+        const name = this.expectIdent();
+        if (this.match(':')) this.skipType();
+        params.push(name);
+        if (!this.match(',')) break;
+        if (this.at(')')) break;
+      }
+    }
+    this.expect(')');
+    return params;
+  }
+
+  parseBlock() {
+    this.expect('{');
+    const body = [];
+    while (!this.at('}') && !this.atType('eof')) body.push(this.parseStatement());
+    this.expect('}');
+    return { type: 'Block', body, line: this.peek().line };
+  }
+
+  parseExpression() { return this.parseAssignment(); }
+
+  parseAssignment() {
+    const left = this.parseOr();
+    const t = this.peek();
+    if (t.value === '=' || t.value === '+=' || t.value === '-=' || t.value === '*=' || t.value === '/=') {
+      this.i++;
+      const value = this.parseAssignment();
+      return { type: 'Assign', op: t.value, target: left, value, line: t.line };
+    }
+    return left;
+  }
+
+  parseOr() {
+    let left = this.parseAnd();
+    while (this.at('||')) {
+      const t = this.peek(); this.i++;
+      left = { type: 'Binary', op: t.value, left, right: this.parseAnd(), line: t.line };
+    }
+    return left;
+  }
+
+  parseAnd() {
+    let left = this.parseEquality();
+    while (this.at('&&')) {
+      const t = this.peek(); this.i++;
+      left = { type: 'Binary', op: t.value, left, right: this.parseEquality(), line: t.line };
+    }
+    return left;
+  }
+
+  parseEquality() {
+    let left = this.parseCompare();
+    while (this.at('==') || this.at('!=') || this.at('===') || this.at('!==')) {
+      const t = this.peek(); this.i++;
+      left = { type: 'Binary', op: t.value, left, right: this.parseCompare(), line: t.line };
+    }
+    return left;
+  }
+
+  parseCompare() {
+    let left = this.parseAdd();
+    while (this.at('<') || this.at('<=') || this.at('>') || this.at('>=')) {
+      const t = this.peek(); this.i++;
+      left = { type: 'Binary', op: t.value, left, right: this.parseAdd(), line: t.line };
+    }
+    return left;
+  }
+
+  parseAdd() {
+    let left = this.parseMul();
+    while (this.at('+') || this.at('-')) {
+      const t = this.peek(); this.i++;
+      left = { type: 'Binary', op: t.value, left, right: this.parseMul(), line: t.line };
+    }
+    return left;
+  }
+
+  parseMul() {
+    let left = this.parseUnary();
+    while (this.at('*') || this.at('/') || this.at('%')) {
+      const t = this.peek(); this.i++;
+      left = { type: 'Binary', op: t.value, left, right: this.parseUnary(), line: t.line };
+    }
+    return left;
+  }
+
+  parseUnary() {
+    if (this.at('!') || this.at('-') || this.at('+')) {
+      const t = this.peek(); this.i++;
+      return { type: 'Unary', op: t.value, argument: this.parseUnary(), line: t.line };
+    }
+    return this.parsePostfix();
+  }
+
+  parsePostfix() {
+    let expr = this.parsePrimary();
+    for (;;) {
+      if (this.match('(')) {
+        const args = [];
+        if (!this.at(')')) {
+          for (;;) {
+            args.push(this.parseExpression());
+            if (!this.match(',')) break;
+            if (this.at(')')) break;
+          }
+        }
+        this.expect(')');
+        expr = { type: 'Call', callee: expr, args, line: expr.line };
+      } else if (this.match('.')) {
+        const prop = this.peek();
+        if (prop.type !== 'ident') throw new ScriptSyntaxError('se esperaba propiedad', prop.line, prop.col, this.file);
+        this.i++;
+        expr = { type: 'Member', object: expr, property: prop.value, line: prop.line };
+      } else if (this.match('[')) {
+        const index = this.parseExpression();
+        this.expect(']');
+        expr = { type: 'Index', object: expr, index, line: expr.line };
+      } else break;
+    }
+    return expr;
+  }
+
+  parsePrimary() {
+    const t = this.peek();
+    const l = t.line;
+    if (t.type === 'num') { this.i++; return { type: 'Literal', value: t.value, line: l }; }
+    if (t.type === 'str') { this.i++; return { type: 'Literal', value: t.value, line: l }; }
+    if (t.type === 'ident') {
+      if (t.value === 'true') { this.i++; return { type: 'Literal', value: true, line: l }; }
+      if (t.value === 'false') { this.i++; return { type: 'Literal', value: false, line: l }; }
+      if (t.value === 'null') { this.i++; return { type: 'Literal', value: null, line: l }; }
+      if (t.value === 'fn') {
+        this.i++;
+        const params = this.parseParams();
+        const body = this.parseBlock();
+        return { type: 'FunctionExpr', params, body, line: l };
+      }
+      if (t.value === 'on') {
+        this.i++;
+        return { type: 'Identifier', name: 'on', line: l };
+      }
+      this.i++;
+      return { type: 'Identifier', name: t.value, line: l };
+    }
+    if (this.match('(')) {
+      const expr = this.parseExpression();
+      this.expect(')');
+      return expr;
+    }
+    if (this.match('[')) {
+      const elements = [];
+      if (!this.at(']')) {
+        for (;;) {
+          elements.push(this.parseExpression());
+          if (!this.match(',')) break;
+          if (this.at(']')) break;
+        }
+      }
+      this.expect(']');
+      return { type: 'Array', elements, line: l };
+    }
+    if (this.match('{')) {
+      const properties = [];
+      if (!this.at('}')) {
+        for (;;) {
+          const keyTok = this.peek();
+          let key;
+          if (keyTok.type === 'ident' || keyTok.type === 'str' || keyTok.type === 'num') key = String(keyTok.value);
+          else throw new ScriptSyntaxError('se esperaba clave de objeto', keyTok.line, keyTok.col, this.file);
+          this.i++;
+          this.expect(':');
+          const value = this.parseExpression();
+          properties.push({ key, value });
+          if (!this.match(',')) break;
+          if (this.at('}')) break;
+        }
+      }
+      this.expect('}');
+      return { type: 'Object', properties, line: l };
+    }
+    throw new ScriptSyntaxError('expresión inválida', t.line, t.col, this.file);
+  }
+}
+
+class Env {
+  constructor(parent = null) {
+    this.parent = parent;
+    this.vars = new Map();
+  }
+  define(name, value) { this.vars.set(name, value); return value; }
+  has(name) {
+    if (this.vars.has(name)) return true;
+    return this.parent ? this.parent.has(name) : false;
+  }
+  get(name) {
+    if (this.vars.has(name)) return this.vars.get(name);
+    if (this.parent) return this.parent.get(name);
+    throw new Error(`variable no definida: ${name}`);
+  }
+  set(name, value) {
+    if (this.vars.has(name)) { this.vars.set(name, value); return value; }
+    if (this.parent) {
+      if (this.parent.has(name)) { this.parent.set(name, value); return value; }
+    }
+    this.vars.set(name, value);
+    return value;
+  }
+}
+
+class ScriptFunction {
+  constructor(params, body, closure, runtime) {
+    this.params = params;
+    this.body = body;
+    this.closure = closure;
+    this.runtime = runtime;
+  }
+}
+
+class ReturnSignal { constructor(value) { this.value = value; } }
+class BreakSignal {}
+class ContinueSignal {}
+
+export class ScriptRuntime {
+  constructor(host = {}) {
+    this.host = host;
+    this.file = host.filename || 'mod';
+    this.hooks = [];
+    this.errors = [];
+    this.globals = new Env(null);
+    this.currentLine = 0;
+    this.steps = 0;
+    this.maxSteps = 250000;
+    this._installBuiltins();
+    this.replEnv = null;
+  }
+
+  _installBuiltins() {
+    const g = this.globals;
+    g.define('min', (...a) => Math.min(...a));
+    g.define('max', (...a) => Math.max(...a));
+    g.define('abs', (a) => Math.abs(a));
+    g.define('floor', (a) => Math.floor(a));
+    g.define('ceil', (a) => Math.ceil(a));
+    g.define('round', (a) => Math.round(a));
+    g.define('str', (a) => String(a));
+    g.define('num', (a) => Number(a));
+    g.define('len', (a) => {
+      if (a == null) return 0;
+      if (typeof a === 'string' || Array.isArray(a)) return a.length;
+      return Object.keys(a).length;
+    });
+    g.define('print', (...a) => { if (this.host.log) this.host.log(...a); else console.log(...a); });
+    g.define('log', (...a) => { if (this.host.log) this.host.log(...a); else console.log(...a); });
+    g.define('on', (event, fn) => {
+      if (typeof fn !== 'function' && !(fn instanceof ScriptFunction)) {
+        throw new Error("on(evento, fn) necesita una función");
+      }
+      this.hooks.push({ event: String(event), fn });
+      return fn;
+    });
+    for (const [k, v] of Object.entries(this.host)) {
+      if (k === 'filename' || k === 'log') continue;
+      g.define(k, v);
+    }
+  }
+
+  _tick(node) {
+    this.steps++;
+    if (this.currentLine === 0 && node && node.line) this.currentLine = node.line;
+    if (this.steps > this.maxSteps) {
+      throw new ScriptRuntimeError('límite de pasos del script agotado (¿bucle infinito?)', this.currentLine || 1, this.file);
+    }
+  }
+
+  run(source) {
+    this.hooks = [];
+    this.errors = [];
+    this.steps = 0;
+    this.currentLine = 0;
+    const tokens = lex(source, this.file);
+    const parser = new Parser(tokens, this.file);
+    const ast = parser.parseProgram();
+    const env = new Env(this.globals);
+    try {
+      return this.execProgram(ast, env);
+    } catch (err) {
+      if (err instanceof ReturnSignal) return err.value;
+      if (err instanceof ScriptSyntaxError) throw err;
+      if (err instanceof ScriptRuntimeError) throw err;
+      throw new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+    }
+  }
+
+  runREPL(source) {
+    this.steps = 0;
+    this.currentLine = 0;
+    const code = String(source || '').trim().replace(/^=/, '').trim();
+    if (!code) return undefined;
+    if (!this.replEnv) this.replEnv = new Env(this.globals);
+    const tokens = lex(code, this.file);
+    const parser = new Parser(tokens, this.file);
+    const ast = parser.parseProgram();
+    try {
+      return this.execProgram(ast, this.replEnv);
+    } catch (err) {
+      if (err instanceof ReturnSignal) return err.value;
+      if (err instanceof ScriptRuntimeError) throw err;
+      throw new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+    }
+  }
+
+  emit(event, payload = null) {
+    const list = this.hooks.filter((h) => h.event === event);
+    const results = [];
+    for (const h of list) {
+      const oldLine = this.currentLine;
+      this.currentLine = 0;
+      this.steps = 0;
+      try {
+        const r = this.callValue(h.fn, [payload], null);
+        results.push(r);
+      } catch (err) {
+        const e = err instanceof ScriptRuntimeError
+          ? err
+          : new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+        this.errors.push(e);
+        if (this.errors.length > 30) this.errors.shift();
+        if (this.host.onError) this.host.onError(e);
+        else console.error('ProbonScript:', e.message);
+      } finally {
+        this.currentLine = oldLine;
+      }
+    }
+    return results;
+  }
+
+  getCompletions(prefix = '') {
+    const p = String(prefix || '').toLowerCase();
+    const out = new Set();
+    for (const name of this.globals.vars.keys()) {
+      if (name.toLowerCase().startsWith(p) || p.endsWith('.')) out.add(name);
+    }
+    const game = this.globals.vars.get('game');
+    if (game && (p === '' || p.startsWith('game.') || p === 'game')) {
+      for (const k of ['timeOfDay', 'playerEnergy', 'playerHunger', 'day', 'weather', 'countItem', 'inventory', 'stockpile']) {
+        if (p.endsWith('.') || `game.${k}`.toLowerCase().includes(p)) out.add(`game.${k}`);
+      }
+    }
+    for (const k of [...this.globals.vars.keys()]) {
+      if (k === 'game') continue;
+      if (p === '' || k.toLowerCase().startsWith(p)) out.add(k);
+    }
+    return [...out].sort();
+  }
+
+  execProgram(program, env) {
+    let last;
+    for (const stmt of program.body) last = this.execStatement(stmt, env);
+    return last;
+  }
+
+  execStatement(node, env) {
+    this.currentLine = node.line || this.currentLine;
+    this._tick(node);
+    switch (node.type) {
+      case 'VarDecl': {
+        const value = node.init ? this.evalExpr(node.init, env) : null;
+        env.define(node.name, value);
+        return value;
+      }
+      case 'FunctionDecl': {
+        const fn = new ScriptFunction(node.params, node.body, env, this);
+        env.define(node.name, fn);
+        return fn;
+      }
+      case 'Return': {
+        const value = node.value ? this.evalExpr(node.value, env) : null;
+        throw new ReturnSignal(value);
+      }
+      case 'If': {
+        const test = this.evalExpr(node.test, env);
+        if (this.truthy(test)) return this.execStatement(node.cons, env);
+        if (node.alt) return this.execStatement(node.alt, env);
+        return undefined;
+      }
+      case 'While': {
+        let last;
+        while (this.truthy(this.evalExpr(node.test, env))) {
+          this._tick(node);
+          try {
+            last = this.execStatement(node.body, env);
+          } catch (err) {
+            if (err instanceof BreakSignal) break;
+            if (err instanceof ContinueSignal) continue;
+            throw err;
+          }
+        }
+        return last;
+      }
+      case 'For': {
+        const loopEnv = new Env(env);
+        if (node.init) this.execStatement(node.init, loopEnv);
+        let last;
+        while (!node.test || this.truthy(this.evalExpr(node.test, loopEnv))) {
+          this._tick(node);
+          try {
+            last = this.execStatement(node.body, loopEnv);
+          } catch (err) {
+            if (err instanceof BreakSignal) break;
+            if (err instanceof ContinueSignal) { /* sigue a la actualización */ }
+            else throw err;
+          }
+          if (node.update) this.evalExpr(node.update, loopEnv);
+        }
+        return last;
+      }
+      case 'Break': throw new BreakSignal();
+      case 'Continue': throw new ContinueSignal();
+      case 'Block': {
+        const inner = new Env(env);
+        let last;
+        for (const stmt of node.body) last = this.execStatement(stmt, inner);
+        return last;
+      }
+      case 'ExprStmt':
+        return this.evalExpr(node.expr, env);
+      default:
+        throw new ScriptRuntimeError(`sentencia desconocida: ${node.type}`, node.line || 1, this.file);
+    }
+  }
+
+  truthy(v) {
+    return !!v;
+  }
+
+  evalExpr(node, env) {
+    this.currentLine = this.currentLine || node.line || 1;
+    this._tick(node);
+    switch (node.type) {
+      case 'Literal': return node.value;
+      case 'Identifier': {
+        try {
+          return env.get(node.name);
+        } catch (err) {
+          throw new ScriptRuntimeError(`identificador no definido: ${node.name}`, node.line || 1, this.file);
+        }
+      }
+      case 'Array': return node.elements.map((e) => this.evalExpr(e, env));
+      case 'Object': {
+        const obj = {};
+        for (const p of node.properties) obj[p.key] = this.evalExpr(p.value, env);
+        return obj;
+      }
+      case 'FunctionExpr':
+        return new ScriptFunction(node.params, node.body, env, this);
+      case 'Unary': {
+        const v = this.evalExpr(node.argument, env);
+        if (node.op === '!') return !v;
+        if (node.op === '-') return -v;
+        if (node.op === '+') return +v;
+        throw new ScriptRuntimeError(`operador unario desconocido: ${node.op}`, node.line || 1, this.file);
+      }
+      case 'Binary': {
+        if (node.op === '&&') {
+          const l = this.evalExpr(node.left, env);
+          return this.truthy(l) ? this.evalExpr(node.right, env) : l;
+        }
+        if (node.op === '||') {
+          const l = this.evalExpr(node.left, env);
+          return this.truthy(l) ? l : this.evalExpr(node.right, env);
+        }
+        const a = this.evalExpr(node.left, env);
+        const b = this.evalExpr(node.right, env);
+        switch (node.op) {
+          case '+': return a + b;
+          case '-': return a - b;
+          case '*': return a * b;
+          case '/': return b === 0 ? 0 : a / b;
+          case '%': return b === 0 ? 0 : a % b;
+          case '==': case '===': return a === b;
+          case '!=': case '!==': return a !== b;
+          case '<': return a < b;
+          case '<=': return a <= b;
+          case '>': return a > b;
+          case '>=': return a >= b;
+          default: throw new ScriptRuntimeError(`operador desconocido: ${node.op}`, node.line || 1, this.file);
+        }
+      }
+      case 'Assign': {
+        const v = this.evalExpr(node.value, env);
+        let result = v;
+        if (node.target.type === 'Identifier') {
+          if (node.op === '=') result = v;
+          else {
+            const cur = env.get(node.target.name);
+            if (node.op === '+=') result = cur + v;
+            else if (node.op === '-=') result = cur - v;
+            else if (node.op === '*=') result = cur * v;
+            else result = cur / v;
+          }
+          env.set(node.target.name, result);
+          return result;
+        }
+        if (node.target.type === 'Member') {
+          const obj = this.evalExpr(node.target.object, env);
+          if (obj == null) throw new ScriptRuntimeError('asignación sobre null/undefined', node.line || 1, this.file);
+          const cur = obj[node.target.property];
+          if (node.op === '=') result = v;
+          else if (node.op === '+=') result = cur + v;
+          else if (node.op === '-=') result = cur - v;
+          else if (node.op === '*=') result = cur * v;
+          else result = cur / v;
+          obj[node.target.property] = result;
+          return result;
+        }
+        if (node.target.type === 'Index') {
+          const obj = this.evalExpr(node.target.object, env);
+          const idx = this.evalExpr(node.target.index, env);
+          if (obj == null) throw new ScriptRuntimeError('asignación sobre null/undefined', node.line || 1, this.file);
+          const cur = obj[idx];
+          if (node.op === '=') result = v;
+          else if (node.op === '+=') result = cur + v;
+          else if (node.op === '-=') result = cur - v;
+          else if (node.op === '*=') result = cur * v;
+          else result = cur / v;
+          obj[idx] = result;
+          return result;
+        }
+        throw new ScriptRuntimeError('objetivo de asignación inválido', node.line || 1, this.file);
+      }
+      case 'Member': {
+        const obj = this.evalExpr(node.object, env);
+        return this.getProperty(obj, node.property, node.line);
+      }
+      case 'Index': {
+        const obj = this.evalExpr(node.object, env);
+        const idx = this.evalExpr(node.index, env);
+        return this.getProperty(obj, idx, node.line);
+      }
+      case 'Call': {
+        let fn, thisArg = null;
+        if (node.callee.type === 'Member') {
+          const obj = this.evalExpr(node.callee.object, env);
+          thisArg = obj;
+          fn = this.getProperty(obj, node.callee.property, node.callee.line);
+        } else if (node.callee.type === 'Index') {
+          const obj = this.evalExpr(node.callee.object, env);
+          const idx = this.evalExpr(node.callee.index, env);
+          thisArg = obj;
+          fn = this.getProperty(obj, idx, node.callee.line);
+        } else {
+          fn = this.evalExpr(node.callee, env);
+        }
+        const args = node.args.map((a) => this.evalExpr(a, env));
+        return this.callValue(fn, args, thisArg, node.line);
+      }
+      default:
+        throw new ScriptRuntimeError(`expresión desconocida: ${node.type}`, node.line || 1, this.file);
+    }
+  }
+
+  getProperty(obj, key, line = 0) {
+    if (obj == null) throw new ScriptRuntimeError(`no se puede leer '${String(key)}' de null/undefined`, line || this.currentLine || 1, this.file);
+    if (typeof obj === 'string' && key === 'length') return obj.length;
+    if (Array.isArray(obj) && key === 'length') return obj.length;
+    const v = obj[key];
+    if (typeof v === 'function' && !(obj instanceof ScriptFunction)) {
+      // Los métodos nativos se devuelven tal cual; Call conserva el receptor.
+      return v;
+    }
+    return v;
+  }
+
+  callValue(fn, args, thisArg = null, line = 0) {
+    if (fn instanceof ScriptFunction) {
+      const env = new Env(fn.closure);
+      for (let i = 0; i < fn.params.length; i++) env.define(fn.params[i], args[i] ?? null);
+      try {
+        return this.execStatement(fn.body, env);
+      } catch (err) {
+        if (err instanceof ReturnSignal) return err.value;
+        if (err instanceof BreakSignal || err instanceof ContinueSignal) return undefined;
+        throw err;
+      }
+    }
+    if (typeof fn === 'function') {
+      try {
+        return fn.apply(thisArg, args);
+      } catch (err) {
+        if (err instanceof ScriptRuntimeError || err instanceof ScriptSyntaxError) throw err;
+        throw new ScriptRuntimeError(String(err && err.message ? err.message : err), line || this.currentLine || 1, this.file);
+      }
+    }
+    throw new ScriptRuntimeError(`no es una función: ${String(fn)}`, line || this.currentLine || 1, this.file);
+  }
+}

@@ -1,0 +1,924 @@
+// Aplicación de Probon: conecta motor, juego de ejemplo, mods, audio, HUD,
+// paneles, editor, ajustes, multijugador y accesibilidad.
+import { Engine } from './engine.js';
+import { SampleGame } from './game/sample.js';
+import { ModManager } from './mods/mods.js';
+import { AudioSystem } from './audio/audio.js';
+import { UISystem, FocusNavigator } from './ui/ui.js';
+import { Editor } from './editor/editor.js';
+import { Studio } from './studio/studio.js';
+import { ErrorLocator } from './core/diagnostics.js';
+import { Optimizer } from './core/optimizer.js';
+import { WEATHER_NAMES } from './game/data.js';
+import { ACTION_LABELS } from './core/input.js';
+import { NetClient } from './net/client.js';
+
+const $ = (id) => document.getElementById(id);
+const canvas = $('game');
+const app = $('app');
+const audio = new AudioSystem();
+const ui = new UISystem();
+const focus = new FocusNavigator();
+const diagnostics = new ErrorLocator();
+const optimizer = new Optimizer();
+diagnostics.install();
+
+let engine = null;
+let game = null;
+let mods = null;
+let editor = null;
+let studio = null;
+let net = null;
+let gameReady = false;
+let activeModal = null;
+let toastTimer = 0;
+let subtitleTimer = 0;
+let hudState = null;
+let lastHudDraw = 0;
+let minimapLast = 0;
+let musicMoodLast = 0;
+let uiPadPrev = new Set();
+let settings = {
+  music: true, sfx: true, master: 0.78, musicVol: 0.55, sfxVol: 0.82, uiVol: 0.55,
+  uiScale: 1, colorblind: 'none', subtitles: true, quality: 'high', bindings: null,
+};
+
+const SETTINGS_KEY = 'probon.settings.v1';
+const CUSTOM_MOD_KEY = 'probon.mod.custom';
+
+function frameWait() {
+  return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+function setLoading(step, pct) {
+  const s = $('loadingStep'), f = $('loadingFill');
+  if (s) s.textContent = step;
+  if (f) f.style.width = `${Math.max(4, Math.min(100, pct))}%`;
+}
+
+function hideLoading() {
+  const el = $('loading');
+  if (!el) return;
+  el.classList.add('done');
+  setTimeout(() => { if (el.parentNode) el.style.display = 'none'; }, 500);
+}
+
+function toast(message) {
+  const el = $('toast');
+  if (!el) return;
+  el.textContent = String(message);
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+function subtitle(text, seconds = 2.5) {
+  if (!settings.subtitles) return;
+  const el = $('subtitles');
+  if (!el) return;
+  el.textContent = String(text);
+  el.classList.add('show');
+  clearTimeout(subtitleTimer);
+  subtitleTimer = setTimeout(() => el.classList.remove('show'), Math.max(600, seconds * 1000));
+}
+
+function loadSettings() {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return;
+    const s = JSON.parse(raw);
+    if (s && typeof s === 'object') {
+      settings = {
+        ...settings,
+        ...s,
+        master: Number.isFinite(s.master) ? Math.max(0, Math.min(1, s.master)) : settings.master,
+        musicVol: Number.isFinite(s.musicVol) ? Math.max(0, Math.min(1, s.musicVol)) : settings.musicVol,
+        sfxVol: Number.isFinite(s.sfxVol) ? Math.max(0, Math.min(1, s.sfxVol)) : settings.sfxVol,
+        uiVol: Number.isFinite(s.uiVol) ? Math.max(0, Math.min(1, s.uiVol)) : settings.uiVol,
+        uiScale: Number.isFinite(s.uiScale) ? Math.max(0.8, Math.min(1.5, s.uiScale)) : 1,
+      };
+    }
+  } catch (err) { /* ajustes corruptos: se usan los valores por defecto */ }
+}
+
+function saveSettings() {
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (err) { /* memoria */ }
+}
+
+function applySettings() {
+  audio.setVolume('master', settings.master);
+  audio.setVolume('music', settings.musicVol);
+  audio.setVolume('sfx', settings.sfxVol);
+  audio.setVolume('ui', settings.uiVol);
+  audio.setMusicEnabled(settings.music);
+  audio.setSfxEnabled(settings.sfx);
+  document.documentElement.style.setProperty('--ui-scale', String(settings.uiScale));
+  app.classList.remove('cb-protanopia', 'cb-deuteranopia', 'cb-tritanopia');
+  if (settings.colorblind && settings.colorblind !== 'none') app.classList.add(`cb-${settings.colorblind}`);
+  if (engine) {
+    engine.renderer.setQuality(settings.quality);
+    if (settings.bindings) engine.input.setBindings(settings.bindings);
+  }
+}
+
+function syncPauseUi() {
+  if (!engine) return;
+  const banner = $('pauseBanner');
+  const button = $('btnPause');
+  const showManual = engine.paused && !activeModal && !(editor && editor.isOpen());
+  if (banner) banner.classList.toggle('hidden', !showManual);
+  if (button) button.textContent = engine.paused ? 'Reanudar' : 'Pausa';
+}
+
+function openModal(id, options = {}) {
+  if (!engine) return;
+  if (editor && editor.isOpen()) editor.close();
+  if (activeModal) closeModal();
+  const el = $(id);
+  if (!el) return;
+  activeModal = {
+    id,
+    pausedBefore: engine.paused,
+    blockBefore: engine.input.blockGameInput,
+  };
+  if (options.pause !== false) engine.setPaused(true);
+  if (options.block !== false) engine.input.blockGameInput = true;
+  engine.input.clearClicks();
+  el.classList.remove('hidden');
+  audio.ui('open');
+  syncPauseUi();
+}
+
+function closeModal(id = null) {
+  if (!activeModal) return;
+  if (id && activeModal.id !== id) return;
+  const el = $(activeModal.id);
+  if (el) el.classList.add('hidden');
+  if (engine) {
+    engine.setPaused(activeModal.pausedBefore);
+    engine.input.blockGameInput = activeModal.blockBefore;
+    engine.input.clearClicks();
+  }
+  activeModal = null;
+  audio.ui('close');
+  syncPauseUi();
+}
+
+function closeButton(id) {
+  if (!engine) return;
+  if (id === 'dialoguePanel') {
+    if (game && game.dialogue) game.closeDialogue();
+    else closeModal(id);
+  } else closeModal(id);
+}
+
+// ---------- HUD ----------
+function updateHud(state) {
+  if (!state) return;
+  hudState = state;
+  const set = (id, v) => { const e = $(id); if (e) e.textContent = v; };
+  set('statFps', Math.round(state.fps));
+  set('statEntities', state.entities);
+  set('statChunks', state.chunks);
+  set('statTime', state.timeText);
+  set('statWeather', state.weatherText);
+  const hp = Math.max(0, Math.min(100, (state.health / Math.max(1, state.maxHealth)) * 100));
+  const hf = $('healthFill'), ef = $('energyFill'), ff = $('hungerFill');
+  if (hf) hf.style.width = `${hp}%`;
+  if (ef) ef.style.width = `${Math.max(0, Math.min(100, state.energy))}%`;
+  if (ff) ff.style.width = `${Math.max(0, Math.min(100, state.hunger))}%`;
+  set('healthText', `${state.health}/${state.maxHealth}`);
+  set('energyText', Math.round(state.energy));
+  set('hungerText', Math.round(state.hunger));
+  renderHotbar(state);
+  const hint = $('toolHint');
+  if (hint) hint.textContent = `${state.selectedName} · ${state.selectedHint} · rueda: hotbar · Tab: crafteo`;
+  renderQuests(state.quests);
+  renderColony(state.colonists);
+  const caption = $('minimapCaption');
+  if (caption) {
+    caption.textContent = `${state.timeText} · ${state.weatherText}`;
+    caption.title = `Probon · seed ${state.seed}`;
+  }
+  syncPauseUi();
+  const now = performance.now();
+  if (now - minimapLast > 220) { minimapLast = now; drawMinimap(state); }
+}
+
+function drawItemCanvas(canvasEl, itemId, size = 32) {
+  if (!canvasEl || !engine) return;
+  const ctx = canvasEl.getContext('2d');
+  if (!ctx) return;
+  ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+  ctx.imageSmoothingEnabled = false;
+  const frame = engine.atlas.frame(engine.atlas.iconFrameName(itemId));
+  ctx.drawImage(engine.atlas.canvas, frame.x, frame.y, frame.w, frame.h, 0, 0, size, size);
+}
+
+function renderHotbar(state) {
+  const bar = $('hotbar');
+  if (!bar) return;
+  bar.innerHTML = '';
+  const slots = state.hotbar || [];
+  for (let i = 0; i < 9; i++) {
+    const data = slots[i];
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = `slot${i === state.selectedSlot ? ' active' : ''}`;
+    b.dataset.slot = String(i);
+    b.dataset.focusable = '';
+    b.title = data ? `${state.selectedName && i === state.selectedSlot ? state.selectedName : ''}` : 'Vacío';
+    const key = document.createElement('span');
+    key.className = 'slot-key';
+    key.textContent = String(i + 1);
+    b.appendChild(key);
+    if (data) {
+      const c = document.createElement('canvas');
+      c.width = 32; c.height = 32;
+      b.appendChild(c);
+      drawItemCanvas(c, data.itemId, 32);
+      const count = document.createElement('span');
+      count.className = 'slot-count';
+      count.textContent = data.count > 1 ? String(data.count) : '';
+      b.appendChild(count);
+      b.title = `${game?.data?.items?.[data.itemId]?.name || data.itemId} ×${data.count}`;
+      b.setAttribute('aria-label', `Ranura ${i + 1}: ${game?.data?.items?.[data.itemId]?.name || data.itemId}, ${data.count}`);
+    } else {
+      b.setAttribute('aria-label', `Ranura ${i + 1} vacía`);
+    }
+    bar.appendChild(b);
+  }
+}
+
+function renderQuests(quests) {
+  const body = $('questBody');
+  if (!body) return;
+  body.innerHTML = '';
+  if (!quests || !quests.length) {
+    body.innerHTML = '<div class="quest-title">Sin misiones activas</div><div>Habla con el Anciano (E) para aceptar un encargo.</div>';
+    return;
+  }
+  for (const q of quests) {
+    const wrap = document.createElement('div');
+    wrap.style.marginBottom = '12px';
+    const title = document.createElement('div');
+    title.className = 'quest-title';
+    title.textContent = q.title;
+    const badge = document.createElement('span');
+    badge.className = `badge${q.state === 'completed' ? '' : q.state === 'available' ? ' warn' : ''}`;
+    badge.style.marginLeft = '7px';
+    badge.textContent = q.state === 'completed' ? 'Completada' : q.state === 'available' ? 'Disponible' : 'Activa';
+    title.appendChild(badge);
+    wrap.appendChild(title);
+    if (q.description) {
+      const desc = document.createElement('div');
+      desc.textContent = q.description;
+      desc.style.marginBottom = '5px';
+      wrap.appendChild(desc);
+    }
+    for (const o of q.objectives || []) {
+      const pct = o.count ? o.have / o.count : 0;
+      const bar = document.createElement('div');
+      bar.className = 'quest-progress';
+      const fill = document.createElement('i');
+      fill.style.width = `${Math.min(100, pct * 100)}%`;
+      bar.appendChild(fill);
+      const label = document.createElement('div');
+      label.style.fontSize = '10px';
+      label.style.color = 'var(--muted)';
+      label.textContent = `${o.label} · ${o.have}/${o.count}`;
+      wrap.append(label, bar);
+    }
+    if (q.reward) {
+      const r = document.createElement('div');
+      r.className = 'quest-reward';
+      r.textContent = `Recompensa: ${q.reward}`;
+      wrap.appendChild(r);
+    }
+    body.appendChild(wrap);
+  }
+}
+
+function renderColony(colonists) {
+  const body = $('colonyBody');
+  if (!body) return;
+  body.innerHTML = '';
+  if (!colonists || !colonists.length) {
+    body.textContent = 'No hay colonos.';
+    return;
+  }
+  for (const c of colonists) {
+    const row = document.createElement('div');
+    row.className = 'colonist-row';
+    row.style.flexDirection = 'column';
+    row.style.alignItems = 'stretch';
+    row.style.gap = '4px';
+    const head = document.createElement('div');
+    head.style.display = 'flex';
+    head.style.justifyContent = 'space-between';
+    const name = document.createElement('strong');
+    name.textContent = c.name;
+    const job = document.createElement('span');
+    job.textContent = c.jobName;
+    head.append(name, job);
+    const info = document.createElement('div');
+    info.style.color = 'var(--muted)';
+    info.textContent = `${c.roleName} · prioridad ${c.priorityName} · hambre ${c.hunger} · energía ${c.energy}${c.carryCount ? ` · lleva ${c.carryCount} ${c.carryItem}` : ''}`;
+    const actions = document.createElement('div');
+    actions.className = 'tool-row';
+    const role = document.createElement('button');
+    role.type = 'button'; role.className = 'btn ghost small'; role.textContent = 'Cambiar rol'; role.dataset.colAction = 'role'; role.dataset.colId = String(c.id); role.dataset.focusable = '';
+    const prio = document.createElement('button');
+    prio.type = 'button'; prio.className = 'btn ghost small'; prio.textContent = 'Prioridad'; prio.dataset.colAction = 'priority'; prio.dataset.colId = String(c.id); prio.dataset.focusable = '';
+    actions.append(role, prio);
+    row.append(head, info, actions);
+    body.appendChild(row);
+  }
+}
+
+function drawMinimap(state) {
+  const c = $('minimap');
+  if (!c || !engine || !game) return;
+  const ctx = c.getContext('2d');
+  if (!ctx) return;
+  const W = c.width, H = c.height;
+  const span = 44; // tiles visibles en el minimapa
+  const step = Math.max(1, Math.ceil(W / span));
+  const cells = Math.ceil(W / step);
+  const p = state.playerTile || { tx: 0, ty: 0 };
+  const colors = ['#0b3042', '#155e70', '#c9b579', '#4f9d64', '#3d7e55', '#87939a', '#d6e5e4', '#8f7c59', '#805e3c', '#6e7d79', '#646a6d'];
+  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#06120f';
+  ctx.fillRect(0, 0, W, H);
+  for (let y = 0; y < cells; y++) {
+    for (let x = 0; x < cells; x++) {
+      const tx = p.tx + x - Math.floor(cells / 2);
+      const ty = p.ty + y - Math.floor(cells / 2);
+      const tile = game.world.getTile(tx, ty);
+      ctx.fillStyle = tile < 0 ? '#061a18' : (colors[tile] || '#666');
+      ctx.fillRect(x * step, y * step, step, step);
+    }
+  }
+  // edificios, colonos, limos y anciano
+  for (const rec of game.buildings.values()) {
+    const x = Math.floor(W / 2) + (rec.tx - p.tx) * step;
+    const y = Math.floor(H / 2) + (rec.ty - p.ty) * step;
+    if (x < 0 || y < 0 || x >= W || y >= H) continue;
+    ctx.fillStyle = rec.kind === 'campfire' || rec.kind === 'torch' ? '#ffb45a' : '#e0bd7e';
+    ctx.fillRect(x - 1, y - 1, 3, 3);
+  }
+  if (game.ecs) {
+    const ids = game.ecs.query(['transform']);
+    const t = game.ecs.component('transform');
+    for (const id of ids) {
+      if (!game.ecs.alive[id]) continue;
+      let color = null;
+      if (game.ecs.has(id, 'enemy')) color = '#ff6f6f';
+      else if (game.ecs.has(id, 'colonist')) color = '#7bd3a2';
+      if (id === game.elderId) color = '#ffe08a';
+      if (!color) continue;
+      const ex = t.x[id] / 1024;
+      const ey = t.y[id] / 1024;
+      const x = Math.floor(W / 2) + (ex - p.tx) * step;
+      const y = Math.floor(H / 2) + (ey - p.ty) * step;
+      if (x < 0 || y < 0 || x >= W || y >= H) continue;
+      ctx.fillStyle = color;
+      ctx.fillRect(x - 1, y - 1, 3, 3);
+    }
+  }
+  ctx.fillStyle = '#8fe5ff';
+  ctx.fillRect(Math.floor(W / 2) - 2, Math.floor(H / 2) - 2, 4, 4);
+  ctx.strokeStyle = 'rgba(255,255,255,.35)';
+  ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+}
+
+// ---------- Crafteo ----------
+function toggleCraft() {
+  if (!engine) return;
+  if (activeModal?.id === 'craftPanel') closeModal('craftPanel');
+  else {
+    openModal('craftPanel');
+    renderCraft();
+  }
+}
+
+function renderCraft() {
+  const body = $('craftBody');
+  if (!body || !game) return;
+  const state = game.getCraftState();
+  body.innerHTML = '';
+  const note = document.createElement('p');
+  note.className = 'muted';
+  note.textContent = 'Selecciona una receta. Las estaciones (mesa de trabajo, hoguera) deben estar a menos de 3 tiles del jugador.';
+  body.appendChild(note);
+  for (const r of state.recipes) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `recipe${r.can ? '' : ' disabled'}`;
+    btn.disabled = !r.can;
+    btn.dataset.recipe = r.id;
+    btn.dataset.focusable = '';
+    const c = document.createElement('canvas');
+    c.width = 30; c.height = 30;
+    btn.appendChild(c);
+    drawItemCanvas(c, r.output, 30);
+    const main = document.createElement('div');
+    main.className = 'recipe-main';
+    const name = document.createElement('div');
+    name.className = 'recipe-name';
+    name.textContent = `${r.name} ×${r.count}`;
+    const cost = document.createElement('div');
+    cost.className = 'recipe-cost';
+    cost.textContent = r.inputs.map((i) => `${i.name} ${i.have}/${i.count}`).join(' · ');
+    const station = document.createElement('div');
+    station.className = 'recipe-station';
+    station.textContent = r.station === 'hand' ? 'A mano' : `${r.stationName}${r.stationOk ? '' : ' · acércate'}`;
+    main.append(name, cost, station);
+    btn.appendChild(main);
+    body.appendChild(btn);
+  }
+}
+
+// ---------- Diálogo ----------
+function openDialogue(dialogue) {
+  if (!engine) return;
+  openModal('dialoguePanel', { pause: true, block: true });
+  const speaker = $('dialogueSpeaker'), text = $('dialogueText'), choices = $('dialogueChoices');
+  if (speaker) speaker.textContent = dialogue.speaker || 'Anciano';
+  if (text) text.textContent = dialogue.text || '';
+  if (choices) {
+    choices.innerHTML = '';
+    (dialogue.choices || []).forEach((ch, i) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'btn ghost'; b.textContent = ch.label || 'Continuar'; b.dataset.focusable = '';
+      b.addEventListener('click', () => game.chooseDialogue(i));
+      choices.appendChild(b);
+    });
+  }
+}
+
+function closeDialogueHook() {
+  if (activeModal?.id === 'dialoguePanel') closeModal('dialoguePanel');
+}
+
+// ---------- Ajustes ----------
+function openSettings() {
+  if (!engine) return;
+  if (activeModal?.id === 'settingsPanel') { closeModal('settingsPanel'); return; }
+  openModal('settingsPanel');
+  buildSettings();
+}
+
+function buildSettings() {
+  const body = $('settingsBody');
+  if (!body) return;
+  body.innerHTML = `
+    <section class="editor-section">
+      <h3>Audio</h3>
+      <div class="field-row"><label>Música</label><input type="checkbox" id="setMusic" ${settings.music ? 'checked' : ''}></div>
+      <div class="field-row"><label>Volumen música</label><input type="range" id="setMusicVol" min="0" max="1" step="0.02" value="${settings.musicVol}"></div>
+      <div class="field-row"><label>Efectos</label><input type="checkbox" id="setSfx" ${settings.sfx ? 'checked' : ''}></div>
+      <div class="field-row"><label>Volumen SFX</label><input type="range" id="setSfxVol" min="0" max="1" step="0.02" value="${settings.sfxVol}"></div>
+      <div class="field-row"><label>Volumen maestro</label><input type="range" id="setMaster" min="0" max="1" step="0.02" value="${settings.master}"></div>
+    </section>
+    <section class="editor-section">
+      <h3>Accesibilidad</h3>
+      <div class="field-row"><label>Daltonismo</label><select id="setColorblind">
+        <option value="none"${settings.colorblind === 'none' ? ' selected' : ''}>Sin filtro</option>
+        <option value="protanopia"${settings.colorblind === 'protanopia' ? ' selected' : ''}>Protanopia</option>
+        <option value="deuteranopia"${settings.colorblind === 'deuteranopia' ? ' selected' : ''}>Deuteranopia</option>
+        <option value="tritanopia"${settings.colorblind === 'tritanopia' ? ' selected' : ''}>Tritanopia</option>
+      </select></div>
+      <div class="field-row"><label>Subtítulos</label><input type="checkbox" id="setSubtitles" ${settings.subtitles ? 'checked' : ''}></div>
+      <div class="field-row"><label>Escalado UI</label><input type="range" id="setUiScale" min="0.8" max="1.5" step="0.05" value="${settings.uiScale}"></div>
+    </section>
+    <section class="editor-section">
+      <h3>Rendimiento</h3>
+      <div class="field-row"><label>Calidad</label><select id="setQuality">
+        <option value="high"${settings.quality === 'high' ? ' selected' : ''}>Alta · HDR + bloom + luces</option>
+        <option value="medium"${settings.quality === 'medium' ? ' selected' : ''}>Media · HDR sin bloom</option>
+        <option value="low"${settings.quality === 'low' ? ' selected' : ''}>Baja · sin post-procesado</option>
+      </select></div>
+      <p class="muted">El editor y el perfilador muestran el coste real por sistema.</p>
+    </section>
+    <section class="editor-section">
+      <h3>Controles</h3>
+      <div id="settingsBindings"></div>
+      <p class="muted">Haz clic en un control y pulsa una tecla. El ratón izquierdo siempre actúa sobre el mundo; el mando usa stick y botones A/X/Y/Start.</p>
+    </section>
+  `;
+  const bindChange = (id, ev, fn) => { const el = $(id); if (el) el.addEventListener(ev, fn); };
+  bindChange('setMusic', 'change', (e) => { settings.music = e.target.checked; audio.setMusicEnabled(settings.music); saveSettings(); });
+  bindChange('setSfx', 'change', (e) => { settings.sfx = e.target.checked; audio.setSfxEnabled(settings.sfx); saveSettings(); });
+  bindChange('setMusicVol', 'input', (e) => { settings.musicVol = Number(e.target.value); audio.setVolume('music', settings.musicVol); saveSettings(); });
+  bindChange('setSfxVol', 'input', (e) => { settings.sfxVol = Number(e.target.value); audio.setVolume('sfx', settings.sfxVol); saveSettings(); });
+  bindChange('setMaster', 'input', (e) => { settings.master = Number(e.target.value); audio.setVolume('master', settings.master); saveSettings(); });
+  bindChange('setSubtitles', 'change', (e) => { settings.subtitles = e.target.checked; if (!settings.subtitles) $('subtitles')?.classList.remove('show'); saveSettings(); });
+  bindChange('setUiScale', 'input', (e) => { settings.uiScale = Number(e.target.value); applySettings(); saveSettings(); });
+  bindChange('setColorblind', 'change', (e) => { settings.colorblind = e.target.value; applySettings(); saveSettings(); });
+  bindChange('setQuality', 'change', (e) => { settings.quality = e.target.value; engine.renderer.setQuality(settings.quality); saveSettings(); });
+  renderBindings();
+}
+
+function renderBindings() {
+  const wrap = $('settingsBindings');
+  if (!wrap || !engine) return;
+  wrap.innerHTML = '';
+  const input = engine.input;
+  for (const action of Object.keys(input.bindings)) {
+    const row = document.createElement('div');
+    row.className = 'field-row';
+    const label = document.createElement('label');
+    label.textContent = ACTION_LABELS[action] || action;
+    const btn = document.createElement('button');
+    btn.type = 'button'; btn.className = 'btn ghost small'; btn.textContent = input.bindingLabel(action); btn.dataset.focusable = '';
+    btn.addEventListener('click', () => {
+      btn.textContent = 'Pulsa una tecla…';
+      input.captureKey((code) => {
+        if (code) {
+          input.rebind(action, code);
+          settings.bindings = input.exportBindings();
+          saveSettings();
+          updateHud(game.getHudState());
+        }
+        // El modal sigue abierto: se mantiene bloqueada la entrada de juego.
+        input.blockGameInput = true;
+        btn.textContent = input.bindingLabel(action);
+        audio.ui('click');
+      });
+    });
+    row.append(label, btn);
+    wrap.appendChild(row);
+  }
+}
+
+// ---------- Multijugador ----------
+function toggleMultiplayer() {
+  if (!engine) return;
+  if (activeModal?.id === 'multiplayerPanel') { closeModal('multiplayerPanel'); return; }
+  openModal('multiplayerPanel');
+  buildMultiplayer();
+}
+
+function buildMultiplayer() {
+  const body = $('multiplayerBody');
+  if (!body) return;
+  if (!net) {
+    net = new NetClient({
+      game, engine,
+      onStatus: (text, kind = '') => {
+        const s = $('netStatus');
+        if (s) { s.textContent = text; s.className = kind === 'err' ? 'badge err' : kind === 'ok' ? 'badge' : 'badge warn'; }
+        if (kind === 'err') toast(text);
+      },
+      onPeers: (peers) => {
+        const list = $('netPeers');
+        if (list) {
+          list.innerHTML = '';
+          if (!peers.length) { list.textContent = 'Sin jugadores remotos.'; return; }
+          for (const p of peers) {
+            const d = document.createElement('div');
+            d.textContent = `Jugador ${p.id} · (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) · ${p.name || 'colono'}`;
+            list.appendChild(d);
+          }
+        }
+      },
+      onLog: (m) => { toast(m); },
+    });
+  }
+  const defaultUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+  body.innerHTML = `
+    <p class="muted">Servidor autoritativo de Probon: movimiento, tiempo, clima y mundo compartido. Interés espacial por radio; protocolo versionado; los clientes predicen su posición y reconcilian con el servidor.</p>
+    <div class="field-row"><label>Servidor</label><input type="text" id="netUrl" value="${net.url || defaultUrl}"></div>
+    <div class="field-row"><label>Nombre</label><input type="text" id="netName" value="${net.name || 'Explorador'}" maxlength="16"></div>
+    <div class="tool-row">
+      <button type="button" class="btn accent small" id="netConnect" data-focusable>Conectar</button>
+      <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
+      <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
+    </div>
+    <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
+    <p class="muted">En Preview el servidor Node sirve esta misma app y el WebSocket en /ws. Si abres los archivos sin servidor, el juego sigue funcionando en local.</p>
+  `;
+  $('netConnect')?.addEventListener('click', () => {
+    const url = $('netUrl')?.value.trim();
+    const name = $('netName')?.value.trim() || 'Explorador';
+    if (!url) { toast('Indica la URL del servidor.'); return; }
+    net.name = name;
+    net.connect(url);
+  });
+  $('netClose')?.addEventListener('click', () => net.disconnect());
+}
+
+function updateMusicMood(dt) {
+  musicMoodLast -= dt;
+  if (musicMoodLast > 0 || !game) return;
+  musicMoodLast = 0.6;
+  if (!audio.ready) return;
+  const state = hudState || game.getHudState();
+  const danger = state.weatherKind === 'storm' ? 0.85 : 0.22;
+  audio.setMood({ dayness: state.dayness, danger });
+}
+
+function updateGamepadUi() {
+  if (!engine) return;
+  const studioOpen = studio && studio.isOpen();
+  if (!activeModal && !(editor && editor.isOpen()) && !studioOpen) { uiPadPrev.clear(); return; }
+  const gp = engine.input.gamepad();
+  if (!gp) { uiPadPrev.clear(); return; }
+  const map = [[12, 'up'], [13, 'down'], [14, 'left'], [15, 'right']];
+  const now = new Set();
+  for (const [idx, dir] of map) {
+    const b = gp.buttons[idx];
+    const down = b && (b.pressed || b.value > 0.5);
+    if (down) now.add(dir);
+    if (down && !uiPadPrev.has(dir)) {
+      const scopeEl = activeModal ? $(activeModal.id) : editor?.isOpen() ? editor.root : studioOpen ? studio.root : null;
+      if (scopeEl) {
+        const active = document.activeElement;
+        const inScope = active && scopeEl.contains(active);
+        const target = inScope ? active : scopeEl.querySelector('[data-focusable],button,input,select,textarea');
+        if (target && !inScope) target.focus();
+        else focus.move(target || document.activeElement, dir);
+      }
+    }
+  }
+  uiPadPrev = now;
+}
+
+// ---------- eventos globales / arranque ----------
+function bindUi() {
+  $('btnEditor')?.addEventListener('click', () => {
+    if (!engine) return;
+    if (activeModal) closeModal();
+    if (studio?.isOpen()) studio.close();
+    else {
+      if (editor?.isOpen()) editor.close();
+      studio?.open();
+    }
+    audio.ui('click');
+  });
+  $('btnSettings')?.addEventListener('click', () => { openSettings(); });
+  $('btnMultiplayer')?.addEventListener('click', () => { toggleMultiplayer(); });
+  $('btnSave')?.addEventListener('click', () => {
+    if (!game) return;
+    game.save();
+    audio.ui('click');
+    updateHud(game.getHudState());
+  });
+  $('btnPause')?.addEventListener('click', () => {
+    if (!engine) return;
+    if (editor?.isOpen()) return;
+    engine.togglePause();
+    audio.ui('click');
+    syncPauseUi();
+  });
+  document.querySelectorAll('[data-close]').forEach((b) => {
+    b.addEventListener('click', () => closeButton(b.dataset.close));
+  });
+  const questToggle = $('questToggle'), colonyToggle = $('colonyToggle');
+  const setPanel = (btn, body, open) => {
+    if (!btn || !body) return;
+    body.hidden = !open;
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const chev = btn.querySelector('.chev');
+    if (chev) chev.textContent = open ? '▾' : '▸';
+  };
+  setPanel(questToggle, $('questBody'), true);
+  setPanel(colonyToggle, $('colonyBody'), false);
+  questToggle?.addEventListener('click', () => setPanel(questToggle, $('questBody'), $('questBody')?.hidden));
+  colonyToggle?.addEventListener('click', () => setPanel(colonyToggle, $('colonyBody'), $('colonyBody')?.hidden));
+
+  $('hotbar')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-slot]');
+    if (!btn || !game) return;
+    game.selectHotbarSlot(Number(btn.dataset.slot));
+    audio.ui('click');
+    updateHud(game.getHudState());
+  });
+  $('touchControls')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-touch]');
+    if (!btn || !game || !engine || activeModal || editor?.isOpen()) return;
+    const action = btn.dataset.touch;
+    if (action === 'interact') {
+      game._interact();
+    } else if (action === 'build') {
+      const def = game.getSelectedItemDef();
+      if (def && def.buildable) game._setBuildMode(!game.buildMode);
+      else toast('Selecciona un objeto colocable en la hotbar.');
+    } else if (action === 'craft') {
+      toggleCraft();
+    } else if (action === 'attack') {
+      const p = game._entityTile(game.playerId);
+      const a = game.ecs.component('actor');
+      const dir = a ? a.dir[game.playerId] : 0;
+      const fx = dir === 2 ? 1 : dir === 1 ? -1 : 0;
+      const fy = dir === 0 ? 1 : dir === 3 ? -1 : 0;
+      game._playerSwing(p.tx + 0.5 + fx * 0.8, p.ty + 0.5 + fy * 0.8);
+    }
+    audio.ui('click');
+    updateHud(game.getHudState());
+  });
+
+  // Joystick virtual visible en pantallas táctiles (mitad izquierda, abajo).
+  const joystick = $('joystick');
+  const joystickStick = $('joystickStick');
+  let joyId = -1;
+  const resetJoystick = () => {
+    const oldId = joyId;
+    joyId = -1;
+    if (oldId !== -1) {
+      try { if (joystick?.hasPointerCapture?.(oldId)) joystick.releasePointerCapture(oldId); } catch (err) { /* ignorar */ }
+    }
+    if (joystickStick) joystickStick.style.transform = 'translate(0px, 0px)';
+    const tm = engine?.input?.touchMove;
+    if (tm) {
+      tm.active = false;
+      tm.id = -1;
+      tm.dx = 0;
+      tm.dy = 0;
+    }
+  };
+  const updateJoystick = (e) => {
+    if (!joystick || joyId !== e.pointerId || !engine) return;
+    const r = joystick.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    let dx = e.clientX - cx;
+    let dy = e.clientY - cy;
+    const max = Math.max(18, r.width * 0.30);
+    const len = Math.hypot(dx, dy);
+    if (len > max) {
+      dx = (dx / len) * max;
+      dy = (dy / len) * max;
+    }
+    if (joystickStick) joystickStick.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+    const tm = engine.input.touchMove;
+    tm.active = true;
+    tm.id = e.pointerId;
+    tm.startX = cx;
+    tm.startY = cy;
+    tm.dx = dx;
+    tm.dy = dy;
+  };
+  if (joystick) {
+    joystick.addEventListener('pointerdown', (e) => {
+      if (!engine) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (activeModal || editor?.isOpen() || studio?.isOpen()) return;
+      if (joyId !== -1) return;
+      e.preventDefault();
+      e.stopPropagation();
+      joyId = e.pointerId;
+      try { joystick.setPointerCapture(e.pointerId); } catch (err) { /* ignorar */ }
+      updateJoystick(e);
+    });
+    joystick.addEventListener('pointermove', (e) => {
+      if (joyId !== e.pointerId) return;
+      e.preventDefault();
+      updateJoystick(e);
+    });
+    const endJoy = (e) => { if (joyId === e.pointerId) resetJoystick(); };
+    joystick.addEventListener('pointerup', endJoy);
+    joystick.addEventListener('pointercancel', endJoy);
+    joystick.addEventListener('lostpointercapture', () => { if (joyId !== -1) resetJoystick(); });
+    window.addEventListener('blur', () => { if (joyId !== -1) resetJoystick(); });
+  }
+  $('colonyBody')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-col-action]');
+    if (!btn || !game) return;
+    const id = Number(btn.dataset.colId);
+    if (btn.dataset.colAction === 'role') game.cycleColonistRole(id);
+    else if (btn.dataset.colAction === 'priority') game.cycleColonistPriority(id);
+    audio.ui('click');
+    updateHud(game.getHudState());
+  });
+  $('craftBody')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-recipe]');
+    if (!btn || !game) return;
+    if (game.craftRecipe(btn.dataset.recipe)) {
+      renderCraft();
+      updateHud(game.getHudState());
+    }
+  });
+  canvas.addEventListener('wheel', (e) => {
+    if (!game || activeModal || editor?.isOpen()) return;
+    game.cycleHotbar(Math.sign(e.deltaY));
+    audio.ui('click');
+    updateHud(game.getHudState());
+    e.preventDefault();
+  }, { passive: false });
+  window.addEventListener('keydown', (e) => {
+    if (!game || activeModal || editor?.isOpen()) return;
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
+    if (/^Digit[1-9]$/.test(e.code)) {
+      const slot = Number(e.code.slice(5)) - 1;
+      game.selectHotbarSlot(slot);
+      audio.ui('click');
+      updateHud(game.getHudState());
+    }
+  });
+  // Desbloqueo de audio en el primer gesto del usuario.
+  const unlock = () => audio.unlock();
+  window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
+  window.addEventListener('keydown', unlock, { capture: true });
+  window.addEventListener('touchstart', unlock, { capture: true, passive: true });
+  window.addEventListener('resize', () => engine?.resize());
+  window.addEventListener('probon-error', (e) => toast(`Error del motor: ${String(e.detail).split('\n')[0]}`));
+}
+
+async function boot() {
+  loadSettings();
+  applySettings();
+  bindUi();
+  setLoading('Cargando datos del juego…', 12);
+  await frameWait();
+
+  const hooks = {
+    toast: (m) => toast(m),
+    subtitle: (t, s) => subtitle(t, s),
+    updateHud: (state) => updateHud(state),
+    toggleCraft: () => toggleCraft(),
+    openDialogue: (d) => openDialogue(d),
+    closeDialogue: () => closeDialogueHook(),
+    onModError: (id, msg) => {
+      diagnostics.capture(new Error(msg), { source: `mod:${id}`, file: `mods/${id}.pbs`, hint: 'Corrige el script del mod y pulsa Validar y aplicar.' });
+    },
+  };
+  game = new SampleGame({ audio, hooks });
+  setLoading('Cargando mods por capas…', 28);
+  await frameWait();
+  mods = new ModManager(game);
+  mods.loadBuiltin();
+  try {
+    const custom = localStorage.getItem(CUSTOM_MOD_KEY);
+    if (custom) mods.addCustom(custom, 'Mod personalizado');
+  } catch (err) { /* sin almacenamiento: seguimos con el mod integrado */ }
+
+  setLoading('Creando atlas, shaders y renderizador WebGL2…', 45);
+  await frameWait();
+  try {
+    engine = new Engine(canvas, { seed: 1337, radius: 3, workers: 2 });
+  } catch (err) {
+    console.error(err);
+    setLoading(`No se pudo iniciar Probon: ${err.message}`, 100);
+    const s = $('loadingStep');
+    if (s) s.style.color = '#ffb0b0';
+    return;
+  }
+  setLoading('Iniciando mundo procedural por chunks…', 64);
+  await frameWait();
+  engine.resize();
+  try {
+    engine.setGame(game);
+  } catch (err) {
+    console.error(err);
+    setLoading(`Error al crear el mundo: ${err.message}`, 100);
+    return;
+  }
+  engine.input.setBindings(settings.bindings);
+  engine.renderer.setQuality(settings.quality);
+  engine.addSystem('mods', (e, dt) => { mods.emit('tick', { dt, engine: e, game }); });
+
+  editor = new Editor({
+    engine, game, mods, audio, ui, focus,
+    onToast: (m) => toast(m),
+    onSubtitle: (t, s) => subtitle(t, s),
+    onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
+  });
+  studio = new Studio({
+    engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,
+    onToast: (m) => toast(m),
+    onSubtitle: (t, s) => subtitle(t, s),
+    onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
+  });
+  engine.addFrameListener((e, dt) => {
+    editor.frame(dt);
+    studio.frame(dt);
+    updatePauseBannerSafe();
+    updateMusicMood(dt);
+    updateGamepadUi();
+  });
+  window.addEventListener('resize', () => { engine.resize(); });
+  setLoading('Listo · colonia de Probon', 100);
+  await frameWait();
+  gameReady = true;
+  updateHud(game.getHudState());
+  syncPauseUi();
+  hideLoading();
+  engine.start();
+}
+
+function updatePauseBannerSafe() {
+  const banner = $('pauseBanner');
+  if (!banner || !engine) return;
+  const show = engine.paused && !activeModal && !(editor && editor.isOpen());
+  banner.classList.toggle('hidden', !show);
+  const btn = $('btnPause');
+  if (btn && document.activeElement !== btn) btn.textContent = engine.paused ? 'Reanudar' : 'Pausa';
+}
+
+boot().catch((err) => {
+  console.error(err);
+  setLoading(`Error fatal al iniciar: ${err.message}`, 100);
+});

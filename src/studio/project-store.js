@@ -1,0 +1,73 @@
+// Guardado del proyecto de Probon Studio: assets, grafo, galería pixel, UI,
+// datos y mods. Un clic guarda; exportar/importar archivo .probon.
+export const PROJECT_KEY = 'probon.project.v1';
+export const PROJECT_FORMAT = 'probon-project';
+export const PROJECT_VERSION = 1;
+
+export class ProjectStore {
+  constructor(options = {}) {
+    this.key = options.key || PROJECT_KEY;
+    this.lastError = null;
+  }
+
+  save(project) {
+    try {
+      const payload = { ...project, format: PROJECT_FORMAT, version: PROJECT_VERSION, savedAt: Date.now() };
+      localStorage.setItem(this.key, JSON.stringify(payload));
+      this.lastError = null;
+      return payload;
+    } catch (err) {
+      this.lastError = String(err && err.message ? err.message : err);
+      return null;
+    }
+  }
+
+  load() {
+    try {
+      const raw = localStorage.getItem(this.key);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Probon.');
+      this.lastError = null;
+      return data;
+    } catch (err) {
+      this.lastError = String(err && err.message ? err.message : err);
+      return null;
+    }
+  }
+
+  clear() {
+    try { localStorage.removeItem(this.key); } catch (err) { /* ignorar */ }
+  }
+
+  download(project, filename = 'probon-project.probon') {
+    try {
+      const payload = { ...project, format: PROJECT_FORMAT, version: PROJECT_VERSION, savedAt: Date.now() };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      return true;
+    } catch (err) {
+      this.lastError = String(err && err.message ? err.message : err);
+      return false;
+    }
+  }
+
+  readFile(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const data = JSON.parse(String(reader.result || ''));
+          if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Probon.');
+          resolve(data);
+        } catch (err) { reject(err); }
+      };
+      reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+      reader.readAsText(file);
+    });
+  }
+}
