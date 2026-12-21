@@ -6,6 +6,7 @@ import { ModManager } from './mods/mods.js';
 import { AudioSystem } from './audio/audio.js';
 import { UISystem, FocusNavigator } from './ui/ui.js';
 import { HomeHub } from './ui/home-hub.js';
+import { icon, hydrateIcons } from './ui/icons.js';
 import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
 import { ErrorLocator } from './core/diagnostics.js';
@@ -163,8 +164,8 @@ function setPauseButton(paused) {
   if (btn.dataset.pauseState === want) return;
   btn.dataset.pauseState = want;
   btn.innerHTML = paused
-    ? '<span class="ico" aria-hidden="true">▶️</span><span class="btn-label">Seguir</span>'
-    : '<span class="ico" aria-hidden="true">⏸️</span><span class="btn-label">Pausa</span>';
+    ? `${icon('play')}<span class="btn-label">Seguir</span>`
+    : `${icon('pause')}<span class="btn-label">Pausa</span>`;
   btn.setAttribute('aria-label', paused ? 'Seguir' : 'Pausa');
 }
 
@@ -729,6 +730,7 @@ function updateGamepadUi() {
 
 // ---------- eventos globales / arranque ----------
 function bindUi() {
+  hydrateIcons(document);
   $('btnHome')?.addEventListener('click', () => { openHomeHub(); audio.ui('click'); });
   $('btnEditor')?.addEventListener('click', () => {
     if (!engine) return;

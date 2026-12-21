@@ -8,6 +8,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="icon" href="./icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./theme-godot.css">
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true" focusable="false">
@@ -35,25 +36,25 @@
         <span class="pill hide-narrow" id="statWeather">Despejado</span>
       </div>
       <nav class="top-actions" aria-label="Acciones">
-        <button type="button" class="btn home-btn" id="btnHome" data-focusable aria-label="Inicio"><span class="ico" aria-hidden="true">🏠</span><span class="btn-label">Inicio</span></button>
-        <button type="button" class="btn ghost" id="btnEditor" data-focusable aria-label="Crear"><span class="ico" aria-hidden="true">🛠️</span><span class="btn-label">Crear</span></button>
-        <button type="button" class="btn ghost" id="btnSave" data-focusable aria-label="Guardar"><span class="ico" aria-hidden="true">💾</span><span class="btn-label">Guardar</span></button>
-        <button type="button" class="btn accent" id="btnPause" data-focusable aria-label="Pausa"><span class="ico" aria-hidden="true">⏸️</span><span class="btn-label">Pausa</span></button>
-        <button type="button" class="btn ghost" id="btnSettings" data-focusable aria-label="Ajustes"><span class="ico" aria-hidden="true">⚙️</span><span class="btn-label">Ajustes</span></button>
-        <button type="button" class="btn ghost" id="btnMultiplayer" data-focusable aria-label="Amigos"><span class="ico" aria-hidden="true">🌐</span><span class="btn-label">Amigos</span></button>
+        <button type="button" class="btn home-btn" id="btnHome" data-focusable aria-label="Inicio"><span class="ico" data-icon="home" aria-hidden="true"></span><span class="btn-label">Inicio</span></button>
+        <button type="button" class="btn ghost" id="btnEditor" data-focusable aria-label="Crear"><span class="ico" data-icon="wrench" aria-hidden="true"></span><span class="btn-label">Crear</span></button>
+        <button type="button" class="btn ghost" id="btnSave" data-focusable aria-label="Guardar"><span class="ico" data-icon="save" aria-hidden="true"></span><span class="btn-label">Guardar</span></button>
+        <button type="button" class="btn accent" id="btnPause" data-focusable aria-label="Pausa"><span class="ico" data-icon="pause" aria-hidden="true"></span><span class="btn-label">Pausa</span></button>
+        <button type="button" class="btn ghost" id="btnSettings" data-focusable aria-label="Ajustes"><span class="ico" data-icon="settings" aria-hidden="true"></span><span class="btn-label">Ajustes</span></button>
+        <button type="button" class="btn ghost" id="btnMultiplayer" data-focusable aria-label="Amigos"><span class="ico" data-icon="globe" aria-hidden="true"></span><span class="btn-label">Amigos</span></button>
       </nav>
     </header>
 
     <aside id="leftHud" class="hud-column left">
       <section class="hud-card quest-card" id="questPanel" aria-live="polite">
         <button class="card-title" type="button" id="questToggle" aria-expanded="true">
-          <span><span class="card-ico" aria-hidden="true">📖</span>Diario</span><span class="chev">▾</span>
+          <span><span class="card-ico" data-icon="book" aria-hidden="true"></span>Diario</span><span class="chev">▾</span>
         </button>
         <div class="card-body" id="questBody"></div>
       </section>
       <section class="hud-card colony-card" id="colonyPanel">
         <button class="card-title" type="button" id="colonyToggle" aria-expanded="false">
-          <span><span class="card-ico" aria-hidden="true">🏘️</span>Colonia</span><span class="chev">▸</span>
+          <span><span class="card-ico" data-icon="users" aria-hidden="true"></span>Colonia</span><span class="chev">▸</span>
         </button>
         <div class="card-body" id="colonyBody" hidden></div>
       </section>
@@ -65,9 +66,9 @@
         <div class="minimap-caption" id="minimapCaption">Probon · seed 1337</div>
       </section>
       <section class="hud-card player-card">
-        <div class="vital-row" aria-label="Vida" title="Vida"><span class="vital-ico" aria-hidden="true">❤️</span><div class="bar"><i id="healthFill"></i></div><b id="healthText">100</b></div>
-        <div class="vital-row" aria-label="Energía" title="Energía"><span class="vital-ico" aria-hidden="true">⚡</span><div class="bar energy"><i id="energyFill"></i></div><b id="energyText">100</b></div>
-        <div class="vital-row" aria-label="Hambre" title="Hambre"><span class="vital-ico" aria-hidden="true">🍖</span><div class="bar hunger"><i id="hungerFill"></i></div><b id="hungerText">100</b></div>
+        <div class="vital-row" aria-label="Vida" title="Vida"><span class="vital-ico" data-icon="heart" aria-hidden="true"></span><div class="bar"><i id="healthFill"></i></div><b id="healthText">100</b></div>
+        <div class="vital-row" aria-label="Energía" title="Energía"><span class="vital-ico" data-icon="bolt" aria-hidden="true"></span><div class="bar energy"><i id="energyFill"></i></div><b id="energyText">100</b></div>
+        <div class="vital-row" aria-label="Hambre" title="Hambre"><span class="vital-ico" data-icon="food" aria-hidden="true"></span><div class="bar hunger"><i id="hungerFill"></i></div><b id="hungerText">100</b></div>
       </section>
     </aside>
 
@@ -76,10 +77,10 @@
       <div id="joystickStick" class="joystick-stick"></div>
     </div>
     <div id="touchControls" class="touch-controls" aria-label="Controles táctiles">
-      <button type="button" class="touch-btn" data-touch="interact" data-focusable aria-label="Usar"><span class="tb-ico" aria-hidden="true">✋</span><small>Usar</small></button>
-      <button type="button" class="touch-btn" data-touch="build" data-focusable aria-label="Construir"><span class="tb-ico" aria-hidden="true">🔨</span><small>Construir</small></button>
-      <button type="button" class="touch-btn" data-touch="craft" data-focusable aria-label="Crafteo"><span class="tb-ico" aria-hidden="true">🎒</span><small>Crafteo</small></button>
-      <button type="button" class="touch-btn wide" data-touch="attack" data-focusable aria-label="Atacar o cavar"><span class="tb-ico" aria-hidden="true">⚔️</span><small>Atacar</small></button>
+      <button type="button" class="touch-btn" data-touch="interact" data-focusable aria-label="Usar"><span class="tb-ico" data-icon="hand" aria-hidden="true"></span><small>Usar</small></button>
+      <button type="button" class="touch-btn" data-touch="build" data-focusable aria-label="Construir"><span class="tb-ico" data-icon="hammer" aria-hidden="true"></span><small>Construir</small></button>
+      <button type="button" class="touch-btn" data-touch="craft" data-focusable aria-label="Crafteo"><span class="tb-ico" data-icon="bag" aria-hidden="true"></span><small>Crafteo</small></button>
+      <button type="button" class="touch-btn wide" data-touch="attack" data-focusable aria-label="Atacar o cavar"><span class="tb-ico" data-icon="sword" aria-hidden="true"></span><small>Atacar</small></button>
     </div>
     <div id="toolHint" class="hint">WASD mover · E interactuar · Clic cavar/atacar · Tab crafteo · B construir</div>
     <div id="subtitles" class="subtitles" aria-live="polite" aria-atomic="true"></div>
@@ -116,10 +117,10 @@
       <header class="editor-head">
         <div><strong>Editor</strong><span id="editorSubtitle" class="muted">Escena</span></div>
         <div class="editor-head-actions">
-          <button type="button" class="btn ghost" id="editorHome" data-focusable aria-label="Inicio"><span class="ico" aria-hidden="true">🏠</span><span class="btn-label">Inicio</span></button>
-          <button type="button" class="btn ghost" id="editorPeek" data-focusable><span class="ico" aria-hidden="true">👁️</span><span class="btn-label">Ver mapa</span></button>
-          <button type="button" class="btn ghost" id="editorPauseSim" data-focusable><span class="ico" aria-hidden="true">⏸️</span><span class="btn-label">Pausa</span></button>
-          <button type="button" class="btn accent" id="editorClose" data-focusable aria-label="Listo"><span class="ico" aria-hidden="true">✅</span><span class="btn-label">Listo</span></button>
+          <button type="button" class="btn ghost" id="editorHome" data-focusable aria-label="Inicio"><span class="ico" data-icon="home" aria-hidden="true"></span><span class="btn-label">Inicio</span></button>
+          <button type="button" class="btn ghost" id="editorPeek" data-focusable><span class="ico" data-icon="eye" aria-hidden="true"></span><span class="btn-label">Ver mapa</span></button>
+          <button type="button" class="btn ghost" id="editorPauseSim" data-focusable><span class="ico" data-icon="pause" aria-hidden="true"></span><span class="btn-label">Pausa</span></button>
+          <button type="button" class="btn accent" id="editorClose" data-focusable aria-label="Listo"><span class="ico" data-icon="check" aria-hidden="true"></span><span class="btn-label">Listo</span></button>
         </div>
       </header>
       <nav id="editorTabs" class="editor-tabs" aria-label="Herramientas del editor"></nav>

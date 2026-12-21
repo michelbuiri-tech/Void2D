@@ -13,6 +13,7 @@ import { EngineCode, ENGINE_CODE_TEMPLATE } from './engine-code.js';
 import { History } from './history.js';
 import { VersionStore } from './versions.js';
 import { generateChunkTiles } from '../core/worldgen.js';
+import { icon } from '../ui/icons.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
@@ -139,32 +140,32 @@ export class Studio {
           <span class="pill" id="studioAiBadge">IA activa</span>
         </div>
         <div class="studio-top-actions">
-          <button type="button" class="btn ghost home-btn" id="studioHome" data-focusable title="Volver al inicio"><span class="ico" aria-hidden="true">🏠</span><span class="lbl">Inicio</span></button>
-          <button type="button" class="btn ghost" id="studioUndo" data-focusable title="Deshacer (Ctrl+Z)" disabled><span class="ico" aria-hidden="true">↩️</span><span class="lbl">Deshacer</span></button>
-          <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled><span class="ico" aria-hidden="true">↪️</span><span class="lbl">Rehacer</span></button>
-          <button type="button" class="btn accent" id="studioSave" data-focusable><span class="ico" aria-hidden="true">💾</span><span class="lbl">Guardar</span></button>
-          <button type="button" class="btn ghost compact" id="studioExport" data-focusable title="Exportar .probon"><span class="ico" aria-hidden="true">📦</span><span class="lbl">Exportar</span></button>
-          <button type="button" class="btn ghost compact" id="studioLoad" data-focusable title="Cargar proyecto"><span class="ico" aria-hidden="true">📂</span><span class="lbl">Cargar</span></button>
-          <button type="button" class="btn ghost compact" id="studioImport" data-focusable title="Importar .probon"><span class="ico" aria-hidden="true">📥</span><span class="lbl">Importar</span></button>
-          <button type="button" class="btn ghost compact" id="studioShader" data-focusable title="Shader Graph 2D"><span class="ico" aria-hidden="true">🧩</span><span class="lbl">Shader 2D</span></button>
-          <button type="button" class="btn ghost compact" id="studioOptimize" data-focusable title="Optimizar 60 FPS"><span class="ico" aria-hidden="true">⚡</span><span class="lbl">Optimizar 60</span></button>
+          <button type="button" class="btn ghost home-btn" id="studioHome" data-focusable title="Volver al inicio"><span class="ico" aria-hidden="true">${icon('home')}</span><span class="lbl">Inicio</span></button>
+          <button type="button" class="btn ghost" id="studioUndo" data-focusable title="Deshacer (Ctrl+Z)" disabled><span class="ico" aria-hidden="true">${icon('undo')}</span><span class="lbl">Deshacer</span></button>
+          <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled><span class="ico" aria-hidden="true">${icon('redo')}</span><span class="lbl">Rehacer</span></button>
+          <button type="button" class="btn accent" id="studioSave" data-focusable><span class="ico" aria-hidden="true">${icon('save')}</span><span class="lbl">Guardar</span></button>
+          <button type="button" class="btn ghost compact" id="studioExport" data-focusable title="Exportar .probon"><span class="ico" aria-hidden="true">${icon('upload')}</span><span class="lbl">Exportar</span></button>
+          <button type="button" class="btn ghost compact" id="studioLoad" data-focusable title="Cargar proyecto"><span class="ico" aria-hidden="true">${icon('folder')}</span><span class="lbl">Cargar</span></button>
+          <button type="button" class="btn ghost compact" id="studioImport" data-focusable title="Importar .probon"><span class="ico" aria-hidden="true">${icon('download')}</span><span class="lbl">Importar</span></button>
+          <button type="button" class="btn ghost compact" id="studioShader" data-focusable title="Shader Graph 2D"><span class="ico" aria-hidden="true">${icon('layers')}</span><span class="lbl">Shader 2D</span></button>
+          <button type="button" class="btn ghost compact" id="studioOptimize" data-focusable title="Optimizar 60 FPS"><span class="ico" aria-hidden="true">${icon('bolt')}</span><span class="lbl">Optimizar 60</span></button>
           <select id="studioTools" aria-label="Abrir herramienta" title="Abrir herramienta del editor">
-            <option value="">🧰 Herramientas…</option>
+            <option value="">Herramientas…</option>
             ${TOOL_TABS.map(([id, name]) => `<option value="${id}">${name}</option>`).join('')}
           </select>
-          <button type="button" class="btn accent" id="studioPlay" data-focusable><span class="ico" aria-hidden="true">▶️</span><span class="lbl">Jugar</span></button>
+          <button type="button" class="btn accent" id="studioPlay" data-focusable><span class="ico" aria-hidden="true">${icon('play')}</span><span class="lbl">Jugar</span></button>
           <input type="file" id="studioProjectFile" accept=".probon,.json,application/json" hidden>
         </div>
       </header>
       <div class="studio-body">
         <nav class="studio-mobile-dock" id="studioMobileDock" aria-label="Secciones del Studio">
-          <button type="button" data-mobile-graph data-focusable><span aria-hidden="true">🕸️</span><small>Escena</small></button>
-          <button type="button" data-right="ia" data-focusable><span aria-hidden="true">🤖</span><small>IA</small></button>
-          <button type="button" data-right="inspector" data-focusable><span aria-hidden="true">🔎</span><small>Inspector</small></button>
-          <button type="button" data-right="gallery" data-focusable><span aria-hidden="true">🎨</span><small>Galería</small></button>
-          <button type="button" data-right="versions" data-focusable><span aria-hidden="true">🕘</span><small>Versiones</small></button>
-          <button type="button" data-right="errors" data-focusable><span aria-hidden="true">⚠️</span><small>Errores</small></button>
-          <button type="button" data-right="optimizer" data-focusable><span aria-hidden="true">⚡</span><small>Optimizar</small></button>
+          <button type="button" data-mobile-graph data-focusable><span aria-hidden="true">${icon('sitemap')}</span><small>Escena</small></button>
+          <button type="button" data-right="ia" data-focusable><span aria-hidden="true">${icon('cpu')}</span><small>IA</small></button>
+          <button type="button" data-right="inspector" data-focusable><span aria-hidden="true">${icon('search')}</span><small>Inspector</small></button>
+          <button type="button" data-right="gallery" data-focusable><span aria-hidden="true">${icon('image')}</span><small>Galería</small></button>
+          <button type="button" data-right="versions" data-focusable><span aria-hidden="true">${icon('clock')}</span><small>Versiones</small></button>
+          <button type="button" data-right="errors" data-focusable><span aria-hidden="true">${icon('alert')}</span><small>Errores</small></button>
+          <button type="button" data-right="optimizer" data-focusable><span aria-hidden="true">${icon('bolt')}</span><small>Optimizar</small></button>
         </nav>
         <aside class="studio-dock studio-left" aria-label="Escena y nodos">
           <div class="studio-dock-head">

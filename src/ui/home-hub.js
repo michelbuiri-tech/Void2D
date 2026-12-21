@@ -1,19 +1,20 @@
-// Inicio de Probon: pantalla amigable con botones grandes e ilustrados para
-// entrar a jugar o abrir cualquier parte del motor sin menús escondidos ni
-// tener que deslizar la página.
+// Inicio de Probon: pantalla sobria con iconos de línea y accesos directos a
+// cada parte del motor, sin menús escondidos ni que deslizar la página.
+import { icon } from './icons.js';
+
 const HUB_TILES = [
-  { id: 'mapa', icon: '🗺️', title: 'Mapa', hint: 'Pinta el terreno', tone: 'orange', action: 'editor', tab: 'mapa' },
-  { id: 'datos', icon: '📦', title: 'Datos', hint: 'Crea objetos', tone: 'gold', action: 'editor', tab: 'datos' },
-  { id: 'rig', icon: '🦴', title: 'Rig', hint: 'Mueve huesos', tone: 'pink', action: 'editor', tab: 'rig' },
-  { id: 'anim', icon: '🎬', title: 'Animación', hint: 'Haz películas', tone: 'sky', action: 'editor', tab: 'anim' },
-  { id: 'ui', icon: '🖼️', title: 'UI', hint: 'Botones y paneles', tone: 'mint', action: 'editor', tab: 'ui' },
-  { id: 'particulas', icon: '✨', title: 'Partículas', hint: 'Fuegos y magia', tone: 'violet', action: 'editor', tab: 'particulas' },
-  { id: 'fisica', icon: '⚙️', title: 'Física', hint: 'Puertas y telas', tone: 'aqua', action: 'editor', tab: 'fisica' },
-  { id: 'galeria', icon: '🎨', title: 'Galería', hint: 'Dibuja sprites', tone: 'lime', action: 'studio', tab: 'gallery' },
-  { id: 'shader', icon: '🧩', title: 'Shader', hint: 'Efectos de agua', tone: 'indigo', action: 'shader', tab: 'shader' },
-  { id: 'ia', icon: '🤖', title: 'IA', hint: 'Pide ayuda', tone: 'rose', action: 'studio', tab: 'ia' },
-  { id: 'versiones', icon: '🕘', title: 'Versiones', hint: 'Vuelve atrás', tone: 'teal', action: 'studio', tab: 'versions' },
-  { id: 'script', icon: '📜', title: 'Scripts', hint: 'Programa el juego', tone: 'plum', action: 'editor', tab: 'script' },
+  { id: 'mapa', icon: 'map', title: 'Mapa', hint: 'Pinta el terreno', action: 'editor', tab: 'mapa' },
+  { id: 'datos', icon: 'cube', title: 'Datos', hint: 'Crea objetos', action: 'editor', tab: 'datos' },
+  { id: 'rig', icon: 'bone', title: 'Rig', hint: 'Mueve huesos', action: 'editor', tab: 'rig' },
+  { id: 'anim', icon: 'film', title: 'Animación', hint: 'Haz películas', action: 'editor', tab: 'anim' },
+  { id: 'ui', icon: 'layout', title: 'UI', hint: 'Botones y paneles', action: 'editor', tab: 'ui' },
+  { id: 'particulas', icon: 'sparkle', title: 'Partículas', hint: 'Fuegos y magia', action: 'editor', tab: 'particulas' },
+  { id: 'fisica', icon: 'orbit', title: 'Física', hint: 'Puertas y telas', action: 'editor', tab: 'fisica' },
+  { id: 'galeria', icon: 'image', title: 'Galería', hint: 'Dibuja sprites', action: 'studio', tab: 'gallery' },
+  { id: 'shader', icon: 'layers', title: 'Shader', hint: 'Efectos de agua', action: 'shader', tab: 'shader' },
+  { id: 'ia', icon: 'cpu', title: 'IA', hint: 'Pide ayuda', action: 'studio', tab: 'ia' },
+  { id: 'versiones', icon: 'clock', title: 'Versiones', hint: 'Vuelve atrás', action: 'studio', tab: 'versions' },
+  { id: 'script', icon: 'code', title: 'Scripts', hint: 'Programa el juego', action: 'editor', tab: 'script' },
 ];
 
 export class HomeHub {
@@ -40,20 +41,20 @@ export class HomeHub {
         <header class="hub-head">
           <div class="hub-logo">
             <span class="hub-mark" aria-hidden="true">P</span>
-            <div class="hub-logo-copy"><strong>PROBON</strong><small>¡Crea y juega con tu imaginación!</small></div>
+            <div class="hub-logo-copy"><strong>PROBON</strong><small>Motor 2D · editor visual · IA local</small></div>
           </div>
         </header>
         <button type="button" class="hub-play" id="hubPlay" data-focusable aria-label="Jugar">
-          <span class="hub-play-icon" aria-hidden="true">▶</span>
-          <span class="hub-play-copy"><b>Jugar</b><small>Entra al mundo de Probon</small></span>
+          <span class="hub-play-icon" aria-hidden="true">${icon('play')}</span>
+          <span class="hub-play-copy"><b>Jugar</b><small>Entrar al mundo de Probon</small></span>
         </button>
         <div class="hub-grid" id="hubGrid" role="group" aria-label="Herramientas del motor">
-          ${HUB_TILES.map((t) => `<button type="button" class="hub-tile tone-${t.tone}" data-hub="${t.id}" data-focusable aria-label="${t.title}: ${t.hint}"><span class="hub-tile-icon" aria-hidden="true">${t.icon}</span><span class="hub-tile-copy"><b>${t.title}</b><small>${t.hint}</small></span></button>`).join('')}
+          ${HUB_TILES.map((t) => `<button type="button" class="hub-tile" data-hub="${t.id}" data-focusable aria-label="${t.title}: ${t.hint}"><span class="hub-tile-icon" aria-hidden="true">${icon(t.icon)}</span><span class="hub-tile-copy"><b>${t.title}</b><small>${t.hint}</small></span></button>`).join('')}
         </div>
         <footer class="hub-foot">
-          <button type="button" class="hub-mini green" id="hubSave" data-focusable><span aria-hidden="true">💾</span><b>Guardar</b></button>
-          <button type="button" class="hub-mini blue" id="hubSettings" data-focusable><span aria-hidden="true">⚙️</span><b>Ajustes</b></button>
-          <button type="button" class="hub-mini purple" id="hubMultiplayer" data-focusable><span aria-hidden="true">🌐</span><b>Amigos</b></button>
+          <button type="button" class="hub-mini" id="hubSave" data-focusable aria-label="Guardar"><span aria-hidden="true">${icon('save')}</span><b>Guardar</b></button>
+          <button type="button" class="hub-mini" id="hubSettings" data-focusable aria-label="Ajustes"><span aria-hidden="true">${icon('settings')}</span><b>Ajustes</b></button>
+          <button type="button" class="hub-mini" id="hubMultiplayer" data-focusable aria-label="Amigos"><span aria-hidden="true">${icon('globe')}</span><b>Amigos</b></button>
         </footer>
       </div>
     `;

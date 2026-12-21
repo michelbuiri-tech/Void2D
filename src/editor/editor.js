@@ -16,20 +16,21 @@ import { importJsonByKind, importAtlasSheet } from './importers.js';
 import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
+import { icon } from '../ui/icons.js';
 
 const EDITOR_TABS = [
-  ['mapa', 'Mapa', '🗺️'],
-  ['datos', 'Datos', '📦'],
-  ['rig', 'Rig', '🦴'],
-  ['anim', 'Animación', '🎬'],
-  ['ui', 'UI', '🖼️'],
-  ['particulas', 'Partículas', '✨'],
-  ['fisica', 'Física', '⚙️'],
-  ['script', 'Script', '📜'],
-  ['importar', 'Importar', '📥'],
-  ['consola', 'Consola', '💬'],
-  ['perfil', 'Perfil', '📊'],
-  ['inspector', 'Inspector', '🔎'],
+  ['mapa', 'Mapa', 'map'],
+  ['datos', 'Datos', 'cube'],
+  ['rig', 'Rig', 'bone'],
+  ['anim', 'Animación', 'film'],
+  ['ui', 'UI', 'layout'],
+  ['particulas', 'Partículas', 'sparkle'],
+  ['fisica', 'Física', 'orbit'],
+  ['script', 'Script', 'code'],
+  ['importar', 'Importar', 'download'],
+  ['consola', 'Consola', 'terminal'],
+  ['perfil', 'Perfil', 'gauge'],
+  ['inspector', 'Inspector', 'search'],
 ];
 
 const UI_ANCHORS = [
@@ -183,8 +184,8 @@ export class Editor {
     const btn = this.root?.querySelector('#editorPeek');
     if (!btn) return;
     btn.innerHTML = this.peek
-      ? '<span class="ico" aria-hidden="true">🔲</span><span class="btn-label">Ampliar</span>'
-      : '<span class="ico" aria-hidden="true">👁️</span><span class="btn-label">Ver mapa</span>';
+      ? `${icon('sidebar')}<span class="btn-label">Ampliar</span>`
+      : `${icon('eye')}<span class="btn-label">Ver mapa</span>`;
     btn.title = this.peek ? 'Ampliar el panel del editor' : 'Ver el mapa mientras editas';
   }
 
@@ -193,8 +194,8 @@ export class Editor {
     if (!btn) return;
     const paused = !!this.engine?.paused;
     btn.innerHTML = paused
-      ? '<span class="ico" aria-hidden="true">▶️</span><span class="btn-label">Seguir</span>'
-      : '<span class="ico" aria-hidden="true">⏸️</span><span class="btn-label">Pausa</span>';
+      ? `${icon('play')}<span class="btn-label">Seguir</span>`
+      : `${icon('pause')}<span class="btn-label">Pausa</span>`;
   }
 
   _createMapCursor() {
@@ -417,14 +418,14 @@ export class Editor {
   buildTabs() {
     if (!this.tabsEl) return;
     this.tabsEl.innerHTML = '';
-    this.tabButtons = EDITOR_TABS.map(([id, label, icon]) => {
+    this.tabButtons = EDITOR_TABS.map(([id, label, ico]) => {
       const b = document.createElement('button');
       b.type = 'button';
       b.dataset.tab = id;
       b.dataset.focusable = '';
       b.title = label;
       b.setAttribute('aria-label', label);
-      b.innerHTML = `<span class="tab-ico" aria-hidden="true">${icon || '🔧'}</span><span class="tab-lbl">${label}</span>`;
+      b.innerHTML = `<span class="tab-ico" aria-hidden="true">${icon(ico)}</span><span class="tab-lbl">${label}</span>`;
       b.addEventListener('click', () => this.showTab(id));
       this.tabsEl.appendChild(b);
       return b;
@@ -525,18 +526,18 @@ export class Editor {
           <option value="erase">Borrar</option>
         </select></div>
         <div class="tool-row">
-          <button type="button" class="btn ghost small" id="phyOverlay" data-focusable>🙈 Ocultar overlay</button>
-          <button type="button" class="btn accent small" id="phyTest" data-focusable>▶️ Probar movimiento</button>
-          <button type="button" class="btn ghost small" id="phyPolyClose" data-focusable>✅ Cerrar polígono</button>
+          <button type="button" class="btn ghost small" id="phyOverlay" data-focusable>${icon('eyeOff')} Ocultar overlay</button>
+          <button type="button" class="btn accent small" id="phyTest" data-focusable>${icon('play')} Probar movimiento</button>
+          <button type="button" class="btn ghost small" id="phyPolyClose" data-focusable>${icon('check')} Cerrar polígono</button>
         </div>
         <div class="tool-row">
-          <button type="button" class="btn ghost small" id="phyMotorMinus" data-phymotor="-1" data-focusable>⬅️ Motor −</button>
-          <button type="button" class="btn ghost small" id="phyMotorStop" data-phymotor="0" data-focusable>⏹️ Parar</button>
-          <button type="button" class="btn ghost small" id="phyMotorPlus" data-phymotor="1" data-focusable>➡️ Motor +</button>
-          <button type="button" class="btn ghost small" id="phyDelete" data-focusable>🗑️ Eliminar</button>
+          <button type="button" class="btn ghost small" id="phyMotorMinus" data-phymotor="-1" data-focusable>${icon('arrowLeft')} Motor −</button>
+          <button type="button" class="btn ghost small" id="phyMotorStop" data-phymotor="0" data-focusable>${icon('square')} Parar</button>
+          <button type="button" class="btn ghost small" id="phyMotorPlus" data-phymotor="1" data-focusable>${icon('arrowRight')} Motor +</button>
+          <button type="button" class="btn ghost small" id="phyDelete" data-focusable>${icon('trash')} Eliminar</button>
         </div>
         <div class="tool-row">
-          <button type="button" class="btn ghost small" id="phyClear" data-focusable>🧹 Limpiar colliders y joints</button>
+          <button type="button" class="btn ghost small" id="phyClear" data-focusable>${icon('x')} Limpiar colliders y joints</button>
           <span class="muted" id="phyStatus"></span>
         </div>
         <p class="muted" id="phyInfo"></p>
@@ -872,10 +873,10 @@ export class Editor {
     const sel = this.bodyEl.querySelector('#phyTool');
     if (sel && sel.value !== mp.tool) sel.value = mp.tool;
     const overlay = this.bodyEl.querySelector('#phyOverlay');
-    if (overlay) overlay.textContent = mp.show ? '🙈 Ocultar overlay' : '👁️ Mostrar overlay';
+    if (overlay) overlay.innerHTML = `${icon(mp.show ? 'eyeOff' : 'eye')} ${mp.show ? 'Ocultar overlay' : 'Mostrar overlay'}`;
     const test = this.bodyEl.querySelector('#phyTest');
     if (test) {
-      test.textContent = mp.testing ? '⏹️ Detener prueba' : '▶️ Probar movimiento';
+      test.innerHTML = `${icon(mp.testing ? 'square' : 'play')} ${mp.testing ? 'Detener prueba' : 'Probar movimiento'}`;
       test.classList.toggle('accent', !mp.testing);
     }
     const status = this.bodyEl.querySelector('#phyStatus');

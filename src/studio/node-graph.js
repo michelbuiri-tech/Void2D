@@ -366,7 +366,7 @@ export class NodeGraph {
       const hp = game.ecs?.component('health');
       const hpv = game.ecs?.alive?.[game.playerId] ? hp.hp[game.playerId] : 0;
       set('world', `${chunks} chunks · seed ${engine.seed}`);
-      set('player', `(${p.tx}, ${p.ty}) · ❤ ${hpv} · ⚡ ${Math.round(game.playerEnergy || 0)}`);
+      set('player', `(${p.tx}, ${p.ty}) · vida ${hpv} · energía ${Math.round(game.playerEnergy || 0)}`);
       set('camera', `zoom ${engine.camera.zoom.toFixed(2)} · (${engine.camera.x.toFixed(1)}, ${engine.camera.y.toFixed(1)})`);
       set('render', `${engine.renderer.visibleSpriteCount || 0} sprites · ${engine.renderer.drawCalls || 0} dc`);
       set('ecs', `${st.alive} entidades · ${st.components} comp.`);

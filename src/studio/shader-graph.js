@@ -3,6 +3,7 @@
 // de vértices) con compilador GLSL para WebGL2, vista previa sobre un sprite
 // y guardado dentro del proyecto .probon.
 import { hashUnit } from '../core/rng.js';
+import { icon } from '../ui/icons.js';
 
 const NODE_W = 172;
 const INNER_W = 1100;
@@ -813,9 +814,9 @@ export class ShaderGraph {
           <span class="pill" id="shaderNodePill">0 nodos</span>
         </div>
         <div class="shader-top-actions">
-          <button type="button" class="btn ghost" id="shaderHome" data-focusable><span class="ico" aria-hidden="true">🏠</span><span class="btn-label">Inicio</span></button>
-          <button type="button" class="btn accent" id="shaderSave" data-focusable>💾 Guardar</button>
-          <button type="button" class="btn ghost" id="shaderBack" data-focusable>↩️ Volver</button>
+          <button type="button" class="btn ghost" id="shaderHome" data-focusable>${icon('home')}<span class="btn-label">Inicio</span></button>
+          <button type="button" class="btn accent" id="shaderSave" data-focusable>${icon('save')} Guardar</button>
+          <button type="button" class="btn ghost" id="shaderBack" data-focusable>${icon('arrowLeft')} Volver</button>
         </div>
       </header>
       <div class="shader-body">
