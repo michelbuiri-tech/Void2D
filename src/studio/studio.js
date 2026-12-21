@@ -53,9 +53,11 @@ export class Studio {
     this.onToast = options.onToast || (() => {});
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
+    this.onHome = options.onHome || null;
     this.store = new ProjectStore();
     this.openState = false;
     this.rightTab = 'ia';
+    this.mobileGraph = false;
     this.projectName = 'Probon';
     this.aiEnabled = true;
     this.aiMessages = [];
@@ -77,6 +79,7 @@ export class Studio {
       onToast: (m) => this.onToast(m),
       onSave: () => this.saveAll(),
       onBack: () => this.closeShader(),
+      onHome: () => this.onHome?.(),
       onChange: (label, key) => this._recordHistory(label, 'shader', key),
     });
     this.ai = new ProbonAI({
@@ -136,23 +139,33 @@ export class Studio {
           <span class="pill" id="studioAiBadge">IA activa</span>
         </div>
         <div class="studio-top-actions">
-          <button type="button" class="btn ghost" id="studioUndo" data-focusable title="Deshacer (Ctrl+Z)" disabled>Deshacer</button>
-          <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled>Rehacer</button>
-          <button type="button" class="btn accent" id="studioSave" data-focusable>Guardar</button>
-          <button type="button" class="btn ghost" id="studioExport" data-focusable>Exportar</button>
-          <button type="button" class="btn ghost" id="studioLoad" data-focusable>Cargar</button>
-          <button type="button" class="btn ghost" id="studioImport" data-focusable>Importar</button>
-          <button type="button" class="btn ghost" id="studioShader" data-focusable>Shader 2D</button>
-          <button type="button" class="btn ghost" id="studioOptimize" data-focusable>Optimizar 60</button>
+          <button type="button" class="btn ghost home-btn" id="studioHome" data-focusable title="Volver al inicio"><span class="ico" aria-hidden="true">🏠</span><span class="lbl">Inicio</span></button>
+          <button type="button" class="btn ghost" id="studioUndo" data-focusable title="Deshacer (Ctrl+Z)" disabled><span class="ico" aria-hidden="true">↩️</span><span class="lbl">Deshacer</span></button>
+          <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled><span class="ico" aria-hidden="true">↪️</span><span class="lbl">Rehacer</span></button>
+          <button type="button" class="btn accent" id="studioSave" data-focusable><span class="ico" aria-hidden="true">💾</span><span class="lbl">Guardar</span></button>
+          <button type="button" class="btn ghost compact" id="studioExport" data-focusable title="Exportar .probon"><span class="ico" aria-hidden="true">📦</span><span class="lbl">Exportar</span></button>
+          <button type="button" class="btn ghost compact" id="studioLoad" data-focusable title="Cargar proyecto"><span class="ico" aria-hidden="true">📂</span><span class="lbl">Cargar</span></button>
+          <button type="button" class="btn ghost compact" id="studioImport" data-focusable title="Importar .probon"><span class="ico" aria-hidden="true">📥</span><span class="lbl">Importar</span></button>
+          <button type="button" class="btn ghost compact" id="studioShader" data-focusable title="Shader Graph 2D"><span class="ico" aria-hidden="true">🧩</span><span class="lbl">Shader 2D</span></button>
+          <button type="button" class="btn ghost compact" id="studioOptimize" data-focusable title="Optimizar 60 FPS"><span class="ico" aria-hidden="true">⚡</span><span class="lbl">Optimizar 60</span></button>
           <select id="studioTools" aria-label="Abrir herramienta" title="Abrir herramienta del editor">
-            <option value="">Herramientas…</option>
+            <option value="">🧰 Herramientas…</option>
             ${TOOL_TABS.map(([id, name]) => `<option value="${id}">${name}</option>`).join('')}
           </select>
-          <button type="button" class="btn ghost" id="studioPlay" data-focusable>Jugar</button>
+          <button type="button" class="btn accent" id="studioPlay" data-focusable><span class="ico" aria-hidden="true">▶️</span><span class="lbl">Jugar</span></button>
           <input type="file" id="studioProjectFile" accept=".probon,.json,application/json" hidden>
         </div>
       </header>
       <div class="studio-body">
+        <nav class="studio-mobile-dock" id="studioMobileDock" aria-label="Secciones del Studio">
+          <button type="button" data-mobile-graph data-focusable><span aria-hidden="true">🕸️</span><small>Escena</small></button>
+          <button type="button" data-right="ia" data-focusable><span aria-hidden="true">🤖</span><small>IA</small></button>
+          <button type="button" data-right="inspector" data-focusable><span aria-hidden="true">🔎</span><small>Inspector</small></button>
+          <button type="button" data-right="gallery" data-focusable><span aria-hidden="true">🎨</span><small>Galería</small></button>
+          <button type="button" data-right="versions" data-focusable><span aria-hidden="true">🕘</span><small>Versiones</small></button>
+          <button type="button" data-right="errors" data-focusable><span aria-hidden="true">⚠️</span><small>Errores</small></button>
+          <button type="button" data-right="optimizer" data-focusable><span aria-hidden="true">⚡</span><small>Optimizar</small></button>
+        </nav>
         <aside class="studio-dock studio-left" aria-label="Escena y nodos">
           <div class="studio-dock-head">
             <div><strong>ESCENA</strong><span class="muted" id="studioGraphInfo">nodos en vivo</span></div>
@@ -182,6 +195,7 @@ export class Studio {
     this.graphHost = root.querySelector('#studioGraphHost');
     this.graph.mount(this.graphHost, { onSelect: (n) => this._onGraphSelect(n), onToast: (m) => this.onToast(m) });
     root.querySelector('#studioSave')?.addEventListener('click', () => this.saveAll());
+    root.querySelector('#studioHome')?.addEventListener('click', () => this.onHome?.());
     root.querySelector('#studioUndo')?.addEventListener('click', () => this.undo());
     root.querySelector('#studioRedo')?.addEventListener('click', () => this.redo());
     root.querySelector('#studioExport')?.addEventListener('click', () => this.exportProject());
@@ -211,6 +225,7 @@ export class Studio {
     });
     root.querySelector('#studioProjectName')?.addEventListener('input', (e) => { this.projectName = e.target.value || 'Probon'; });
     for (const b of root.querySelectorAll('[data-right]')) b.addEventListener('click', () => this.showRight(b.dataset.right));
+    for (const b of root.querySelectorAll('[data-mobile-graph]')) b.addEventListener('click', () => this.showMobileGraph());
     this._refreshRightTabs();
   }
 
@@ -234,6 +249,7 @@ export class Studio {
     document.getElementById('app')?.classList.add('studio-open');
     this.root?.classList.remove('hidden');
     this.engine.resize();
+    this.mobileGraph = false;
     this.showRight(this.rightTab || 'ia');
     this.onLive();
     this.onToast('Studio abierto: grafo de nodos, IA, galería pixel y viewport en tiempo real.');
@@ -281,13 +297,25 @@ export class Studio {
   _refreshRightTabs() {
     if (!this.root) return;
     for (const b of this.root.querySelectorAll('[data-right]')) {
-      b.classList.toggle('active', b.dataset.right === this.rightTab);
+      b.classList.toggle('active', !this.mobileGraph && b.dataset.right === this.rightTab);
     }
+    for (const b of this.root.querySelectorAll('[data-mobile-graph]')) {
+      b.classList.toggle('active', !!this.mobileGraph);
+    }
+    this._q('.studio-body')?.classList.toggle('show-graph', !!this.mobileGraph);
+  }
+
+  showMobileGraph() {
+    if (!this.openState) return;
+    this.mobileGraph = true;
+    this._refreshRightTabs();
+    this.onLive();
   }
 
   showRight(tab) {
     if (!RIGHT_TABS.some(([id]) => id === tab)) return;
     this.rightTab = tab;
+    this.mobileGraph = false;
     this._refreshRightTabs();
     const body = this._q('#studioRightBody');
     if (!body) return;

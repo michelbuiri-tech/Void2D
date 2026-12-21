@@ -773,6 +773,7 @@ export class ShaderGraph {
     this.onToast = options.onToast || (() => {});
     this.onSave = options.onSave || null;
     this.onBack = options.onBack || null;
+    this.onHome = options.onHome || null;
     this.onChange = options.onChange || null;
     this.root = null;
     this.nodesEl = null;
@@ -812,8 +813,9 @@ export class ShaderGraph {
           <span class="pill" id="shaderNodePill">0 nodos</span>
         </div>
         <div class="shader-top-actions">
-          <button type="button" class="btn accent" id="shaderSave" data-focusable>Guardar</button>
-          <button type="button" class="btn ghost" id="shaderBack" data-focusable>Volver</button>
+          <button type="button" class="btn ghost" id="shaderHome" data-focusable><span class="ico" aria-hidden="true">🏠</span><span class="btn-label">Inicio</span></button>
+          <button type="button" class="btn accent" id="shaderSave" data-focusable>💾 Guardar</button>
+          <button type="button" class="btn ghost" id="shaderBack" data-focusable>↩️ Volver</button>
         </div>
       </header>
       <div class="shader-body">
@@ -906,6 +908,9 @@ export class ShaderGraph {
     if (!root) return;
     root.querySelector('#shaderBack')?.addEventListener('click', () => {
       this.onBack?.();
+    });
+    root.querySelector('#shaderHome')?.addEventListener('click', () => {
+      this.onHome?.();
     });
     root.querySelector('#shaderSave')?.addEventListener('click', () => {
       const ok = this.onSave ? this.onSave() : false;

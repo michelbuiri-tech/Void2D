@@ -5,6 +5,7 @@ import { SampleGame } from './game/sample.js';
 import { ModManager } from './mods/mods.js';
 import { AudioSystem } from './audio/audio.js';
 import { UISystem, FocusNavigator } from './ui/ui.js';
+import { HomeHub } from './ui/home-hub.js';
 import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
 import { ErrorLocator } from './core/diagnostics.js';
@@ -34,6 +35,9 @@ let game = null;
 let mods = null;
 let editor = null;
 let studio = null;
+let homeHub = null;
+let hubPrevPaused = false;
+let hubPrevBlock = false;
 let net = null;
 let gameReady = false;
 let activeModal = null;
@@ -152,17 +156,56 @@ function applySettings() {
   }
 }
 
+function setPauseButton(paused) {
+  const btn = $('btnPause');
+  if (!btn) return;
+  const want = paused ? 'seguir' : 'pausa';
+  if (btn.dataset.pauseState === want) return;
+  btn.dataset.pauseState = want;
+  btn.innerHTML = paused
+    ? '<span class="ico" aria-hidden="true">▶️</span><span class="btn-label">Seguir</span>'
+    : '<span class="ico" aria-hidden="true">⏸️</span><span class="btn-label">Pausa</span>';
+  btn.setAttribute('aria-label', paused ? 'Seguir' : 'Pausa');
+}
+
 function syncPauseUi() {
   if (!engine) return;
   const banner = $('pauseBanner');
-  const button = $('btnPause');
-  const showManual = engine.paused && !activeModal && !(editor && editor.isOpen());
+  const showManual = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen());
   if (banner) banner.classList.toggle('hidden', !showManual);
-  if (button) button.textContent = engine.paused ? 'Reanudar' : 'Pausa';
+  setPauseButton(engine.paused);
+}
+
+// Inicio: pantalla amigable que muestra todo el motor con botones grandes.
+function openHomeHub() {
+  if (!homeHub || !engine) return;
+  if (homeHub.isOpen()) return;
+  if (activeModal) closeModal();
+  if (editor?.isOpen()) editor.close();
+  if (studio?.isOpen()) studio.close();
+  hubPrevPaused = engine.paused;
+  hubPrevBlock = engine.input.blockGameInput;
+  engine.setPaused(true);
+  engine.input.blockGameInput = true;
+  engine.input.clearClicks();
+  homeHub.open();
+  syncPauseUi();
+}
+
+function closeHomeHub(resumeGame = false) {
+  if (!homeHub?.isOpen()) return;
+  homeHub.close();
+  if (engine) {
+    engine.setPaused(resumeGame ? false : hubPrevPaused);
+    engine.input.blockGameInput = hubPrevBlock;
+    engine.input.clearClicks();
+  }
+  syncPauseUi();
 }
 
 function openModal(id, options = {}) {
   if (!engine) return;
+  if (homeHub?.isOpen()) closeHomeHub(false);
   if (editor && editor.isOpen()) editor.close();
   if (activeModal) closeModal();
   const el = $(id);
@@ -213,12 +256,12 @@ function updateHud(state) {
     if (sdf) ui.setSdfText(e, String(v), sdf);
     else e.textContent = v;
   };
-  const ink = { size: 10, color: 'var(--ink)' };
+  const ink = { size: 12, color: 'var(--ink)' };
   set('statFps', Math.round(state.fps), { ...ink, bold: true });
   set('statEntities', state.entities, { ...ink, bold: true });
   set('statChunks', state.chunks, { ...ink, bold: true });
-  set('statTime', state.timeText, { size: 10, color: 'var(--muted)' });
-  set('statWeather', state.weatherText, { size: 10, color: 'var(--muted)' });
+  set('statTime', state.timeText, { size: 11, color: 'var(--muted)' });
+  set('statWeather', state.weatherText, { size: 11, color: 'var(--muted)' });
   const hp = Math.max(0, Math.min(100, (state.health / Math.max(1, state.maxHealth)) * 100));
   const hf = $('healthFill'), ef = $('energyFill'), ff = $('hungerFill');
   if (hf) hf.style.width = `${hp}%`;
@@ -229,7 +272,7 @@ function updateHud(state) {
   set('hungerText', Math.round(state.hunger), { ...ink, bold: true });
   renderHotbar(state);
   const hint = $('toolHint');
-  if (hint) hint.textContent = `${state.selectedName} · ${state.selectedHint} · rueda: hotbar · Tab: crafteo`;
+  if (hint) hint.textContent = `${state.selectedName} · ${state.selectedHint}`;
   renderQuests(state.quests);
   renderColony(state.colonists);
   const caption = $('minimapCaption');
@@ -267,7 +310,7 @@ function renderHotbar(state) {
     b.title = data ? `${state.selectedName && i === state.selectedSlot ? state.selectedName : ''}` : 'Vacío';
     const key = document.createElement('span');
     key.className = 'slot-key';
-    ui.setSdfText(key, String(i + 1), { size: 8, color: 'var(--muted)' });
+    ui.setSdfText(key, String(i + 1), { size: 9, color: 'var(--muted)' });
     b.appendChild(key);
     if (data) {
       const c = document.createElement('canvas');
@@ -276,7 +319,7 @@ function renderHotbar(state) {
       drawItemCanvas(c, data.itemId, 32);
       const count = document.createElement('span');
       count.className = 'slot-count';
-      if (data.count > 1) ui.setSdfText(count, String(data.count), { size: 9, bold: true, color: '#ffffff' });
+      if (data.count > 1) ui.setSdfText(count, String(data.count), { size: 10, bold: true, color: '#ffffff' });
       b.appendChild(count);
       b.title = `${game?.data?.items?.[data.itemId]?.name || data.itemId} ×${data.count}`;
       b.setAttribute('aria-label', `Ranura ${i + 1}: ${game?.data?.items?.[data.itemId]?.name || data.itemId}, ${data.count}`);
@@ -301,7 +344,7 @@ function renderQuests(quests) {
     const title = document.createElement('div');
     title.className = 'quest-title';
     const titleText = document.createElement('span');
-    ui.setSdfText(titleText, q.title, { size: 11, bold: true, color: 'var(--ink)' });
+    ui.setSdfText(titleText, q.title, { size: 13, bold: true, color: 'var(--ink)' });
     title.appendChild(titleText);
     const badge = document.createElement('span');
     badge.className = `badge${q.state === 'completed' ? '' : q.state === 'available' ? ' warn' : ''}`;
@@ -465,7 +508,7 @@ function renderCraft() {
     main.className = 'recipe-main';
     const name = document.createElement('div');
     name.className = 'recipe-name';
-    ui.setSdfText(name, `${r.name} ×${r.count}`, { size: 11, bold: true, color: 'var(--ink)' });
+    ui.setSdfText(name, `${r.name} ×${r.count}`, { size: 13, bold: true, color: 'var(--ink)' });
     const cost = document.createElement('div');
     cost.className = 'recipe-cost';
     cost.textContent = r.inputs.map((i) => `${i.name} ${i.have}/${i.count}`).join(' · ');
@@ -686,6 +729,7 @@ function updateGamepadUi() {
 
 // ---------- eventos globales / arranque ----------
 function bindUi() {
+  $('btnHome')?.addEventListener('click', () => { openHomeHub(); audio.ui('click'); });
   $('btnEditor')?.addEventListener('click', () => {
     if (!engine) return;
     if (activeModal) closeModal();
@@ -706,7 +750,7 @@ function bindUi() {
   });
   $('btnPause')?.addEventListener('click', () => {
     if (!engine) return;
-    if (editor?.isOpen()) return;
+    if (editor?.isOpen() || homeHub?.isOpen()) return;
     engine.togglePause();
     audio.ui('click');
     syncPauseUi();
@@ -736,7 +780,7 @@ function bindUi() {
   });
   $('touchControls')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-touch]');
-    if (!btn || !game || !engine || activeModal || editor?.isOpen()) return;
+    if (!btn || !game || !engine || activeModal || editor?.isOpen() || homeHub?.isOpen()) return;
     const action = btn.dataset.touch;
     if (action === 'interact') {
       game._interact();
@@ -803,7 +847,7 @@ function bindUi() {
     joystick.addEventListener('pointerdown', (e) => {
       if (!engine) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (activeModal || editor?.isOpen() || studio?.isOpen()) return;
+      if (activeModal || editor?.isOpen() || studio?.isOpen() || homeHub?.isOpen()) return;
       if (joyId !== -1) return;
       e.preventDefault();
       e.stopPropagation();
@@ -840,14 +884,14 @@ function bindUi() {
     }
   });
   canvas.addEventListener('wheel', (e) => {
-    if (!game || activeModal || editor?.isOpen()) return;
+    if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen()) return;
     game.cycleHotbar(Math.sign(e.deltaY));
     audio.ui('click');
     updateHud(game.getHudState());
     e.preventDefault();
   }, { passive: false });
   window.addEventListener('keydown', (e) => {
-    if (!game || activeModal || editor?.isOpen()) return;
+    if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen()) return;
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
     if (/^Digit[1-9]$/.test(e.code)) {
@@ -936,13 +980,43 @@ async function boot() {
     engine, game, mods, audio, ui, focus, diagnostics,
     onToast: (m) => toast(m),
     onSubtitle: (t, s) => subtitle(t, s),
+    onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
   });
   studio = new Studio({
     engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,
     onToast: (m) => toast(m),
     onSubtitle: (t, s) => subtitle(t, s),
+    onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
+  });
+  homeHub = new HomeHub({
+    onPlay: () => { closeHomeHub(true); if (game) updateHud(game.getHudState()); audio.ui('click'); },
+    onEditor: (tab) => {
+      closeHomeHub(false);
+      if (!editor) return;
+      const target = tab || 'mapa';
+      editor.open(target);
+      if (target === 'mapa') editor.setPeek(true, true);
+      audio.ui('click');
+    },
+    onStudio: (tab) => {
+      closeHomeHub(false);
+      if (!studio) return;
+      studio.open();
+      studio.showRight(tab || 'ia');
+      audio.ui('click');
+    },
+    onShader: () => {
+      closeHomeHub(false);
+      if (!studio) return;
+      studio.open();
+      studio.openShader();
+      audio.ui('click');
+    },
+    onSave: () => { if (studio) studio.saveAll(); else if (game) game.save(); audio.ui('click'); },
+    onSettings: () => { closeHomeHub(false); openSettings(); },
+    onMultiplayer: () => { closeHomeHub(false); toggleMultiplayer(); },
   });
   engine.addFrameListener((e, dt) => {
     editor.frame(dt);
@@ -958,16 +1032,17 @@ async function boot() {
   updateHud(game.getHudState());
   syncPauseUi();
   hideLoading();
+  openHomeHub();
   engine.start();
 }
 
 function updatePauseBannerSafe() {
   const banner = $('pauseBanner');
   if (!banner || !engine) return;
-  const show = engine.paused && !activeModal && !(editor && editor.isOpen());
+  const show = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen());
   banner.classList.toggle('hidden', !show);
   const btn = $('btnPause');
-  if (btn && document.activeElement !== btn) btn.textContent = engine.paused ? 'Reanudar' : 'Pausa';
+  if (btn && document.activeElement !== btn) setPauseButton(engine.paused);
 }
 
 boot().catch((err) => {

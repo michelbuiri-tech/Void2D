@@ -8,6 +8,16 @@ Probon es un motor 2D determinista y un conjunto de herramientas para crear jueg
 - En local: `node server.mjs` (Node 22) y abre `http://localhost:8080`.
 - No hay dependencias npm ni paso de build: todo es JavaScript ES Modules y WebGL2.
 
+## Inicio y uso fácil (pensado para peques)
+
+Al abrir la app aparece la pantalla **Inicio**, con botones grandes de colores e iconos para entrar a todo sin buscar entre menús:
+
+- **Jugar**: entra directo al mundo. Debajo hay doce accesos grandes: Mapa, Datos, Rig, Animación, UI, Partículas, Física, Galería, Shader, IA, Versiones y Scripts; y al pie Guardar, Ajustes y Amigos.
+- **Todo se ve sin deslizar la página**: la interfaz ocupa exactamente la pantalla (sin scroll ni zoom del navegador; los campos usan 16px en móvil para que iOS no amplíe la página al escribir) y cada panel tiene su propio scroll interno si hace falta.
+- **El motor se ve mientras editas**: los botones **Inicio** (🏠) están en la barra del juego, del editor y del Studio. En el editor Mapa, **Ver mapa** (👁️) deja el viewport visible arriba y el panel como hoja inferior; en el Studio del móvil el viewport en vivo queda arriba, con pestañas grandes (Escena, IA, Inspector, Galería, Versiones, Errores, Optimizar) y el panel elegido debajo.
+- **Controles grandes**: barra del juego con iconos (Inicio, Crear, Guardar, Pausa, Ajustes, Amigos), Diario/Vida/Energía/Hambre con iconos y barras más gruesas, botones táctiles grandes con texto (Usar, Construir, Crafteo, Atacar), joystick más grande y hotbar en dos filas (5 + 4) siempre visible.
+- **Editor y Studio cómodos**: pestañas del editor en cuadrícula con iconos y nombre (Mapa, Datos, Rig, Animación, UI, Partículas, Física, Script, Importar, Consola, Perfil, Inspector), secciones en tarjetas, controles y textos más grandes, y labels legibles en todos los paneles.
+
 ## Controles del juego de ejemplo
 
 | Acción | Teclado / ratón | Mando |
@@ -21,7 +31,7 @@ Probon es un motor 2D determinista y un conjunto de herramientas para crear jueg
 | Pausa | P | Start |
 | Guardar | botón Guardar o F5 | — |
 
-El ratón izquierdo actúa sobre el mundo: con una herramienta golpea o recolecta; con un objeto colocable y B activo, construye. La rueda recorre la hotbar. En Android/iPhone se muestra un joystick táctil abajo a la izquierda (además de poder arrastrar en la mitad izquierda del mundo) y botones E/B/Tab/⚔; la hotbar y los paneles funcionan al toque. La consola y el editor se abren desde la barra superior.
+El ratón izquierdo actúa sobre el mundo: con una herramienta golpea o recolecta; con un objeto colocable y B activo, construye. La rueda recorre la hotbar. En Android/iPhone se muestra un joystick táctil abajo a la izquierda (además de poder arrastrar en la mitad izquierda del mundo) y botones grandes con icono y texto (✋ Usar, 🔨 Construir, 🎒 Crafteo, ⚔️ Atacar); la hotbar y los paneles funcionan al toque. El botón 🏠 Inicio vuelve a la pantalla de Inicio y 🛠️ Crear abre Studio.
 
 ## Studio visual estilo Godot/Unity
 
@@ -146,7 +156,7 @@ test
 eval = 2 + 3 * 4
 ```
 
-`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, catálogo).
+`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, pantalla de Inicio y catálogo).
 
 ## Ajustes y accesibilidad
 - Volúmenes de maestro, música y efectos; activar/desactivar capas.
@@ -154,7 +164,7 @@ eval = 2 + 3 * 4
 - Subtítulos activables, escalado de UI y calidad de render.
 - Remapeo de teclas por acción; navegación por mando en paneles y editor.
 - La simulación se pausa en el editor y en paneles; el render sigue activo.
-- Interfaz adaptable a vista vertical y horizontal: HUD, hotbar, controles táctiles, paneles, editor, Studio y Shader Graph se reajustan al tamaño de la pantalla y a las áreas seguras (notch, isla dinámica e indicador de inicio), con scroll interno en las columnas y paneles cuando falta espacio y botones/pestañas que se envuelven en pantallas estrechas.
+- Interfaz amigable y adaptable a vista vertical y horizontal: pantalla de Inicio con accesos grandes, HUD, hotbar, controles táctiles, paneles, editor, Studio y Shader Graph se reajustan al tamaño de la pantalla y a las áreas seguras (notch, isla dinámica e indicador de inicio), sin deslizar la página y con scroll interno sólo dentro de cada panel cuando falta espacio.
 
 ## Estructura
 
@@ -168,7 +178,7 @@ src/game/                    juego de ejemplo y datos
 src/animation/               Skeleton2D con FK/IK/skinning/clips
 src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores
 src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones y proyecto .probon
-src/ui/                       UISystem declarativa, 9-slice, FocusNavigator y fuentes SDF
+src/ui/                       Inicio (HomeHub), UISystem declarativa, 9-slice, FocusNavigator y fuentes SDF
 src/mods/                    gestor de mods por capas
 src/scripting/               ProbonScript
 src/audio/                   WebAudio, música dinámica y SFX

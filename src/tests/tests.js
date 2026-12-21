@@ -18,6 +18,7 @@ import { PixelGallery } from '../studio/pixel-gallery.js';
 import { History } from '../studio/history.js';
 import { VersionStore } from '../studio/versions.js';
 import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
+import { HomeHub } from '../ui/home-hub.js';
 import { FP } from '../core/fixed.js';
 
 function memoryStorage() {
@@ -754,6 +755,45 @@ export function runTests(engine = null, game = null) {
     mp.onTabHidden();
     if (!mp.clear() || mp.colliders.length !== 0 || mp.joints.length !== 0) return 'limpiar colliders y joints falló';
     return true;
+  });
+
+  test('inicio: pantalla amigable con botones grandes para todo el motor', () => {
+    const calls = [];
+    const hub = new HomeHub({
+      onPlay: () => calls.push('play'),
+      onEditor: (tab) => calls.push(`editor:${tab}`),
+      onStudio: (tab) => calls.push(`studio:${tab}`),
+      onShader: () => calls.push('shader'),
+      onSave: () => calls.push('save'),
+      onSettings: () => calls.push('settings'),
+      onMultiplayer: () => calls.push('multiplayer'),
+    });
+    try {
+      if (!hub.root || hub.root.id !== 'homeHub') return 'la pantalla de Inicio no se creó';
+      const tiles = [...hub.root.querySelectorAll('[data-hub]')];
+      if (tiles.length !== 12) return `faltan accesos en Inicio (${tiles.length})`;
+      const names = tiles.map((b) => b.querySelector('b')?.textContent || '');
+      for (const need of ['Mapa', 'Datos', 'Rig', 'Animación', 'UI', 'Partículas', 'Física', 'Galería', 'Shader', 'IA', 'Versiones', 'Scripts']) {
+        if (!names.includes(need)) return `falta el acceso "${need}"`;
+      }
+      if (!tiles.every((b) => b.getAttribute('aria-label'))) return 'los accesos no tienen etiqueta';
+      hub.root.querySelector('#hubPlay')?.click();
+      hub.root.querySelector('[data-hub="mapa"]')?.click();
+      hub.root.querySelector('[data-hub="galeria"]')?.click();
+      hub.root.querySelector('[data-hub="shader"]')?.click();
+      hub.root.querySelector('#hubSave')?.click();
+      hub.root.querySelector('#hubSettings')?.click();
+      hub.root.querySelector('#hubMultiplayer')?.click();
+      if (calls.join(',') !== 'play,editor:mapa,studio:gallery,shader,save,settings,multiplayer') return `acciones de Inicio inesperadas: ${calls.join(',')}`;
+      hub.open();
+      if (!hub.isOpen() || hub.root.classList.contains('hidden') || !document.getElementById('app')?.classList.contains('hub-open')) return 'abrir Inicio no mostró la pantalla';
+      hub.close();
+      if (hub.isOpen() || !hub.root.classList.contains('hidden') || document.getElementById('app')?.classList.contains('hub-open')) return 'cerrar Inicio no limpió la pantalla';
+      return true;
+    } finally {
+      hub.close();
+      hub.root?.remove();
+    }
   });
 
   test('juego: catálogo, recetas y arranque', () => {
