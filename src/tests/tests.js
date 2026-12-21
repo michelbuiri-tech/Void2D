@@ -18,6 +18,8 @@ import { PixelGallery } from '../studio/pixel-gallery.js';
 import { History } from '../studio/history.js';
 import { VersionStore } from '../studio/versions.js';
 import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
+import { MapPhysicsRuntime } from '../core/map-runtime.js';
+import { SampleGame } from '../game/sample.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP } from '../core/fixed.js';
 
@@ -754,6 +756,134 @@ export function runTests(engine = null, game = null) {
     if (mp.show !== false) return 'ocultar overlay falló';
     mp.onTabHidden();
     if (!mp.clear() || mp.colliders.length !== 0 || mp.joints.length !== 0) return 'limpiar colliders y joints falló';
+    return true;
+  });
+
+  test('mapa: colliders y joints actúan en la partida a 60 Hz y el proyecto decide', () => {
+    const mkGame = () => {
+      const ecs = new ECS(128);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('collider', { type: ['u8', 0], w: ['i32', 0], h: ['i32', 0], r: ['i32', 0], solid: ['u8', 0] });
+      ecs.defineComponent('actor', { kind: ['u8', 0] });
+      ecs.defineComponent('resource', { tx: ['i32', 0], ty: ['i32', 0] });
+      ecs.defineComponent('building', { kind: ['u8', 0], opened: ['u8', 0] });
+      const buildings = new Map();
+      const player = ecs.create({ transform: { x: Math.round(2.5 * FP), y: Math.round(2.5 * FP), rot: 0 }, actor: { kind: 0 } });
+      const resource = ecs.create({ transform: { x: Math.round(4.5 * FP), y: Math.round(2.5 * FP), rot: 0 }, resource: { tx: 4, ty: 2 } });
+      const fire = ecs.create({ transform: { x: Math.round(6.5 * FP), y: Math.round(6.5 * FP), rot: 0 }, building: { kind: 1, opened: 0 } });
+      buildings.set(fire, { entityId: fire, kind: 'campfire', tx: 6, ty: 6, opened: 0 });
+      const door = ecs.create({ transform: { x: Math.round(8.5 * FP), y: Math.round(6.5 * FP), rot: 0 }, building: { kind: 3, opened: 0 } });
+      buildings.set(door, { entityId: door, kind: 'door', tx: 8, ty: 6, opened: 0 });
+      return { ecs, buildings, game: { ecs, buildings, playerId: player }, player, resource, fire, door };
+    };
+    const defs = {
+      colliders: [
+        { id: 'colC', shape: 'circle', target: { type: 'building', id: 3, kind: 'campfire', tx: 6, ty: 6 }, ox: 0, oy: 0, radius: 1, enabled: true },
+        { id: 'colB', shape: 'box', target: { type: 'entity', id: 2, kind: 'resource', tx: 4, ty: 2 }, ox: 0, oy: 0, w: 1, h: 1, angle: 0, enabled: true },
+        { id: 'colP', shape: 'polygon', target: { type: 'building', id: 4, kind: 'door', tx: 8, ty: 6 }, points: [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]], enabled: true },
+        { id: 'colOff', shape: 'circle', target: { type: 'entity', id: 1, kind: 'player', tx: 2, ty: 2 }, radius: 2, enabled: false },
+      ],
+      joints: [
+        { id: 'jRev', type: 'revolute', a: { type: 'building', id: 3, kind: 'campfire', tx: 6, ty: 6 }, b: { type: 'building', id: 4, kind: 'door', tx: 8, ty: 6 }, anchorX: 6.5, anchorY: 6.5, minAngle: -0.6, maxAngle: 0.6, motorSpeed: 1.4, motorTorque: 30, damping: 2, enabled: true },
+        { id: 'jPri', type: 'prismatic', a: { type: 'entity', id: 1, kind: 'player', tx: 2, ty: 2 }, b: { type: 'entity', id: 2, kind: 'resource', tx: 4, ty: 2 }, anchorX: 2.5, anchorY: 2.5, axisX: 1, axisY: 0, minDistance: 0, maxDistance: 3, motorSpeed: 1, motorForce: 45, damping: 0, enabled: true },
+        { id: 'jDis', type: 'distance', a: { type: 'building', id: 3, kind: 'campfire', tx: 6, ty: 6 }, b: { type: 'entity', id: 1, kind: 'player', tx: 2, ty: 2 }, restLength: 1, stiffness: 28, damping: 2, impulse: 5, enabled: true },
+        { id: 'jOff', type: 'distance', a: { type: 'building', id: 3, kind: 'campfire', tx: 6, ty: 6 }, b: { type: 'entity', id: 2, kind: 'resource', tx: 4, ty: 2 }, restLength: 9, stiffness: 28, damping: 2, impulse: 20, enabled: false },
+      ],
+    };
+    const A = mkGame();
+    const mp = new MapPhysicsRuntime({ game: A.game });
+    mp.setDefinitions(defs);
+    if (mp.colliders.length !== 3 || mp.joints.length !== 3) return `solo deben actuar las definiciones activas (${mp.colliders.length} colliders, ${mp.joints.length} joints)`;
+    // Colliders: círculo, caja y polígono empujan a los cuerpos en movimiento.
+    const rA = Math.round(0.32 * FP);
+    const c1 = mp.collideCircle(A.player, Math.round(5.4 * FP), Math.round(6.5 * FP), rA);
+    if (!c1 || Math.abs(c1.x - Math.round(5.18 * FP)) > 2 || Math.abs(c1.y - Math.round(6.5 * FP)) > 2) return `el collider círculo no empujó al cuerpo: ${c1 ? c1.x : 'null'}`;
+    const c2 = mp.collideCircle(A.player, Math.round(5.2 * FP), Math.round(2.5 * FP), rA);
+    if (!c2 || Math.abs(c2.x - Math.round(5.32 * FP)) > 2) return `el collider caja no empujó al cuerpo: ${c2 ? c2.x : 'null'}`;
+    const c2b = mp.collideCircle(A.player, Math.round(4.5 * FP), Math.round(2.6 * FP), rA);
+    if (!c2b || Math.abs(c2b.y - Math.round(3.32 * FP)) > 3) return `el cuerpo dentro de la caja no salió por el borde cercano: ${c2b ? c2b.y : 'null'}`;
+    const c3 = mp.collideCircle(A.player, Math.round(8.5 * FP), Math.round(7.1 * FP), rA);
+    if (!c3 || Math.abs(c3.y - Math.round(7.32 * FP)) > 2) return `el collider polígono no empujó al cuerpo: ${c3 ? c3.y : 'null'}`;
+    if (mp.collideCircle(A.resource, Math.round(4.5 * FP), Math.round(2.5 * FP), Math.round(0.1 * FP)) !== null) return 'el cuerpo chocó con el collider adjunto a sí mismo';
+    if (!mp.blocksPoint(6.5, 6.5, 0.2, 99, 99)) return 'los recursos no detectan el collider círculo';
+    if (mp.blocksPoint(4.5, 2.5, 0.2, 4, 2)) return 'un recurso no puede aparecer sobre su propio collider';
+    if (!mp.blocksPoint(4.5, 2.5, 0.2, 0, 0)) return 'los recursos no detectan el collider caja';
+    // Joints: la puerta gira, la compuerta se desliza y el resorte mueve al jugador.
+    const t = A.ecs.component('transform');
+    const door0 = { x: t.x[A.door], y: t.y[A.door] };
+    for (let i = 0; i < 30; i++) mp.frame();
+    if (t.x[A.door] === door0.x && t.y[A.door] === door0.y) return 'el joint revolute no movió la puerta';
+    if (t.rot[A.door] === 0) return 'el joint revolute no giró la puerta';
+    const orbit = Math.hypot(t.x[A.door] / FP - 6.5, t.y[A.door] / FP - 6.5);
+    if (Math.abs(orbit - 2) > 0.05) return `la puerta no gira alrededor del pivote: radio ${orbit.toFixed(2)}`;
+    const ang0 = Math.atan2(t.y[A.door] / FP - 6.5, t.x[A.door] / FP - 6.5);
+    if (ang0 > 0.65 || ang0 < -0.65) return `el revolute superó sus límites: ${ang0.toFixed(2)}`;
+    const resX = () => t.x[A.resource] / FP;
+    if (!(resX() > 4.8 && resX() < 5.2) || Math.abs(t.y[A.resource] / FP - 2.5) > 0.05) return `el joint prismático no deslizó la compuerta: ${resX().toFixed(2)}`;
+    let maxX = resX(), minX = resX(), minAng = ang0, maxAng = ang0;
+    for (let i = 0; i < 180; i++) {
+      mp.frame();
+      const x = resX();
+      if (x > maxX) maxX = x;
+      if (x < minX) minX = x;
+      const a = Math.atan2(t.y[A.door] / FP - 6.5, t.x[A.door] / FP - 6.5);
+      if (a < minAng) minAng = a;
+      if (a > maxAng) maxAng = a;
+    }
+    if (maxX > 5.55) return `el prismático superó su límite: ${maxX.toFixed(2)}`;
+    if (maxX < 5.45) return `el prismático no alcanzó su límite: ${maxX.toFixed(2)}`;
+    if (minX > 4.3) return `el prismático no volvió hacia el otro límite: ${minX.toFixed(2)}`;
+    if (!(maxAng > 0.55 && minAng < -0.55)) return `el motor revolute no recorrió sus límites: ${minAng.toFixed(2)}..${maxAng.toFixed(2)}`;
+    if (minAng < -0.65 || maxAng > 0.65) return `el revolute superó sus límites: ${minAng.toFixed(2)}..${maxAng.toFixed(2)}`;
+    const p1 = { x: t.x[A.player] / FP, y: t.y[A.player] / FP };
+    if (Math.hypot(p1.x - 2.5, p1.y - 2.5) < 0.2) return 'el joint distancia no movió al jugador con el impulso';
+    for (let i = 0; i < 720; i++) mp.frame();
+    const dist = Math.hypot(t.x[A.player] / FP - 6.5, t.y[A.player] / FP - 6.5);
+    if (Math.abs(dist - 1) > 0.15) return `el resorte no volvió a su longitud de reposo: ${dist.toFixed(2)}`;
+    // Determinismo: dos partidas iguales a 60 Hz dan el mismo estado.
+    const B = mkGame();
+    const C = mkGame();
+    const mpB = new MapPhysicsRuntime({ game: B.game });
+    const mpC = new MapPhysicsRuntime({ game: C.game });
+    mpB.setDefinitions(defs);
+    mpC.setDefinitions(defs);
+    for (let i = 0; i < 90; i++) { mpB.frame(); mpC.frame(); }
+    const tb = B.ecs.component('transform'), tc = C.ecs.component('transform');
+    for (const id of [B.door, B.resource, B.player]) {
+      if (tb.x[id] !== tc.x[id] || tb.y[id] !== tc.y[id] || tb.rot[id] !== tc.rot[id]) return `la física del mapa no es determinista en la entidad ${id}`;
+    }
+    // El proyecto manda: al quitar sus definiciones, dejan de actuar.
+    mpB.setDefinitions({ colliders: [], joints: [] });
+    const keepDoor = tb.x[B.door];
+    for (let i = 0; i < 30; i++) mpB.frame();
+    if (tb.x[B.door] !== keepDoor) return 'las definiciones quitadas del proyecto siguieron moviendo la puerta';
+    // El juego mueve a actores, colonos y limos chocando con esos colliders.
+    const D = mkGame();
+    const mpD = new MapPhysicsRuntime({ game: D.game });
+    mpD.setDefinitions(defs);
+    const tD = D.ecs.component('transform');
+    tD.x[D.player] = Math.round(5.4 * FP);
+    tD.y[D.player] = Math.round(6.5 * FP);
+    const fake = {
+      ecs: D.ecs,
+      world: { tileForPhysics: () => 3 },
+      mapPhysics: mpD,
+      _collideSolidEntities: (skip, x, y) => ({ x, y }),
+    };
+    SampleGame.prototype._moveEntity.call(fake, D.player, 0, 0, rA);
+    if (Math.abs(tD.x[D.player] - Math.round(5.18 * FP)) > 2) return `el movimiento del juego no choca con el collider círculo: ${tD.x[D.player]}`;
+    // El sistema corre en el paso fijo del motor.
+    if (engine && engine.systems && !engine.systems.some((s) => s.name === 'física del mapa')) return 'la física del mapa no corre en el paso fijo del motor';
+    // Con el juego real: las definiciones del proyecto se aplican sin tocar el guardado.
+    if (game && game.mapPhysics && typeof game.setMapPhysics === 'function') {
+      const prevState = game.mapPhysics.getState();
+      const saveBefore = JSON.stringify(game.serialize());
+      game.setMapPhysics(defs);
+      if (JSON.stringify(game.serialize()) !== saveBefore) return 'aplicar los colliders y joints del proyecto alteró el guardado';
+      if (game.mapPhysics.colliders.length !== 3 || game.mapPhysics.joints.length !== 3) return 'el juego no tomó las definiciones activas del proyecto';
+      game.setMapPhysics(prevState);
+      if (JSON.stringify(game.serialize()) !== saveBefore) return 'restaurar las definiciones del proyecto alteró el guardado';
+    }
     return true;
   });
 

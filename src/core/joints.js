@@ -137,7 +137,8 @@ export class PrismaticJoint {
     if (this.springStiffness) acc += -(this.distance - this.springRest) * this.springStiffness;
     if (this.motorForce && this.motorSpeed !== 0) {
       const dir = Math.sign(this.motorSpeed);
-      const inLimit = this.distance < this.maxDistance && this.distance > this.minDistance;
+      // El motor avanza hacia su límite aunque empiece justo en el otro extremo.
+      const inLimit = dir > 0 ? this.distance < this.maxDistance : this.distance > this.minDistance;
       if (inLimit) this.velocity = this.motorSpeed;
     }
     this.velocity += acc * dt;

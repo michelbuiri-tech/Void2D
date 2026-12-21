@@ -7,6 +7,8 @@ import { findSmoothedPath } from '../core/pathfinding.js';
 import { SaveManager } from '../core/save.js';
 import { QuestManager } from '../core/quests.js';
 import { Rng, windAt, hash2 } from '../core/rng.js';
+import { MapPhysicsRuntime } from '../core/map-runtime.js';
+import { PROJECT_KEY, PROJECT_FORMAT } from '../studio/project-store.js';
 import {
   BUILDING_INDEX, BUILDING_ORDER, DEFAULT_QUESTS, RESOURCE_INFO,
   RESOURCE_KINDS, STARTING_HOTBAR, STARTING_INVENTORY, WEATHER_NAMES, createData,
@@ -84,6 +86,7 @@ export class SampleGame {
     this.hudTimer = 0;
     this.shake = 0;
     this.cameraZoom = 1.55;
+    this.mapPhysics = new MapPhysicsRuntime({ game: this });
     this.engine = null;
     this.world = null;
     this.ecs = null;
@@ -303,6 +306,10 @@ export class SampleGame {
     this.stream = engine.stream;
     engine.renderer.setOccluderCheck((tx, ty) => this.world.tileForPhysics(tx, ty) === 10);
     this._defineComponents();
+    // El proyecto (.probon) decide qué colliders y joints están activos en la
+    // partida en marcha; solo se aplican las definiciones habilitadas.
+    this.mapPhysics.setGame(this);
+    this.mapPhysics.setDefinitions(this._projectMapPhysics());
     const ecs = this.ecs;
     this.questManager.setContext({
       itemCount: (id) => this.countItem(id),
@@ -445,6 +452,7 @@ export class SampleGame {
     this.updateQuests();
 
     // Sistemas en orden de simulación. El motor los ejecuta a 60 Hz fijos.
+    engine.addSystem('física del mapa', (e, dt) => this._systemMapPhysics(e, dt));
     engine.addSystem('jugador', (e, dt) => this._systemPlayer(e, dt));
     engine.addSystem('colonos', (e, dt) => this._systemColonists(e, dt));
     engine.addSystem('enemigos', (e, dt) => this._systemEnemies(e, dt));
@@ -673,6 +681,9 @@ export class SampleGame {
         if (this.occupancy.has(okey) || this.removedResources.has(okey)) continue;
         const hint = resourceKindAt(this.world.seed, tx, ty);
         if (!hint) continue;
+        // Los recursos también chocan con los colliders del mapa: si su casilla
+        // queda dentro de un collider activo, el recurso no aparece ahí.
+        if (this.mapPhysics.blocksPoint(tx + 0.5, ty + 0.5, hint.radius, tx, ty)) continue;
         const kidx = RESOURCE_KINDS.indexOf(hint.kind);
         if (kidx < 0) continue;
         const h = hash2((this.world.seed ^ 0x71e5) | 0, tx, ty);
@@ -747,6 +758,30 @@ export class SampleGame {
       if (itemDef) this._subtitle(`+${drop.amount} ${itemDef.name}`, 2);
     }
     return drop;
+  }
+
+  // ---------- física del mapa en runtime ----------
+  _projectMapPhysics() {
+    try {
+      if (typeof localStorage === 'undefined') return null;
+      const raw = localStorage.getItem(PROJECT_KEY);
+      if (!raw) return null;
+      const data = JSON.parse(raw);
+      if (!data || data.format !== PROJECT_FORMAT) return null;
+      return data.mapPhysics || null;
+    } catch (err) { return null; }
+  }
+
+  // El proyecto decide qué definiciones de colliders y joints están activas
+  // durante la partida; guardar o cargar el proyecto las actualiza.
+  setMapPhysics(raw) {
+    this.mapPhysics.setDefinitions(raw);
+    return this.mapPhysics;
+  }
+
+  _systemMapPhysics(engine, dt) {
+    void engine; void dt;
+    this.mapPhysics.frame();
   }
 
   // ---------- acciones del jugador ----------
@@ -1604,6 +1639,8 @@ export class SampleGame {
       x = tileRes.x; y = tileRes.y;
       const entRes = this._collideSolidEntities(id, x, y, radius);
       x = entRes.x; y = entRes.y;
+      const mapRes = this.mapPhysics.collideCircle(id, x, y, radius);
+      if (mapRes) { x = mapRes.x; y = mapRes.y; }
     }
     t.x[id] = x;
     t.y[id] = y;

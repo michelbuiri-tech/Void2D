@@ -133,7 +133,10 @@ export class Editor {
       engine: this.engine,
       game: this.game,
       onToast: (m) => this.onToast(m),
-      onChange: (label) => this.onMapPhysicsEdit?.(label),
+      onChange: (label) => {
+        this.onMapPhysicsEdit?.(label);
+        this._syncMapPhysicsRuntime();
+      },
       onUI: () => this._refreshMapPhysicsUi(),
     });
     this.peek = false;
@@ -906,6 +909,14 @@ export class Editor {
     if (!this.mapPhysics) return;
     this.mapPhysics.setState(state);
     this._refreshMapPhysicsUi();
+    this._syncMapPhysicsRuntime();
+  }
+
+  // El proyecto decide qué colliders y joints están activos en la partida:
+  // las definiciones del mapa se aplican al juego en marcha al momento.
+  _syncMapPhysicsRuntime() {
+    const g = this.game;
+    if (g && typeof g.setMapPhysics === 'function') g.setMapPhysics(this.getMapPhysicsState());
   }
 
   // ---------- Datos ----------
