@@ -186,7 +186,7 @@ export class Editor {
     btn.innerHTML = this.peek
       ? `${icon('sidebar')}<span class="btn-label">Ampliar</span>`
       : `${icon('eye')}<span class="btn-label">Ver mapa</span>`;
-    btn.title = this.peek ? 'Ampliar el panel del editor' : 'Ver el mapa mientras editas';
+    btn.title = this.peek ? 'Ampliar el panel del editor (oculta el proyecto)' : 'Ver el proyecto mientras editas';
   }
 
   _syncPauseButton() {
@@ -375,25 +375,31 @@ export class Editor {
     this.root?.classList.remove('hidden');
     document.getElementById('app')?.classList.add('editor-open');
     this.mapPointerDown = false;
-    this.setPeek(false, true);
+    // Abre en taller: el proyecto (viewport) queda visible y las herramientas
+    // (pestañas, paneles y huesos) se usan al mismo tiempo en tiempo real.
+    this.setPeek(true, true);
     this._syncPauseButton();
     this.showTab(tab || this.tab || 'mapa');
-    this.onToast('Editor abierto. Pulsa «Listo» para volver al juego.');
+    this.onToast('Editor abierto en taller. Pulsa «Listo» para volver al juego.');
     this.audio?.ui('open');
   }
 
-  // Reduce el panel a una hoja inferior para dejar visible el viewport del
-  // juego (útil en móvil para pintar tiles, colliders y joints sobre el mapa).
+  // Modo taller: deja visible el viewport del proyecto (arriba en vertical,
+  // a la izquierda en horizontal) mientras se usan las herramientas, los
+  // huesos del Rig y los cambios se ven en tiempo real. «Ampliar» lo oculta
+  // para trabajar con el panel a pantalla completa.
   setPeek(on, silent = false) {
     this.peek = !!on;
     this.root?.classList.toggle('peek', this.peek);
+    document.getElementById('app')?.classList.toggle('editor-split', this.peek);
     this._syncPeekButton();
     this.mapPointerDown = false;
     this.mapPhysics?.pointerLeave();
     this._hideMapCursor();
+    try { this.engine.resize(); } catch (err) { /* ignorar */ }
     this.mapPhysics?.frame(0, this.openState && this.tab === 'mapa');
     if (!silent && this.peek) {
-      this.onToast('Viewport visible: dibuja sobre el mapa y pulsa «Ampliar panel» para cambiar de herramienta.');
+      this.onToast('Proyecto visible: cambia de herramienta con las pestañas y dibuja sobre el mapa en tiempo real.');
     }
   }
 
@@ -513,7 +519,7 @@ export class Editor {
       </div>
       <div class="editor-section" id="mapPhysicsSection">
         <h3>Colliders y joints dibujables</h3>
-        <p class="muted">Dibuja colliders (círculo, caja, polígono) y joints (revolute, prismático, distancia) sobre entidades y edificios. Se superponen en el viewport, se prueban con movimiento y se guardan en el proyecto. En móvil pulsa «Ver viewport» arriba para dibujar sobre el mapa.</p>
+        <p class="muted">Dibuja colliders (círculo, caja, polígono) y joints (revolute, prismático, distancia) sobre entidades y edificios. Se superponen en el viewport, se prueban con movimiento y se guardan en el proyecto. El proyecto queda visible arriba: dibuja directamente sobre él y pulsa «Ampliar» solo si quieres más espacio para el panel.</p>
         <div class="field-row"><label>Herramienta</label><select id="phyTool">
           <option value="off">Ninguna (pincel de escena)</option>
           <option value="circle">Collider · círculo</option>

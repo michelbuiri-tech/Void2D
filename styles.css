@@ -1010,3 +1010,42 @@ input[type="range"] { height: 28px; }
   .studio-top-actions .btn { padding: 7px 9px; font-size: 11px; }
   .studio-top-actions #studioTools { flex-basis: 126px; }
 }
+
+/* ================================================================
+   Taller en vivo: el proyecto y las herramientas a la vez
+   - Editor: el viewport del proyecto queda siempre visible (arriba en
+     vertical, a la izquierda en horizontal) mientras se usan las
+     pestañas, los paneles y los huesos del Rig en tiempo real.
+   - Studio: viewport + grafo (Escena) + panel derecho (IA, Inspector,
+     Galería con huesos…) visibles al mismo tiempo en vertical.
+   ================================================================ */
+:root { --editor-sheet-h: min(58vh, 600px); --editor-side-w: min(44vw, 430px); }
+#app.editor-split #game { height: calc(100% - var(--editor-sheet-h) - max(8px, var(--safe-bottom)) - 4px); }
+
+.editor-drawer.peek { top: auto; left: max(8px, var(--safe-left)); right: max(8px, var(--safe-right)); bottom: max(8px, var(--safe-bottom)); width: auto; height: var(--editor-sheet-h); max-height: none; border-radius: 16px; }
+.editor-drawer.peek .editor-head { flex-wrap: nowrap; gap: 6px; padding: 7px 10px; }
+.editor-drawer.peek .editor-head-actions { flex-wrap: nowrap; gap: 4px; }
+.editor-drawer.peek .editor-head-actions .btn { min-height: 38px; padding: 6px 8px; font-size: 11px; gap: 4px; border-radius: 9px; }
+.editor-drawer.peek .editor-head-actions .btn .ico .ico-svg { width: 16px; height: 16px; }
+.editor-drawer.peek .editor-tabs { display: flex; flex-direction: row; flex-wrap: nowrap; grid-template-columns: none; overflow-x: auto; overflow-y: hidden; gap: 5px; padding: 6px 8px; flex: 0 0 auto; scrollbar-width: thin; -webkit-overflow-scrolling: touch; }
+.editor-drawer.peek .editor-tabs button { flex: 0 0 auto; flex-direction: row; gap: 6px; min-height: 42px; padding: 6px 10px; font-size: 11.5px; border-radius: 10px; border: 1px solid var(--border); }
+.editor-drawer.peek .editor-tabs button .tab-ico { font-size: 17px; }
+.editor-drawer.peek .editor-tabs button .tab-ico .ico-svg { width: 17px; height: 17px; }
+.editor-drawer.peek .editor-body { flex: 1 1 auto; height: auto; min-height: 0; overflow: auto; padding: 10px 12px; }
+
+@media (orientation: landscape) and (min-width: 681px) {
+  .editor-drawer.peek { top: max(8px, var(--safe-top)); left: auto; right: max(8px, var(--safe-right)); width: var(--editor-side-w); height: auto; border-radius: 16px; }
+  #app.editor-split #game { width: calc(100% - var(--editor-side-w) - max(8px, var(--safe-right)) - 4px); height: 100%; }
+}
+
+@media (max-width: 760px) and (orientation: portrait) {
+  .studio-top-actions #studioUndo, .studio-top-actions #studioRedo { min-width: 42px; padding: 8px; justify-content: center; }
+  .studio-top-actions #studioUndo .lbl, .studio-top-actions #studioRedo .lbl { display: none; }
+  .studio-body .studio-viewport { flex: 0 0 22%; min-height: 132px; }
+  .studio-body:not(.show-graph) .studio-left { display: flex; flex: 0 0 24%; min-height: 150px; }
+  .studio-body:not(.show-graph) .studio-right { display: flex; flex: 1 1 0; min-height: 128px; }
+  .studio-body.show-graph .studio-left { display: flex; flex: 1 1 0; min-height: 0; }
+  .studio-body.show-graph .studio-right { display: none; }
+  .studio-body:not(.show-graph) .studio-left .studio-dock-head,
+  .studio-body:not(.show-graph) .studio-left .studio-graph-tools { display: none; }
+}

@@ -125,6 +125,30 @@ export class NodeGraph {
     });
     host.querySelector('#graphDelete')?.addEventListener('click', () => this.deleteSelected());
     host.querySelector('#graphLayout')?.addEventListener('click', () => { this.autoLayout(); this.onToast('Nodos auto-organizados.'); });
+    // Arrastrar el fondo desplaza el grafo (ratón o dedo): así se llega a
+    // todos los nodos también en el móvil y en la tira del taller.
+    const scroller = host.querySelector('#studioGraph');
+    if (scroller) {
+      scroller.addEventListener('pointerdown', (e) => {
+        if (e.target && e.target.closest && e.target.closest('.studio-node')) return;
+        if (e.button !== undefined && e.button !== 0) return;
+        e.preventDefault();
+        const sx = e.clientX, sy = e.clientY;
+        const sl = scroller.scrollLeft, st = scroller.scrollTop;
+        const move = (ev) => {
+          scroller.scrollLeft = sl - (ev.clientX - sx);
+          scroller.scrollTop = st - (ev.clientY - sy);
+        };
+        const up = () => {
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', up);
+          window.removeEventListener('pointercancel', up);
+        };
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', up);
+        window.addEventListener('pointercancel', up);
+      });
+    }
     this.refresh();
   }
 

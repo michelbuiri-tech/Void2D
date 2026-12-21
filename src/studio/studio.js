@@ -59,6 +59,8 @@ export class Studio {
     this.openState = false;
     this.rightTab = 'ia';
     this.mobileGraph = false;
+    this.viewportEl = null;
+    this._vpKey = 'full';
     this.projectName = 'Probon';
     this.aiEnabled = true;
     this.aiMessages = [];
@@ -192,6 +194,13 @@ export class Studio {
     `;
     (document.getElementById('app') || document.body).appendChild(root);
     this.root = root;
+    this.viewportEl = root.querySelector('#studioViewport');
+    if (typeof ResizeObserver !== 'undefined') {
+      this._vpObserver = new ResizeObserver(() => this._fitViewport());
+      if (this.viewportEl) this._vpObserver.observe(this.viewportEl);
+      const vpBody = root.querySelector('.studio-body');
+      if (vpBody) this._vpObserver.observe(vpBody);
+    }
     this.shaderGraph.mount(root);
     this.graphHost = root.querySelector('#studioGraphHost');
     this.graph.mount(this.graphHost, { onSelect: (n) => this._onGraphSelect(n), onToast: (m) => this.onToast(m) });
@@ -253,8 +262,43 @@ export class Studio {
     this.mobileGraph = false;
     this.showRight(this.rightTab || 'ia');
     this.onLive();
+    this._fitViewport();
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => this._fitViewport());
     this.onToast('Studio abierto: grafo de nodos, IA, galería pixel y viewport en tiempo real.');
     this.audio?.ui('open');
+  }
+
+  // El viewport del Studio es el rectángulo donde se ve el proyecto en vivo:
+  // el canvas del juego se coloca justo ahí para que la cámara centre al
+  // jugador en el área visible (arriba en vertical, en el centro en
+  // horizontal) mientras se usan las herramientas y los huesos.
+  _fitViewport() {
+    const canvas = this.engine?.canvas;
+    if (!canvas || !this.root) return;
+    let x = 0, y = 0, w = 0, h = 0;
+    const visible = this.openState && !this.root.classList.contains('hidden') && !this.root.classList.contains('shader-mode');
+    if (visible && this.viewportEl) {
+      const r = this.viewportEl.getBoundingClientRect();
+      if (r.width >= 2 && r.height >= 2) {
+        x = Math.round(r.left); y = Math.round(r.top);
+        w = Math.round(r.width); h = Math.round(r.height);
+      }
+    }
+    const key = w > 0 ? `${x},${y},${w},${h}` : 'full';
+    if (this._vpKey === key) return;
+    this._vpKey = key;
+    if (w > 0) {
+      canvas.style.left = `${x}px`;
+      canvas.style.top = `${y}px`;
+      canvas.style.width = `${w}px`;
+      canvas.style.height = `${h}px`;
+    } else {
+      canvas.style.left = '';
+      canvas.style.top = '';
+      canvas.style.width = '';
+      canvas.style.height = '';
+    }
+    try { this.engine.resize(); } catch (err) { /* ignorar */ }
   }
 
   close() {
@@ -268,6 +312,7 @@ export class Studio {
     this.engine.input.clearClicks();
     this.engine.setPaused(this.wasPaused);
     this.engine.input.blockGameInput = this.wasBlock;
+    this._fitViewport();
     this.engine.resize();
     this.onClose();
     this.audio?.ui('close');
@@ -283,6 +328,7 @@ export class Studio {
     if (!this.openState) return;
     this.root?.classList.add('shader-mode');
     this.shaderGraph.open();
+    this._fitViewport();
     this.onToast('Shader Graph 2D abierto: nodos canvas_item y vista previa sobre sprite.');
     this.audio?.ui('open');
   }
@@ -291,6 +337,7 @@ export class Studio {
     if (!this.shaderGraph?.isOpen()) return;
     this.shaderGraph.close();
     this.root?.classList.remove('shader-mode');
+    this._fitViewport();
     this.onLive();
     this.audio?.ui('close');
   }
@@ -308,9 +355,12 @@ export class Studio {
 
   showMobileGraph() {
     if (!this.openState) return;
-    this.mobileGraph = true;
+    // «Escena» agranda el grafo; pulsado otra vez vuelve al taller con el
+    // proyecto, el grafo y el panel elegido (huesos, galería, IA…) a la vez.
+    this.mobileGraph = !this.mobileGraph;
     this._refreshRightTabs();
     this.onLive();
+    this._fitViewport();
   }
 
   showRight(tab) {
@@ -329,6 +379,7 @@ export class Studio {
     } else if (tab === 'versions') this._renderVersions(body);
     else if (tab === 'errors') this._renderErrors(body);
     else if (tab === 'optimizer') this._renderOptimizer(body);
+    this._fitViewport();
   }
 
   _onGraphSelect(node) {
@@ -889,6 +940,7 @@ export class Studio {
 
   onLive() {
     if (!this.engine || !this.game) return;
+    this._fitViewport();
     this.graph.updateLive({
       engine: this.engine, game: this.game, audio: this.audio,
       aiEnabled: this.ai.enabled, errorCount: this.diagnostics?.count() || 0,
