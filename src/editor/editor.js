@@ -11,9 +11,11 @@ import { FP } from '../core/fixed.js';
 import { ParticleSystem } from '../render/particles.js';
 import { RigLab } from './rig-lab.js';
 import { PhysicsLab } from './physics-lab.js';
+import { MapPhysics } from './map-physics.js';
 import { importJsonByKind, importAtlasSheet } from './importers.js';
 import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
+import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
 
 const EDITOR_TABS = [
   ['mapa', 'Mapa'],
@@ -46,14 +48,14 @@ const UI_LAYOUT_DEFAULT = JSON.stringify({
   nineSlice: { top: 16, right: 16, bottom: 16, left: 16 },
   props: { width: 220, height: 168 },
   children: [
-    { type: 'label', text: 'Panel 9-slice de Probon', bold: true, size: 12 },
-    { type: 'label', text: 'Arrastra este panel en la vista previa.', dim: true },
+    { type: 'label', text: 'Panel 9-slice de Probon', bold: true, size: 12, font: true },
+    { type: 'label', text: 'Arrastra este panel en la vista previa.', dim: true, font: true, maxWidth: 170 },
     { type: 'progress', label: 'Energía del motor', value: 0.78 },
     {
       type: 'row',
       children: [
-        { type: 'button', text: 'Probar', accent: true, action: 'hello' },
-        { type: 'button', text: 'Cerrar', action: 'close' },
+        { type: 'button', text: 'Probar', accent: true, action: 'hello', font: true },
+        { type: 'button', text: 'Cerrar', action: 'close', font: true },
       ],
     },
   ],
@@ -73,7 +75,7 @@ const PROFILE_TABS = {
   datos: 'Editor de datos: ítems, recetas, edificios, enemigos y biomas en JSON versionado.',
   rig: 'Editor de rigging: huesos, pesos de malla, IK y rest pose.',
   anim: 'Editor de animación: timeline, curvas Bézier, eventos, onion skin y poses.',
-  ui: 'Editor de UI declarativa: layouts, anclajes y temas del motor.',
+  ui: 'Editor de UI declarativa: layouts, anclajes, fuentes SDF y temas del motor.',
   particulas: 'Editor de partículas: estallidos, colisiones y fuerzas.',
   fisica: 'Laboratorio de física: joints, motores, tela, cuerda y fluido.',
   script: 'Scripting y mods por capas con ProbonScript, hot-reload y validación.',
@@ -105,6 +107,7 @@ export class Editor {
     this.audio = options.audio || null;
     this.ui = options.ui;
     this.focus = options.focus;
+    this.diagnostics = options.diagnostics || null;
     this.onToast = options.onToast || (() => {});
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
@@ -124,6 +127,14 @@ export class Editor {
       onEvent: (name) => { this.onToast(`Evento de animación: ${name}`); this.onSubtitle(`Evento de animación: ${name}`, 1.5); },
     });
     this.physicsLab = new PhysicsLab();
+    this.mapPhysics = new MapPhysics({
+      engine: this.engine,
+      game: this.game,
+      onToast: (m) => this.onToast(m),
+      onChange: (label) => this.onMapPhysicsEdit?.(label),
+      onUI: () => this._refreshMapPhysicsUi(),
+    });
+    this.peek = false;
     this.consoleLog = [];
     this.consoleHistory = [];
     this.currentModId = BUILTIN_MOD_ID;
@@ -141,6 +152,8 @@ export class Editor {
     this.uiLayoutText = UI_LAYOUT_DEFAULT;
     this.hudTargets = new Set();
     this.atlasImports = [];
+    this.sdfPngImage = null;
+    this.sdfPngName = '';
     this._createMapCursor();
     this._bindRoot();
     this._bindMapCanvas();
@@ -153,6 +166,8 @@ export class Editor {
     if (!this.root) return;
     const close = this.root.querySelector('#editorClose');
     if (close) close.addEventListener('click', () => this.close());
+    const peek = this.root.querySelector('#editorPeek');
+    if (peek) peek.addEventListener('click', () => this.setPeek(!this.peek));
     const pause = this.root.querySelector('#editorPauseSim');
     if (pause) pause.addEventListener('click', () => {
       this.engine.setPaused(!this.engine.paused);
@@ -175,11 +190,21 @@ export class Editor {
     this.mapCursor = el;
   }
 
+  _mapPhysicsActive() {
+    return !!this.mapPhysics && this.openState && this.tab === 'mapa' && this.mapPhysics.tool !== 'off';
+  }
+
   _bindMapCanvas() {
     const canvas = this.engine.canvas;
     if (!canvas) return;
     canvas.addEventListener('pointerdown', (e) => {
       if (!this.openState || this.tab !== 'mapa' || e.button !== 0) return;
+      if (this._mapPhysicsActive()) {
+        this._hideMapCursor();
+        this.mapPhysics.pointerDown(e);
+        this._refreshMapPhysicsUi();
+        return;
+      }
       this.mapPointerDown = true;
       this.lastPainted = '';
       this._applyMapAtEvent(e);
@@ -187,13 +212,35 @@ export class Editor {
     canvas.addEventListener('pointermove', (e) => {
       if (!this.openState || this.tab !== 'mapa') { this._hideMapCursor(); return; }
       this.mapHover = true;
+      if (this._mapPhysicsActive()) {
+        this._hideMapCursor();
+        this.mapPhysics.pointerMove(e);
+        return;
+      }
       this._updateMapCursor(e);
       if (this.mapPointerDown && (e.buttons & 1)) this._applyMapAtEvent(e);
     });
-    const end = () => { this.mapPointerDown = false; };
+    const end = () => {
+      if (this._mapPhysicsActive()) {
+        this.mapPhysics.pointerUp();
+        this._refreshMapPhysicsUi();
+      }
+      this.mapPointerDown = false;
+    };
     canvas.addEventListener('pointerup', end);
-    canvas.addEventListener('pointercancel', end);
-    canvas.addEventListener('pointerleave', () => { this.mapHover = false; this.mapPointerDown = false; this._hideMapCursor(); });
+    canvas.addEventListener('pointercancel', () => {
+      if (this._mapPhysicsActive()) {
+        this.mapPhysics.pointerLeave();
+        this._refreshMapPhysicsUi();
+      }
+      this.mapPointerDown = false;
+    });
+    canvas.addEventListener('pointerleave', () => {
+      this.mapHover = false;
+      this.mapPointerDown = false;
+      this._hideMapCursor();
+      if (this._mapPhysicsActive()) this.mapPhysics.pointerLeave();
+    });
   }
 
   _hideMapCursor() {
@@ -289,6 +336,7 @@ export class Editor {
       else this.onToast('No hay objeto que borrar en esa casilla.');
     }
     this.game._hudDirty = true;
+    this.onMapEdit?.({ tool: t.tool, tx, ty });
   }
 
   open(tab = null) {
@@ -304,6 +352,7 @@ export class Editor {
     this.engine.input.clearClicks();
     this.root?.classList.remove('hidden');
     this.mapPointerDown = false;
+    this.setPeek(false, true);
     const pause = this.root?.querySelector('#editorPauseSim');
     if (pause) pause.textContent = 'Reanudar';
     this.showTab(tab || this.tab || 'mapa');
@@ -311,11 +360,28 @@ export class Editor {
     this.audio?.ui('open');
   }
 
+  // Reduce el panel a una hoja inferior para dejar visible el viewport del
+  // juego (útil en móvil para pintar tiles, colliders y joints sobre el mapa).
+  setPeek(on, silent = false) {
+    this.peek = !!on;
+    this.root?.classList.toggle('peek', this.peek);
+    const btn = this.root?.querySelector('#editorPeek');
+    if (btn) btn.textContent = this.peek ? 'Ampliar panel' : 'Ver viewport';
+    this.mapPointerDown = false;
+    this.mapPhysics?.pointerLeave();
+    this._hideMapCursor();
+    this.mapPhysics?.frame(0, this.openState && this.tab === 'mapa');
+    if (!silent && this.peek) {
+      this.onToast('Viewport visible: dibuja sobre el mapa y pulsa «Ampliar panel» para cambiar de herramienta.');
+    }
+  }
+
   close() {
     if (!this.openState) return;
     this._teardownTab();
     this.openState = false;
     this.root?.classList.add('hidden');
+    this.setPeek(false, true);
     this._hideMapCursor();
     this.mapPointerDown = false;
     this.engine.input.clearClicks();
@@ -346,6 +412,7 @@ export class Editor {
   _teardownTab() {
     if (this.rigLab.active) this.rigLab.unmount();
     if (this.physicsLab.active) this.physicsLab.unmount();
+    this.mapPhysics?.onTabHidden();
     this.particlePreview = null;
     this._hideMapCursor();
   }
@@ -421,6 +488,37 @@ export class Editor {
           <span class="muted" style="max-width:158px">16 piezas: 0 = todo base; 15 = base rodeada de borde. N=1, E=2, S=4, W=8. Cambia los terrenos y observa las transiciones; los botones preparan el pincel con cada terreno.</span>
         </div>
       </div>
+      <div class="editor-section" id="mapPhysicsSection">
+        <h3>Colliders y joints dibujables</h3>
+        <p class="muted">Dibuja colliders (círculo, caja, polígono) y joints (revolute, prismático, distancia) sobre entidades y edificios. Se superponen en el viewport, se prueban con movimiento y se guardan en el proyecto. En móvil pulsa «Ver viewport» arriba para dibujar sobre el mapa.</p>
+        <div class="field-row"><label>Herramienta</label><select id="phyTool">
+          <option value="off">Ninguna (pincel de escena)</option>
+          <option value="circle">Collider · círculo</option>
+          <option value="box">Collider · caja</option>
+          <option value="polygon">Collider · polígono</option>
+          <option value="revolute">Joint · revolute</option>
+          <option value="prismatic">Joint · prismático</option>
+          <option value="distance">Joint · distance</option>
+          <option value="select">Seleccionar</option>
+          <option value="erase">Borrar</option>
+        </select></div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="phyOverlay" data-focusable>Ocultar overlay</button>
+          <button type="button" class="btn accent small" id="phyTest" data-focusable>Probar movimiento</button>
+          <button type="button" class="btn ghost small" id="phyPolyClose" data-focusable>Cerrar polígono</button>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="phyMotorMinus" data-phymotor="-1" data-focusable>Motor −</button>
+          <button type="button" class="btn ghost small" id="phyMotorStop" data-phymotor="0" data-focusable>Parar</button>
+          <button type="button" class="btn ghost small" id="phyMotorPlus" data-phymotor="1" data-focusable>Motor +</button>
+          <button type="button" class="btn ghost small" id="phyDelete" data-focusable>Eliminar seleccionado</button>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="phyClear" data-focusable>Limpiar colliders y joints</button>
+          <span class="muted" id="phyStatus"></span>
+        </div>
+        <p class="muted" id="phyInfo"></p>
+      </div>
       <div class="editor-section">
         <h3>Escena actual</h3>
         <div class="stat-line"><span>Semilla</span><b>${this.engine.seed}</b></div>
@@ -445,6 +543,7 @@ export class Editor {
     });
     this._bindAutotileSection();
     this._bindWangSection();
+    this._bindMapPhysicsSection();
   }
 
   _autotileRules() {
@@ -482,6 +581,7 @@ export class Editor {
     const mark = () => {
       this.game._hudDirty = true;
       this._loadAutotileFields();
+      this.onMapRulesEdit?.('Autotiling', 'autotile');
     };
     if (gs) gs.addEventListener('change', () => { this.autotileGroup = gs.value; this._loadAutotileFields(); });
     if (en) en.addEventListener('change', () => {
@@ -501,10 +601,12 @@ export class Editor {
       if (st && rule) st.textContent = `${rule.name} · tile ${rule.tile} · conecta ${rule.connects.join(', ') || 'nada'} · ${rule.enabled ? 'activa' : 'inactiva'}`;
       this._refreshAutotilePreview();
       this.game._hudDirty = true;
+      this.onMapRulesEdit?.('Autotiling', 'autotile');
     });
     if (reset) reset.addEventListener('click', () => {
       this.game.world.autotileRules = defaultAutotileRules();
       this._loadAutotileFields();
+      this.onMapRulesEdit?.('Autotiling', 'autotile');
       this.onToast('Reglas de autotiling restauradas.');
     });
     this._loadAutotileFields();
@@ -648,6 +750,7 @@ export class Editor {
     const apply = (toastMsg) => {
       this.game._hudDirty = true;
       this._loadWangFields();
+      this.onMapRulesEdit?.('Wang de dos bordes', 'wang');
       if (toastMsg) this.onToast(toastMsg);
     };
     if (en) en.addEventListener('change', () => {
@@ -698,6 +801,84 @@ export class Editor {
     this._loadWangFields();
   }
 
+  // ---------- Colliders y joints dibujables (física del mapa) ----------
+  _bindMapPhysicsSection() {
+    const mp = this.mapPhysics;
+    if (!mp) return;
+    const tool = this.bodyEl.querySelector('#phyTool');
+    if (tool) {
+      tool.value = mp.tool;
+      tool.addEventListener('change', () => {
+        mp.setTool(tool.value);
+        this._hideMapCursor();
+        this._refreshMapPhysicsUi();
+      });
+    }
+    this.bodyEl.querySelector('#phyOverlay')?.addEventListener('click', () => {
+      mp.setShow(!mp.show);
+      this._refreshMapPhysicsUi();
+    });
+    this.bodyEl.querySelector('#phyTest')?.addEventListener('click', () => {
+      mp.toggleTest();
+      this._refreshMapPhysicsUi();
+    });
+    this.bodyEl.querySelector('#phyPolyClose')?.addEventListener('click', () => {
+      mp.closePolygon();
+      this._refreshMapPhysicsUi();
+    });
+    this.bodyEl.querySelector('#phyDelete')?.addEventListener('click', () => {
+      mp.deleteSelected();
+      this._refreshMapPhysicsUi();
+    });
+    this.bodyEl.querySelector('#phyClear')?.addEventListener('click', () => {
+      mp.clear();
+      this._refreshMapPhysicsUi();
+    });
+    for (const b of this.bodyEl.querySelectorAll('[data-phymotor]')) {
+      b.addEventListener('click', () => {
+        mp.setMotor(Number(b.dataset.phymotor));
+        this._refreshMapPhysicsUi();
+      });
+    }
+    this._refreshMapPhysicsUi();
+  }
+
+  _refreshMapPhysicsUi() {
+    if (!this.openState || this.tab !== 'mapa' || !this.bodyEl) return;
+    const mp = this.mapPhysics;
+    if (!mp) return;
+    const sel = this.bodyEl.querySelector('#phyTool');
+    if (sel && sel.value !== mp.tool) sel.value = mp.tool;
+    const overlay = this.bodyEl.querySelector('#phyOverlay');
+    if (overlay) overlay.textContent = mp.show ? 'Ocultar overlay' : 'Mostrar overlay';
+    const test = this.bodyEl.querySelector('#phyTest');
+    if (test) {
+      test.textContent = mp.testing ? 'Detener prueba' : 'Probar movimiento';
+      test.classList.toggle('accent', !mp.testing);
+    }
+    const status = this.bodyEl.querySelector('#phyStatus');
+    if (status) status.textContent = mp.statusText();
+    const info = this.bodyEl.querySelector('#phyInfo');
+    if (info) info.textContent = mp.selectionText();
+    const clear = this.bodyEl.querySelector('#phyClear');
+    if (clear) clear.disabled = !(mp.colliders.length || mp.joints.length);
+    const del = this.bodyEl.querySelector('#phyDelete');
+    if (del) del.disabled = !mp.selected;
+    const polyClose = this.bodyEl.querySelector('#phyPolyClose');
+    if (polyClose) polyClose.disabled = !(mp.draft && mp.draft.shape === 'polygon' && mp.draft.points.length >= 3);
+    for (const b of this.bodyEl.querySelectorAll('[data-phymotor]')) b.disabled = !mp.testing;
+  }
+
+  getMapPhysicsState() {
+    return this.mapPhysics?.getState?.() || { version: 1, colliders: [], joints: [] };
+  }
+
+  applyMapPhysicsState(state) {
+    if (!this.mapPhysics) return;
+    this.mapPhysics.setState(state);
+    this._refreshMapPhysicsUi();
+  }
+
   // ---------- Datos ----------
   _buildDataTab() {
     this.bodyEl.innerHTML = `
@@ -729,6 +910,7 @@ export class Editor {
         this.game._hudDirty = true;
         if (status) status.textContent = 'Datos aplicados en caliente.';
         this.onToast('Datos aplicados en runtime.');
+        this.onDataEdit?.('Aplicar JSON');
         this.audio?.ui('click');
       } catch (err) {
         if (status) status.textContent = `Error: ${err.message}`;
@@ -779,6 +961,11 @@ export class Editor {
     if (this.openState && this.tab === 'ui') this._buildUiTab();
   }
 
+  resizeUiPreviews() {
+    if (!this.openState || this.tab !== 'ui') return;
+    if (typeof this._renderSdfPreview === 'function') this._renderSdfPreview();
+  }
+
   _bindUiPreviewDrag(preview, node, ta, status, layout) {
     const panel = preview.querySelector('[data-ui-panel]');
     if (!panel) return false;
@@ -822,6 +1009,7 @@ export class Editor {
         this.applyUiHud();
         if (status) status.textContent = `Panel colocado en (${Number(node.offsetX) || 0}, ${Number(node.offsetY) || 0}).`;
         this.onToast('Posición del panel guardada en el layout.');
+        this.onUiEdit?.('Mover panel');
       };
       panel.addEventListener('pointermove', move);
       panel.addEventListener('pointerup', end);
@@ -837,6 +1025,7 @@ export class Editor {
         <div class="field-row"><label>Tema</label><select id="uiTheme">${this.ui.getThemes().map((t) => `<option value="${t}"${t === this.ui.theme ? ' selected' : ''}>${t}</option>`).join('')}</select></div>
         <div class="tool-row"><button type="button" class="btn ghost small" id="uiThemeApply" data-focusable>Aplicar tema al motor</button><span class="muted">Cambia variables globales y el marco 9-slice del panel.</span></div>
       </div>
+      ${this._sdfSectionHtml()}
       <div class="editor-section">
         <h3>Panel 9-slice</h3>
         <p class="muted">Arrastra el panel en la vista previa para colocarlo. Los márgenes ajustan las esquinas del marco sin escribir código.</p>
@@ -952,6 +1141,7 @@ export class Editor {
       this.applyUiHud();
       if (status) status.textContent = 'Panel 9-slice actualizado en la vista previa.';
       this.onToast('Panel 9-slice actualizado.');
+      this.onUiEdit?.('Panel 9-slice');
       return node;
     };
     if (ta) ta.addEventListener('input', () => { this.uiLayoutText = ta.value; });
@@ -962,6 +1152,7 @@ export class Editor {
       if (!status) return;
       if (!res.node) status.textContent = 'Layout aplicado a la vista previa (sin panel 9-slice).';
       else status.textContent = applied ? 'Layout aplicado a la vista previa y al HUD.' : 'Layout aplicado a la vista previa.';
+      this.onUiEdit?.('Aplicar layout');
     });
     field('#uiApplyPanel')?.addEventListener('click', applyControls);
     field('#uiThemeApply')?.addEventListener('click', () => {
@@ -971,6 +1162,7 @@ export class Editor {
       renderPreview();
       this.applyUiHud();
       if (status) status.textContent = `Tema aplicado: ${name}.`;
+      this.onUiEdit?.(`Tema ${name}`);
     });
     const applyHudTarget = (id, label) => {
       if (ta) this.uiLayoutText = ta.value;
@@ -983,10 +1175,249 @@ export class Editor {
       this.hudTargets.add(id);
       if (status) status.textContent = `Panel 9-slice aplicado al ${label}.`;
       this.onToast(`Panel 9-slice aplicado al ${label}.`);
+      this.onUiEdit?.(`Panel al ${label}`);
     };
     field('#uiHudQuest')?.addEventListener('click', () => applyHudTarget('questPanel', 'diario'));
     field('#uiHudCraft')?.addEventListener('click', () => applyHudTarget('craftPanel', 'crafteo'));
+    this._bindSdfSection(renderPreview);
     renderPreview();
+  }
+
+  // ---------- Fuentes SDF ----------
+  _sdfSectionHtml() {
+    return `
+      <div class="editor-section" id="sdfSection">
+        <h3>Fuentes SDF · texto nítido</h3>
+        <p class="muted">Genera un atlas SDF desde una tipografía o desde un PNG de glifos. Los nodos <code>label</code> y <code>button</code> con <code>"font": true</code> o <code>"font": "id"</code> usan la fuente activa y se rasterizan a cualquier tamaño sin pixelarse en HUD, hotbar y paneles.</p>
+        <div class="field-row"><label>Nombre</label><input type="text" id="sdfId" value="probon" maxlength="24" spellcheck="false" autocomplete="off"></div>
+        <div class="editor-grid">
+          <div class="field-row"><label>Tamaño base</label><input type="number" id="sdfBaseSize" min="16" max="72" step="1" value="32"></div>
+          <div class="field-row"><label>Nitidez SDF</label><input type="number" id="sdfSpread" min="2" max="16" step="1" value="6"></div>
+        </div>
+        <div class="field-row"><label>Tipografía</label><input type="text" id="sdfFamily" value="${DEFAULT_SDF_FAMILY.replace(/"/g, '&quot;')}" spellcheck="false" autocomplete="off"></div>
+        <div class="field-row"><label>Charset</label><textarea id="sdfCharset" class="json-editor" style="min-height:58px" spellcheck="false"></textarea></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="sdfGenType" data-focusable>Generar desde tipografía</button>
+          <button type="button" class="btn ghost small" id="sdfUseDefault" data-focusable>Activar fuente</button>
+          <button type="button" class="btn ghost small" id="sdfRemove" data-focusable>Quitar fuente</button>
+        </div>
+        <div class="field-row"><label>Fuente activa</label><select id="sdfFontSelect" aria-label="Fuente SDF activa"></select></div>
+        <h3 style="margin-top:12px">PNG de glifos</h3>
+        <p class="muted">Un PNG en rejilla: un glifo por celda (transparente o claro sobre oscuro), en el orden del charset (de izquierda a derecha y de arriba abajo).</p>
+        <div class="tool-row">
+          <input type="file" id="sdfPngFile" accept="image/png" hidden>
+          <button type="button" class="btn ghost small" id="sdfPickPng" data-focusable>Elegir PNG…</button>
+          <span class="muted" id="sdfPngName">Sin PNG</span>
+        </div>
+        <div class="editor-grid">
+          <div class="field-row"><label>Columnas</label><input type="number" id="sdfCols" min="1" max="64" step="1" value="8"></div>
+          <div class="field-row"><label>Filas</label><input type="number" id="sdfRows" min="1" max="64" step="1" value="4"></div>
+          <div class="field-row"><label>Avance</label><input type="number" id="sdfAdvance" min="1" max="256" step="1" placeholder="auto"></div>
+          <div class="field-row"><label>Línea base</label><input type="number" id="sdfBaseline" min="0" max="256" step="1" placeholder="auto"></div>
+        </div>
+        <div class="field-row"><label>Charset PNG</label><input type="text" id="sdfPngCharset" placeholder="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" spellcheck="false" autocomplete="off"></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="sdfGenPng" data-focusable>Generar desde PNG</button>
+        </div>
+        <div class="tool-row">
+          <label for="sdfScale" class="muted">Escala de muestra</label>
+          <input type="range" id="sdfScale" min="10" max="72" step="1" value="16" style="flex:1">
+          <span class="muted" id="sdfScaleVal">16 px</span>
+        </div>
+        <div class="field-row"><label>Muestra</label><input type="text" id="sdfSample" value="Probon · texto nítido 0123456789" spellcheck="false" autocomplete="off"></div>
+        <canvas id="sdfPreview" class="sdf-preview"></canvas>
+        <div id="sdfFontInfo" class="log-list" style="min-height:52px"></div>
+        <p class="muted" id="sdfStatus"></p>
+      </div>
+    `;
+  }
+
+  _bindSdfSection(renderPreview) {
+    const q = (sel) => this.bodyEl?.querySelector(sel);
+    const status = q('#sdfStatus');
+    const info = q('#sdfFontInfo');
+    const preview = q('#sdfPreview');
+    const scaleInput = q('#sdfScale');
+    const scaleVal = q('#sdfScaleVal');
+    const sampleInput = q('#sdfSample');
+    const fontSelect = q('#sdfFontSelect');
+    const charsetInput = q('#sdfCharset');
+    const pngName = q('#sdfPngName');
+    if (charsetInput && !charsetInput.value) charsetInput.value = DEFAULT_SDF_CHARSET;
+    const setStatus = (msg, isError = false) => {
+      if (!status) return;
+      status.textContent = String(msg || '');
+      status.style.color = isError ? '#ffb0b0' : '';
+    };
+    const reportError = (err, hint = 'Revisa la tipografía, el charset y la rejilla del PNG en Editor → UI.') => {
+      const msg = err && err.message ? err.message : String(err);
+      setStatus(msg, true);
+      this.onToast(`Fuente SDF: ${msg}`);
+      this.diagnostics?.capture(err instanceof Error ? err : new Error(msg), { source: 'fuente sdf', hint });
+      this.audio?.ui('error');
+    };
+    const renderSdfPreview = () => {
+      if (!preview) return;
+      const size = Math.max(10, Math.min(72, Number(scaleInput?.value) || 16));
+      if (scaleVal) scaleVal.textContent = `${size} px`;
+      const dpr = this.ui.getDpr();
+      const cssW = Math.max(240, Math.round(preview.clientWidth || 320));
+      const font = this.ui.getSDFFont();
+      const text = sampleInput?.value || 'Probon · texto nítido 0123456789';
+      if (!font) {
+        preview.width = Math.round(cssW * dpr);
+        preview.height = Math.round(52 * dpr);
+        preview.style.height = '52px';
+        const ctx = preview.getContext('2d');
+        if (ctx) {
+          ctx.clearRect(0, 0, preview.width, preview.height);
+          ctx.fillStyle = '#8fa89b';
+          ctx.font = `${12 * dpr}px monospace`;
+          ctx.textBaseline = 'middle';
+          ctx.fillText('Sin fuente SDF: genera una o activa una.', 10 * dpr, preview.height / 2);
+        }
+        return;
+      }
+      try {
+        const rendered = font.renderText(text, { size, color: '#e9f5ee', dpr, fallback: true });
+        const cssH = Math.max(56, Math.ceil(rendered.cssHeight) + 20);
+        preview.width = Math.round(cssW * dpr);
+        preview.height = Math.round(cssH * dpr);
+        preview.style.height = `${cssH}px`;
+        const ctx = preview.getContext('2d');
+        if (!ctx) return;
+        ctx.fillStyle = '#071c16';
+        ctx.fillRect(0, 0, preview.width, preview.height);
+        ctx.fillStyle = 'rgba(255,255,255,0.04)';
+        const step = Math.max(4, Math.round(8 * dpr));
+        for (let y = 0; y < preview.height; y += step) ctx.fillRect(0, y, preview.width, 1);
+        ctx.drawImage(rendered.canvas, 10 * dpr, 10 * dpr);
+        if (rendered.missing && rendered.missing.length) {
+          const list = rendered.missing.map((ch) => `"${ch}" (U+${(ch.codePointAt(0) || 0).toString(16).toUpperCase().padStart(4, '0')})`).join(', ');
+          setStatus(`Glifos ausentes en "${font.id}": ${list} · agrégalos al charset y regenera la fuente.`, true);
+        } else {
+          setStatus(`Vista previa SDF "${font.id}" a ${size}px · borde reconstruido por distancia, sin pixelarse.`);
+        }
+      } catch (err) { reportError(err); }
+    };
+    const renderInfo = () => {
+      const list = this.ui.listSDFFonts();
+      if (fontSelect) {
+        fontSelect.innerHTML = list.length
+          ? list.map((f) => `<option value="${f.id}"${f.active ? ' selected' : ''}>${f.id} · ${f.source} · ${f.glyphs} glifos · ${f.atlasWidth}×${f.atlasHeight}${f.active ? ' · activa' : ''}</option>`).join('')
+          : '<option value="">Sin fuentes SDF</option>';
+      }
+      if (info) {
+        info.innerHTML = '';
+        if (!list.length) {
+          const p = document.createElement('div');
+          p.className = 'muted';
+          p.textContent = 'Sin fuentes SDF. Genera una desde tipografía o desde un PNG de glifos.';
+          info.appendChild(p);
+        } else {
+          for (const f of list) {
+            const d = document.createElement('div');
+            d.className = f.active ? 'ok' : '';
+            d.textContent = `${f.id} · ${f.source} · ${f.glyphs} glifos · base ${f.baseSize}px · atlas ${f.atlasWidth}×${f.atlasHeight}${f.active ? ' · activa' : ''}`;
+            info.appendChild(d);
+          }
+        }
+      }
+      renderSdfPreview();
+    };
+    const refreshViews = () => {
+      renderInfo();
+      if (typeof renderPreview === 'function') renderPreview();
+      this.applyUiHud();
+    };
+    q('#sdfGenType')?.addEventListener('click', () => {
+      const id = q('#sdfId')?.value.trim() || 'probon';
+      const family = q('#sdfFamily')?.value.trim() || DEFAULT_SDF_FAMILY;
+      const baseSize = Number(q('#sdfBaseSize')?.value) || 32;
+      const spread = Number(q('#sdfSpread')?.value) || 6;
+      const rawCharset = q('#sdfCharset')?.value ?? '';
+      const charset = rawCharset.length ? rawCharset : DEFAULT_SDF_CHARSET;
+      try {
+        const font = SDFFont.fromTypeface({ id, name: `${id} (tipografía)`, family, baseSize, spread, charset });
+        this.ui.registerSDFFont(font.id, font, { auto: false });
+        this.ui.setDefaultSDFFont(font.id);
+        refreshViews();
+        setStatus(`Fuente SDF "${font.id}" generada desde ${family}: ${font.glyphList.length} glifos · atlas ${font.atlasWidth}×${font.atlasHeight} · base ${font.baseSize}px.`);
+        this.onToast(`Fuente SDF "${font.id}" lista (${font.glyphList.length} glifos).`);
+        this.audio?.ui('click');
+      } catch (err) { reportError(err); }
+    });
+    q('#sdfPickPng')?.addEventListener('click', () => q('#sdfPngFile')?.click());
+    q('#sdfPngFile')?.addEventListener('change', () => {
+      const input = q('#sdfPngFile');
+      const file = input?.files && input.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new Image();
+        img.onload = () => {
+          this.sdfPngImage = img;
+          this.sdfPngName = file.name;
+          if (pngName) pngName.textContent = `${file.name} · ${img.naturalWidth}×${img.naturalHeight}`;
+          setStatus(`PNG cargado: ${file.name} (${img.naturalWidth}×${img.naturalHeight}). Ajusta columnas, filas y charset y pulsa Generar desde PNG.`);
+        };
+        img.onerror = () => reportError(new Error('No se pudo leer el PNG de glifos.'), 'Elige un PNG válido (RGBA o glifos claros sobre fondo oscuro).');
+        img.src = String(reader.result || '');
+      };
+      reader.onerror = () => reportError(new Error('No se pudo abrir el archivo PNG.'));
+      reader.readAsDataURL(file);
+      if (input) input.value = '';
+    });
+    q('#sdfGenPng')?.addEventListener('click', () => {
+      const img = this.sdfPngImage;
+      if (!img) { setStatus('Elige primero un PNG de glifos.', true); return; }
+      const id = q('#sdfId')?.value.trim() || 'probon_png';
+      const columns = Number(q('#sdfCols')?.value) || 8;
+      const rows = Number(q('#sdfRows')?.value) || 4;
+      const charset = (q('#sdfPngCharset')?.value || '').trim();
+      const advRaw = (q('#sdfAdvance')?.value || '').trim();
+      const baseRaw = (q('#sdfBaseline')?.value || '').trim();
+      try {
+        const font = SDFFont.fromGlyphPNG(img, {
+          id, name: `${id} (PNG)`, columns, rows, charset,
+          advance: advRaw ? Number(advRaw) : undefined,
+          baseline: baseRaw ? Number(baseRaw) : undefined,
+        });
+        this.ui.registerSDFFont(font.id, font, { auto: false });
+        this.ui.setDefaultSDFFont(font.id);
+        refreshViews();
+        setStatus(`Fuente SDF "${font.id}" generada desde PNG: ${font.glyphList.length} glifos · atlas ${font.atlasWidth}×${font.atlasHeight}.`);
+        this.onToast(`Fuente SDF "${font.id}" lista desde PNG.`);
+        this.audio?.ui('click');
+      } catch (err) { reportError(err, 'Revisa el charset, las columnas/filas y que cada celda tenga un glifo dibujado.'); }
+    });
+    q('#sdfUseDefault')?.addEventListener('click', () => {
+      const id = fontSelect?.value || this.ui.sdfDefault;
+      if (!id || !this.ui.setDefaultSDFFont(id)) { setStatus('No hay fuentes SDF para activar.', true); return; }
+      refreshViews();
+      setStatus(`Fuente SDF activa: "${id}". Los nodos label/button con font y el HUD la usan.`);
+      this.onToast(`Fuente SDF activa: ${id}.`);
+      this.audio?.ui('click');
+    });
+    fontSelect?.addEventListener('change', () => {
+      const id = fontSelect.value;
+      if (!id) return;
+      if (this.ui.setDefaultSDFFont(id)) {
+        refreshViews();
+        setStatus(`Fuente SDF activa: "${id}".`);
+      }
+    });
+    q('#sdfRemove')?.addEventListener('click', () => {
+      const id = fontSelect?.value || this.ui.sdfDefault;
+      if (!id || !this.ui.removeSDFFont(id)) { setStatus('No hay fuente SDF que quitar.', true); return; }
+      refreshViews();
+      setStatus(`Fuente SDF "${id}" eliminada.`);
+      this.onToast(`Fuente SDF eliminada: ${id}.`);
+    });
+    scaleInput?.addEventListener('input', () => renderSdfPreview());
+    sampleInput?.addEventListener('input', () => renderSdfPreview());
+    this._renderSdfPreview = renderSdfPreview;
+    renderInfo();
   }
 
   // ---------- Partículas ----------
@@ -1265,7 +1696,7 @@ export class Editor {
     return true;
   }
 
-  applyAtlasImports(records) {
+  applyAtlasImports(records, options = {}) {
     const list = Array.isArray(records)
       ? records.filter((r) => r && typeof r === 'object' && typeof r.imageDataURL === 'string' && typeof r.jsonText === 'string')
       : [];
@@ -1300,7 +1731,7 @@ export class Editor {
       this._refreshImportAtlasUi();
       if (ok) {
         this.game._hudDirty = true;
-        this.onToast(`Atlas externos restaurados al cargar el proyecto: ${ok} hoja${ok === 1 ? '' : 's'}.`);
+        if (!options.silent) this.onToast(`Atlas externos restaurados al cargar el proyecto: ${ok} hoja${ok === 1 ? '' : 's'}.`);
       }
       return { ok, failed };
     });
@@ -1455,6 +1886,7 @@ export class Editor {
         this._refreshImportAtlasUi();
         if (atlasMsg) atlasMsg.textContent = res.message;
         this.onToast(res.message);
+        this.onAtlasEdit?.('Importar hoja');
         this.audio?.ui('click');
       } catch (err) {
         if (atlasMsg) atlasMsg.textContent = `Error: ${err.message}`;
@@ -1888,6 +2320,8 @@ export class Editor {
 
   // ---------- frame ----------
   frame(dt) {
+    const mapActive = this.openState && this.tab === 'mapa';
+    this.mapPhysics?.frame(dt, mapActive);
     if (!this.openState) return;
     if (this.tab === 'rig' || this.tab === 'anim') this.rigLab.update(dt);
     else if (this.tab === 'fisica') this.physicsLab.update(dt);

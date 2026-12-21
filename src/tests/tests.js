@@ -9,10 +9,16 @@ import { Skeleton, createDefaultSkeleton } from '../animation/skeleton.js';
 import { ScriptRuntime } from '../scripting/probon-script.js';
 import { SaveManager } from '../core/save.js';
 import { UISystem } from '../ui/ui.js';
-import { createDefaultShaderGraph, compileShaderGraph } from '../studio/shader-graph.js';
+import { createDefaultShaderGraph, compileShaderGraph, ShaderGraph } from '../studio/shader-graph.js';
 import { validateExternalAtlas } from '../editor/importers.js';
 import { parseAIResponse, AI_ROLES, AIBridge } from '../studio/ai-bridge.js';
 import { EngineCode } from '../studio/engine-code.js';
+import { SDFFont } from '../ui/sdf-font.js';
+import { PixelGallery } from '../studio/pixel-gallery.js';
+import { History } from '../studio/history.js';
+import { VersionStore } from '../studio/versions.js';
+import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
+import { FP } from '../core/fixed.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -249,6 +255,504 @@ export function runTests(engine = null, game = null) {
     if (!out[0]?.ok) return `run_code falló: ${out[0]?.message}`;
     if (!AI_ROLES.programador.commands.includes('run_code')) return 'el rol programador no permite run_code';
     if (!AI_ROLES.programador.commands.includes('write_code')) return 'el rol programador no permite write_code';
+    return true;
+  });
+
+  test('fuentes SDF: tipografía, escalado nítido y glifos ausentes', () => {
+    const font = SDFFont.fromTypeface({ id: 'test_mono', family: 'monospace', baseSize: 24, charset: 'AB 1ñ' });
+    if (!font.hasGlyph('A') || !font.hasGlyph('ñ') || !font.hasGlyph(' ')) return 'faltan glifos en la fuente SDF';
+    if (!(font.atlasWidth > 0 && font.atlasHeight > 0)) return 'atlas SDF vacío';
+    let mid = 0;
+    for (let i = 0; i < font.atlasData.length; i++) if (font.atlasData[i] > 60 && font.atlasData[i] < 200) mid++;
+    if (mid === 0) return 'el atlas SDF no guarda distancias intermedias';
+    const small = font.renderText('AB 1', { size: 10, dpr: 1 });
+    const big = font.renderText('AB 1', { size: 40, dpr: 1 });
+    if (!(big.cssWidth > small.cssWidth * 3)) return 'el texto SDF no escala con el tamaño';
+    const data = big.canvas.getContext('2d').getImageData(0, 0, big.canvas.width, big.canvas.height).data;
+    let ink = 0;
+    for (let i = 3; i < data.length; i += 4) if (data[i] > 200) ink++;
+    if (ink < 30) return 'el texto SDF grande no dibujó tinta';
+    let err = '';
+    try { font.renderText('A€', { size: 12 }); } catch (e) { err = e.message || ''; }
+    if (!err.includes('€') || !err.includes('U+20AC')) return `no validó el glifo ausente: "${err}"`;
+    if (font.missingGlyphs('A€').length !== 1) return 'missingGlyphs incorrecto';
+    const fb = font.renderText('A€', { size: 12, fallback: true });
+    if (!fb.missing || fb.missing[0] !== '€') return 'el modo fallback no reportó el glifo ausente';
+    const back = SDFFont.fromJSON(JSON.parse(JSON.stringify(font.toJSON())));
+    if (back.glyphs.size !== font.glyphs.size || back.atlasData.length !== font.atlasData.length) return 'la fuente SDF no se serializó';
+    if (Math.abs(back.glyphs.get('A').advance - font.glyphs.get('A').advance) > 0.01) return 'las métricas SDF cambiaron al guardar';
+    if (back.renderText('AB', { size: 18, dpr: 1 }).canvas.width < 2) return 'la fuente restaurada no dibuja';
+    return true;
+  });
+
+  test('fuentes SDF: PNG de glifos, nodos label/button y estado del proyecto', () => {
+    const sheet = document.createElement('canvas');
+    sheet.width = 64; sheet.height = 32;
+    const sctx = sheet.getContext('2d');
+    sctx.fillStyle = '#000';
+    sctx.fillRect(0, 0, 64, 32);
+    sctx.fillStyle = '#fff';
+    sctx.fillRect(3, 3, 10, 12);
+    sctx.fillRect(19, 2, 6, 14);
+    sctx.fillRect(22, 6, 6, 6);
+    const png = SDFFont.fromGlyphPNG(sheet, { id: 'png_test', name: 'PNG test', columns: 4, rows: 2, charset: 'AB', cellWidth: 16, cellHeight: 16, advance: 12 });
+    if (png.source !== 'png' || !png.hasGlyph('A') || !png.hasGlyph('B')) return 'no generó la fuente SDF desde PNG';
+    if (png.glyphs.get('A').advance !== 12) return 'no aplicó el avance del PNG';
+    if (png.baseSize !== 16) return `baseSize inesperado del PNG: ${png.baseSize}`;
+    let err = '';
+    try { SDFFont.fromGlyphPNG(sheet, { id: 'png_bad', columns: 4, rows: 2, charset: 'ABZ', cellWidth: 16, cellHeight: 16 }); } catch (e) { err = e.message || ''; }
+    if (!err.includes('Z') || !err.includes('U+005A')) return `no validó la celda vacía del PNG: "${err}"`;
+    const dup = document.createElement('canvas');
+    dup.width = 32; dup.height = 16;
+    const dctx = dup.getContext('2d');
+    dctx.fillStyle = '#fff';
+    dctx.fillRect(2, 2, 10, 12);
+    dctx.fillRect(18, 2, 10, 12);
+    let dupErr = '';
+    try { SDFFont.fromGlyphPNG(dup, { columns: 2, rows: 1, charset: 'AA', cellWidth: 16, cellHeight: 16 }); } catch (e) { dupErr = e.message || ''; }
+    if (!dupErr.includes('duplicado')) return `no rechazó el charset duplicado: "${dupErr}"`;
+    const ui = new UISystem();
+    ui.registerSDFFont('png_test', png);
+    ui.setDefaultSDFFont('png_test');
+    const errors = [];
+    ui.onFontError = (msg) => errors.push(msg);
+    const box = document.createElement('div');
+    const label = ui.mount(box, { type: 'label', text: 'AB', font: true, size: 14, bold: true });
+    if (!label || !label.querySelector('canvas.sdf-text')) return 'el nodo label no usó la fuente SDF';
+    const named = ui.mount(box, { type: 'label', text: 'AB', font: 'png_test', size: 18, scale: 2 });
+    if (!named || !named.querySelector('canvas.sdf-text')) return 'el nodo label con id no usó la fuente SDF';
+    const button = ui.mount(box, { type: 'button', text: 'AB', font: true, accent: true, action: 'x' });
+    if (!button || !button.querySelector('canvas.sdf-text')) return 'el nodo button no usó la fuente SDF';
+    ui.mount(box, { type: 'label', text: 'AB€', font: true, size: 12 });
+    if (!errors.some((m) => m.includes('€') && m.includes('U+20AC'))) return `la UI no reportó el glifo ausente: ${errors.join(' | ')}`;
+    const state = JSON.parse(JSON.stringify(ui.getFontsState()));
+    if (!state.fonts.some((f) => f.id === 'png_test')) return 'el estado SDF no guarda la fuente PNG';
+    const ui2 = new UISystem();
+    const restored = ui2.restoreFontsState(state);
+    if (restored.fonts !== 1 || !ui2.getSDFFont('png_test')) return `no restauró la fuente SDF: ${restored.errors.join(' | ')}`;
+    let bad = '';
+    try { SDFFont.fromJSON({ ...state.fonts[0], atlas: 'AAAA' }); } catch (e) { bad = e.message || ''; }
+    if (!bad.includes('Atlas SDF inválido')) return `no validó el atlas corrupto: "${bad}"`;
+    return true;
+  });
+
+  test('galería pixel: capas con visibilidad y opacidad', () => {
+    const g = new PixelGallery({});
+    if (g.layers.length !== 1 || g.frames.length !== 4 || g.frames[0].cels.length !== 1) return 'estado inicial de galería inesperado';
+    g.addLayer();
+    if (g.layers.length !== 2 || g.frames[0].cels.length !== 2) return 'las capas no se añadieron a los fotogramas';
+    g.selectLayer(1);
+    g.setColor(5);
+    g.paintAt(1, 1);
+    if (g.frames[0].cels[1][1 * g.width + 1] !== 5) return 'el pincel no pintó en la capa activa';
+    if (g.frames[0].cels[0][1 * g.width + 1] === 5) return 'el pincel manchó otra capa';
+    const alphaAt = (x, y, frameIndex = 0) => {
+      const c = document.createElement('canvas');
+      c.width = g.width; c.height = g.height;
+      const ctx = c.getContext('2d');
+      g._drawFrame(ctx, g.frames[frameIndex], { scale: 1 });
+      return ctx.getImageData(0, 0, g.width, g.height).data[(y * g.width + x) * 4 + 3];
+    };
+    if (alphaAt(8, 9) !== 255) return `la capa visible no se dibujó: alpha ${alphaAt(8, 9)}`;
+    g.setLayerVisible(0, false);
+    if (alphaAt(8, 9) !== 0) return `ocultar la capa no la quitó: alpha ${alphaAt(8, 9)}`;
+    g.setLayerVisible(0, true);
+    g.setLayerOpacity(0, 0.5);
+    const half = alphaAt(8, 9);
+    if (half < 120 || half > 140) return `la opacidad al 50% no se aplicó: alpha ${half}`;
+    g.setLayerOpacity(0, 1);
+    g.duplicateLayer(1);
+    if (g.layers.length !== 3 || g.frames[0].cels[2][1 * g.width + 1] !== 5) return 'duplicar capa no copió el contenido';
+    g.selectLayer(2);
+    if (!g.deleteLayer(2) || g.layers.length !== 2) return 'borrar capa falló';
+    if (!g.deleteLayer(1) || g.layers.length !== 1) return 'no se pudo volver a una capa';
+    if (g.deleteLayer(0) !== false || g.layers.length !== 1) return 'debe quedar al menos una capa';
+    if (!g.dataURLFor().startsWith('data:image/png')) return 'dataURLFor no devolvió PNG';
+    return true;
+  });
+
+  test('galería pixel: huesos con pesos, timelines, animación y proyecto', () => {
+    const g = new PixelGallery({});
+    const bone = g.addBone();
+    if (g.bones.length !== 1 || g.currentBone !== 0 || g.tool !== 'weight') return 'el hueso no se añadió con la herramienta Peso';
+    if (bone.x !== 7.5 || bone.y !== 7.5) return `posición de reposo inesperada: ${bone.x},${bone.y}`;
+    g.setWeightValue(100);
+    g.paintAt(8, 9);
+    g.paintAt(9, 9);
+    g.paintAt(10, 9);
+    if (g.bones[0].weights[9 * g.width + 8] !== 1) return 'el peso por píxel no se pintó';
+    g.setWeightValue(50);
+    g.paintAt(10, 9);
+    if (Math.abs(g.bones[0].weights[9 * g.width + 10] - 0.5) > 0.01) return 'el peso al 50% no se aplicó';
+    g.setWeightValue(100);
+    const alphaAt = (x, y) => {
+      const c = document.createElement('canvas');
+      c.width = g.width; c.height = g.height;
+      const ctx = c.getContext('2d');
+      g._drawFrame(ctx, g.frames[g.current], { scale: 1, pose: true, snap: true });
+      return ctx.getImageData(0, 0, g.width, g.height).data[(y * g.width + x) * 4 + 3];
+    };
+    if (alphaAt(8, 9) === 0) return 'el píxel con peso desapareció sin pose';
+    g.setBonePose(0, { dx: 2 });
+    if (!g.frames[0].pose[bone.id] || g.frames[0].pose[bone.id].dx !== 2) return 'la pose del hueso no se guardó en el fotograma';
+    if (alphaAt(8, 9) !== 0) return 'la pose no movió el píxel con peso';
+    if (alphaAt(10, 9) === 0) return 'el píxel no llegó a su destino con la pose';
+    g.resetPose(0);
+    if (g.frames[0].pose[bone.id]) return 'la pose no volvió a reposo';
+    if (alphaAt(8, 9) === 0) return 'el píxel no volvió a su sitio';
+    g.setBonePose(0, { da: 90 });
+    if (alphaAt(6, 8) === 0) return 'la rotación de la pose no movió el píxel';
+    g.resetPose(0);
+    const t2 = g.addTimeline();
+    if (g.timelines.length !== 2 || g.currentTimeline !== 1 || g.frames.length !== 1) return 'el timeline no se creó';
+    if (!g.setTimelineFps(12) || g.timelines[1].fps !== 12) return 'no se ajustaron los FPS del timeline';
+    g.setTool('pencil');
+    g.setColor(7);
+    g.paintAt(2, 2);
+    if (g.timelines[1].frames[0].cels[0][2 * g.width + 2] !== 7) return `no se pintó en el timeline nuevo (${t2.name})`;
+    g.selectTimeline(0);
+    if (g.frames.length !== 4 || g.frames[0].cels[0][2 * g.width + 2] === 7) return 'el timeline original cambió al crear otro';
+    g.addFrame();
+    if (g.frames.length !== 5) return 'no se añadió fotograma';
+    g.duplicateFrame();
+    if (g.frames.length !== 6) return 'no se duplicó el fotograma';
+    g.deleteFrame();
+    if (g.frames.length !== 5) return 'no se borró el fotograma';
+    g.play();
+    if (!g.playing) return 'la vista previa no arrancó';
+    g.frame(0.2);
+    if (g.previewFrame !== 1) return `la animación no avanzó: ${g.previewFrame}`;
+    g.stop();
+    if (g.playing || g.previewFrame !== g.current) return 'detener no volvió al fotograma actual';
+    if (!g.scaledDataURL().startsWith('data:image/png')) return 'scaledDataURL no devolvió PNG';
+    const sheet = g.timelineCanvas(4);
+    if (!sheet || sheet.width !== g.width * 4 * g.frames.length || sheet.height !== g.height * 4) return 'la hoja PNG del timeline tiene tamaño incorrecto';
+    if (!g.timelineDataURL(2).startsWith('data:image/png')) return 'timelineDataURL no devolvió PNG';
+    g.addLayer('Brillo');
+    g.selectLayer(1);
+    g.setLayerOpacity(1, 0.4);
+    g.selectTimeline(1);
+    g.setTool('pencil');
+    g.setColor(9);
+    g.paintAt(3, 3);
+    const json = JSON.parse(JSON.stringify(g.toJSON()));
+    if (json.version !== 2 || !Array.isArray(json.layers) || !Array.isArray(json.bones) || !Array.isArray(json.timelines)) return 'toJSON no guarda capas, huesos y timelines';
+    const g2 = new PixelGallery({});
+    g2.fromJSON(json);
+    if (g2.layers.length !== 2 || g2.layers[1].name !== 'Brillo' || Math.abs(g2.layers[1].opacity - 0.4) > 0.01) return 'las capas no se recuperaron';
+    if (g2.bones.length !== 1 || Math.abs(g2.bones[0].weights[9 * g2.width + 8] - 1) > 0.01 || Math.abs(g2.bones[0].weights[9 * g2.width + 10] - 0.5) > 0.02) return 'los pesos de los huesos no se recuperaron';
+    if (g2.timelines.length !== 2 || g2.timelines[1].fps !== 12 || g2.timelines[1].frames[0].cels[1][3 * g2.width + 3] !== 9) return 'los timelines no se recuperaron';
+    if (g2.currentTimeline !== 1 || g2.currentBone !== 0) return 'la selección del proyecto no se recuperó';
+    const legacy = {
+      width: 16, height: 16, current: 0, palette: g.palette,
+      frames: g.timelines[0].frames.map((f) => Array.from(f.cels[0]).map((v) => (v & 15).toString(16).padStart(2, '0')).join('')),
+    };
+    const g3 = new PixelGallery({});
+    g3.fromJSON(legacy);
+    if (g3.layers.length !== 1 || g3.timelines.length !== 1 || g3.frames.length !== legacy.frames.length) return 'los proyectos v1 no se cargaron';
+    if (g3.frames[0].cels[0][9 * g3.width + 8] !== 14) return 'el dibujo v1 no se recuperó';
+    return true;
+  });
+
+  test('historial global: deshacer, rehacer y saltos en mapa, datos, UI, shader, atlas y galería', () => {
+    const state = { map: 'inicio', data: 0, ui: 'layout', shader: 0, atlas: 0, gallery: 0 };
+    const h = new History({
+      limit: 12,
+      capture: () => JSON.parse(JSON.stringify(state)),
+      apply: (snap) => { Object.assign(state, snap); },
+    });
+    if (!h.seed('Inicio') || h.canUndo() || h.canRedo()) return 'el inicio del historial no quedó sano';
+    state.map = 'pintado';
+    if (!h.record('Mapa: pintar tile', 'mapa')) return 'no registró el cambio de mapa';
+    state.data = 1;
+    if (!h.record('Datos: aplicar JSON', 'datos')) return 'no registró el cambio de datos';
+    state.ui = 'layout2';
+    if (!h.record('UI: aplicar layout', 'ui')) return 'no registró el cambio de UI';
+    state.shader = 2;
+    if (!h.record('Shader Graph · Nodo añadido', 'shader')) return 'no registró el cambio de shader';
+    state.atlas = 3;
+    if (!h.record('Atlas externos: Importar hoja', 'atlas')) return 'no registró el cambio de atlas';
+    state.gallery = 4;
+    if (!h.record('Galería: añadir capa', 'galería')) return 'no registró el cambio de galería';
+    if (h.entries.length !== 7 || h.entries[h.index].domain !== 'galería') return 'historial incompleto';
+    const undo1 = h.undo();
+    if (!undo1 || undo1.domain !== 'galería' || state.gallery !== 0) return 'deshacer no restauró la galería';
+    if (!h.undo() || state.atlas !== 0) return 'deshacer no restauró los atlas';
+    if (!h.undo() || state.shader !== 0) return 'deshacer no restauró el shader';
+    if (!h.undo() || state.ui !== 'layout') return 'deshacer no restauró la UI';
+    if (!h.undo() || state.data !== 0) return 'deshacer no restauró los datos';
+    if (!h.undo() || state.map !== 'inicio') return 'deshacer no restauró el mapa';
+    if (h.canUndo() || !h.canRedo()) return 'el estado de deshacer/rehacer es incorrecto';
+    if (!h.redo() || state.map !== 'pintado') return 'rehacer no reaplicó el mapa';
+    if (!h.redo() || state.data !== 1) return 'rehacer no reaplicó los datos';
+    const jump = h.jump(6);
+    if (!jump || jump.undone || jump.steps !== 4 || state.gallery !== 4 || state.atlas !== 3) return 'saltar pasos no funcionó';
+    if (h.index !== 6 || h.canRedo()) return 'el salto no dejó el índice correcto';
+    if (!h.jump(2) || state.data !== 1 || state.atlas !== 0) return 'volver atrás con salto no restauró el estado';
+    state.data = 9;
+    h.record('Datos: segundo cambio', 'datos');
+    if (h.canRedo() || h.entries.length !== 4) return 'el futuro no se recortó al registrar';
+    return true;
+  });
+
+  test('historial global: coalescencia de gestos, límite y estados sin cambios', () => {
+    const state = { tile: 0 };
+    const h = new History({ limit: 4, capture: () => ({ tile: state.tile }), apply: (s) => { state.tile = s.tile; } });
+    h.seed();
+    if (h.record('Mapa: pintar tile', 'mapa')) return 'registró un cambio inexistente';
+    state.tile = 1;
+    h.record('Mapa: pintar tile', 'mapa', { coalesceKey: 'mapa:paint', withinMs: 5000 });
+    state.tile = 2;
+    h.record('Mapa: pintar tile', 'mapa', { coalesceKey: 'mapa:paint', withinMs: 5000 });
+    if (h.entries.length !== 2) return `el gesto continuo no se fundió (${h.entries.length} pasos)`;
+    if (h.entries[1].snapshot.tile !== 2) return 'la coalescencia no guardó el último estado';
+    if (!h.undo() || state.tile !== 0) return 'deshacer tras coalescencia no volvió al inicio';
+    for (let i = 0; i < 8; i++) {
+      state.tile = 10 + i;
+      h.record(`Paso ${i}`, 'mapa');
+    }
+    if (h.entries.length !== 4) return `límite del historial incorrecto: ${h.entries.length}`;
+    if (h.entries[h.index].snapshot.tile !== 17) return 'el último paso no es el más reciente';
+    if (!h.jump(0) || state.tile !== 14) return 'el límite no conservó los últimos pasos';
+    if (h.canUndo()) return 'el primer paso conservado debería ser el inicio del historial';
+    let value = 1;
+    let nested = 0;
+    const h2 = new History({
+      capture: () => ({ value }),
+      apply: (s) => { value = s.value; if (h2.record('Reentrante', 'test')) nested++; },
+    });
+    h2.seed();
+    value = 5;
+    h2.record('Cambio', 'mapa');
+    value = 6;
+    h2.record('Cambio', 'mapa');
+    if (!h2.undo() || value !== 5) return 'deshacer en el historial anidado falló';
+    if (nested !== 0 || h2.entries.length !== 3) return 'aplicar el historial grabó pasos reentrantes';
+    return true;
+  });
+
+  test('versiones del proyecto: guardar, listar con límite y errores de cuota', () => {
+    const storage = memoryStorage();
+    const vs = new VersionStore({ storage, limit: 3 });
+    if (vs.list().length !== 0) return 'la lista inicial no está vacía';
+    const entries = [];
+    for (let i = 0; i < 4; i++) {
+      entries.unshift({
+        id: `v${i}`, name: `Versión ${i}`, createdAt: i + 1, summary: {}, thumbnail: null,
+        project: { name: `Probon ${i}`, data: { items: {} } },
+      });
+      if (!vs.save(entries)) return `no guardó la versión ${i}: ${vs.lastError}`;
+    }
+    const list = vs.list();
+    if (list.length !== 3) return `límite de versiones incorrecto: ${list.length}`;
+    if (list[0].name !== 'Versión 3' || list[2].name !== 'Versión 1') return 'orden de versiones incorrecto';
+    if (list[0].project.name !== 'Probon 3') return 'el proyecto de la versión no se conservó';
+    if (!vs.clear() || vs.list().length !== 0) return 'limpiar versiones falló';
+    const full = { getItem: () => null, setItem: () => { throw new Error('Cuota superada'); }, removeItem: () => {} };
+    const vs2 = new VersionStore({ storage: full });
+    if (vs2.save([{ id: 'v', project: {} }]) !== null || !/Cuota/.test(vs2.lastError || '')) return 'no informó el error de cuota';
+    return true;
+  });
+
+  test('shader graph y galería pixel: notifican sus cambios al historial global', () => {
+    const sgEvents = [];
+    const sg = new ShaderGraph({ onChange: (label, key) => sgEvents.push([label, key]) });
+    sg.addNode('color');
+    sg.loadTemplate('disolver');
+    if (sgEvents.length !== 2) return `el Shader Graph no notificó sus cambios (${sgEvents.length})`;
+    if (!String(sgEvents[0][0]).includes('Nodo añadido')) return `etiqueta de nodo inesperada: ${sgEvents[0][0]}`;
+    if (!String(sgEvents[1][0]).includes('Plantilla cargada')) return `etiqueta de plantilla inesperada: ${sgEvents[1][0]}`;
+    sg.setState(sg.getState());
+    if (sgEvents.length !== 2) return 'setState no debe notificar como edición';
+    const events = [];
+    const g = new PixelGallery({ onChange: (label, key) => events.push([label, key]) });
+    g.addLayer();
+    g.setColor(5);
+    g.paintAt(1, 1);
+    g.setLayerOpacity(1, 0.5);
+    g.addBone();
+    g.generate('tree');
+    g.addTimeline();
+    g.addFrame();
+    g.setBonePose(0, { dx: 1 });
+    g.resetPose(0);
+    g.clearFrame();
+    g.addFrame();
+    g.duplicateFrame();
+    g.deleteFrame();
+    g.deleteTimeline();
+    g.setTool('pencil');
+    g.setColor(5);
+    g.paintAt(2, 2);
+    g.undoLast();
+    g.redoLast();
+    const labels = events.map((e) => e[0]);
+    const need = [
+      'Galería: añadir capa', 'Galería: pintar píxel', 'Galería: opacidad de capa', 'Galería: añadir hueso',
+      'Galería: plantilla tree', 'Galería: añadir timeline', 'Galería: añadir fotograma', 'Galería: pose de hueso',
+      'Galería: pose a reposo', 'Galería: limpiar fotograma', 'Galería: duplicar fotograma', 'Galería: borrar fotograma',
+      'Galería: borrar timeline', 'Galería: deshacer trazo', 'Galería: rehacer trazo',
+    ];
+    for (const n of need) if (!labels.includes(n)) return `falta notificación: ${n}`;
+    if (!events.some(([l, k]) => l === 'Galería: pintar píxel' && k === 'gallery:paint')) return 'el pincel no usa la clave de coalescencia';
+    const before = events.length;
+    const g2 = new PixelGallery({ onChange: () => events.push(['fromJSON']) });
+    g2.fromJSON(g.toJSON());
+    if (events.length !== before) return 'fromJSON disparó onChange como si fuera una edición';
+    return true;
+  });
+
+  test('mapa: colliders y joints dibujables se normalizan y validan', () => {
+    const empty = normalizeMapPhysics(null);
+    if (empty.version !== 1 || empty.colliders.length !== 0 || empty.joints.length !== 0) return 'normalización vacía incorrecta';
+    const raw = {
+      colliders: [
+        { id: 'col1', shape: 'circle', target: { type: 'building', id: 7, kind: 'campfire', tx: 3, ty: -2, label: 'Hoguera' }, ox: 0.1, oy: -0.2, radius: 2 },
+        { id: 'col1', shape: 'box', target: { type: 'entity', id: 9, kind: 'enemy', tx: 5, ty: 4 }, w: 2, h: 1.5, angle: 0.3 },
+        { shape: 'polygon', target: { type: 'building', id: 1, kind: 'storage', tx: 0, ty: 0 }, points: [[-0.5, -0.5], [0.5, -0.5], [0, 0.5]] },
+        { shape: 'polygon', target: { type: 'entity', id: 2, tx: 1, ty: 1 }, points: [[0, 0], [1, 0]] },
+        { shape: 'triangle', target: { type: 'entity', id: 2, tx: 1, ty: 1 } },
+        { shape: 'circle', target: null },
+        null,
+      ],
+      joints: [
+        { type: 'revolute', a: { type: 'building', id: 1, kind: 'campfire', tx: 3, ty: -2, label: 'Hoguera' }, b: { type: 'entity', id: 9, kind: 'enemy', tx: 5, ty: 4, label: 'Limo' } },
+        { type: 'prismatic', a: { type: 'building', id: 1, kind: 'campfire', tx: 3, ty: -2 }, b: { type: 'entity', id: 9, kind: 'enemy', tx: 5, ty: 4 } },
+        { type: 'distance', a: { type: 'building', id: 1, kind: 'campfire', tx: 3, ty: -2 }, b: { type: 'entity', id: 9, kind: 'enemy', tx: 5, ty: 4 } },
+        { type: 'weld', a: { type: 'building', id: 1, tx: 3, ty: -2 }, b: { type: 'entity', id: 9, tx: 5, ty: 4 } },
+        { type: 'revolute', a: null, b: null },
+      ],
+    };
+    const n = normalizeMapPhysics(raw);
+    if (n.colliders.length !== 3) return `colliders válidos incorrectos: ${n.colliders.length}`;
+    const [c1, c2, c3] = n.colliders;
+    if (c1.id === c2.id) return 'ids duplicados sin resolver';
+    if (c1.shape !== 'circle' || c1.radius !== 2 || c1.ox !== 0.1 || c1.target.label !== 'Hoguera') return 'círculo mal normalizado';
+    if (c2.shape !== 'box' || c2.w !== 2 || c2.h !== 1.5 || Math.abs(c2.angle - 0.3) > 1e-6 || c2.target.label !== 'Entidad') return 'caja mal normalizada';
+    if (c3.shape !== 'polygon' || c3.points.length !== 3 || c3.target.label !== 'Edificio') return 'polígono mal normalizado';
+    if (n.joints.length !== 3) return `joints válidos incorrectos: ${n.joints.length}`;
+    const rj = n.joints[0];
+    if (rj.type !== 'revolute' || rj.minAngle !== -1.2 || rj.maxAngle !== 1.2 || rj.motorSpeed !== 1.4 || rj.anchorX !== 3.5 || rj.anchorY !== -1.5) return 'joint revolute con valores inesperados';
+    const pj = n.joints[1];
+    const dx = pj.b.tx - pj.a.tx, dy = pj.b.ty - pj.a.ty;
+    const len = Math.hypot(dx, dy);
+    if (pj.type !== 'prismatic' || Math.abs(pj.axisX - dx / len) > 0.01 || Math.abs(pj.axisY - dy / len) > 0.01) return 'eje prismático mal normalizado';
+    if (!(pj.maxDistance > pj.minDistance) || pj.startDistance < pj.minDistance || pj.startDistance > pj.maxDistance) return 'límites prismáticos inválidos';
+    const dj = n.joints[2];
+    if (dj.type !== 'distance' || Math.abs(dj.restLength - len) > 0.01 || dj.stiffness !== 28 || dj.impulse !== 5) return 'joint distance con valores inesperados';
+    const again = normalizeMapPhysics(JSON.parse(JSON.stringify(n)));
+    if (JSON.stringify(again) !== JSON.stringify(n)) return 'la normalización no es estable al serializar';
+    return true;
+  });
+
+  test('mapa: colliders y joints se dibujan, prueban su movimiento y se restauran', () => {
+    const buildings = new Map();
+    buildings.set(50, { entityId: 50, kind: 'campfire', tx: 4, ty: 4, opened: 0 });
+    const gameStub = {
+      data: { buildings: { campfire: { name: 'Hoguera' } } },
+      buildings,
+      ecs: {
+        alive: { 60: true },
+        query: () => [60],
+        has: (id, comp) => id === 60 && (comp === 'transform' || comp === 'actor'),
+        component: (name) => name === 'actor' ? { kind: { 60: 2 } } : name === 'transform' ? { x: { 60: Math.round(7.5 * FP) }, y: { 60: Math.round(4.5 * FP) } } : {},
+      },
+    };
+    const engineStub = {
+      canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 400 }) },
+      renderer: {
+        screenToWorld: (sx, sy) => ({ x: sx / 32, y: sy / 32 }),
+        worldToScreen: (wx, wy) => ({ x: wx * 32, y: wy * 32 }),
+      },
+    };
+    const events = [];
+    const mp = new MapPhysics({ overlay: false, engine: engineStub, game: gameStub, onChange: (label) => events.push(label) });
+    const at = (wx, wy) => ({ clientX: wx * 32, clientY: wy * 32 });
+    // Círculo sobre la hoguera (4,4): centro en el puntero y radio por arrastre.
+    mp.setTool('circle');
+    mp.pointerDown(at(4.5, 4.5));
+    mp.pointerMove(at(5.5, 4.5));
+    mp.pointerUp();
+    if (mp.colliders.length !== 1) return `el círculo no se creó: ${mp.colliders.length}`;
+    const circle = mp.colliders[0];
+    if (circle.shape !== 'circle' || Math.abs(circle.radius - 1) > 1e-6 || circle.target.type !== 'building' || circle.target.kind !== 'campfire' || circle.target.tx !== 4 || circle.target.ty !== 4 || circle.target.label !== 'Hoguera') return 'círculo creado con objetivo o radio incorrectos';
+    if (!mp.selected || mp.selected.kind !== 'collider' || mp.selected.id !== circle.id) return 'el collider nuevo no quedó seleccionado';
+    // Caja sobre la hoguera.
+    mp.setTool('box');
+    mp.pointerDown(at(4.2, 4.2));
+    mp.pointerMove(at(5.2, 4.7));
+    mp.pointerUp();
+    if (mp.colliders.length !== 2) return 'la caja no se creó';
+    const box = mp.colliders[1];
+    if (box.shape !== 'box' || Math.abs(box.w - 1) > 1e-6 || Math.abs(box.h - 0.5) > 1e-6 || Math.abs(box.ox - 0.2) > 1e-6 || Math.abs(box.oy + 0.05) > 1e-6) return `caja con geometría inesperada: ${box.w}×${box.h} en ${box.ox},${box.oy}`;
+    // Polígono de tres puntos sobre la hoguera.
+    mp.setTool('polygon');
+    if (mp.closePolygon() !== false) return 'cerró un polígono sin puntos';
+    mp.pointerDown(at(4.0, 4.0));
+    mp.pointerDown(at(5.0, 4.0));
+    mp.pointerDown(at(4.5, 5.0));
+    if (!mp.draft || mp.draft.points.length !== 3) return 'el polígono no acumuló tres puntos';
+    if (!mp.closePolygon() || mp.colliders.length !== 3) return 'el polígono no se cerró';
+    const poly = mp.colliders[2];
+    if (poly.shape !== 'polygon' || poly.points.length !== 3 || Math.abs(poly.points[0][0] + 0.5) > 1e-6) return 'polígono con puntos inesperados';
+    if (!events.includes('Añadir collider circle') || !events.includes('Añadir collider box') || !events.includes('Añadir collider polygon')) return 'faltan notificaciones de colliders';
+    // Joint revolute entre la hoguera (A) y el limo de la entidad 60 (B).
+    mp.setTool('revolute');
+    mp.pointerDown(at(4.5, 4.5));
+    if (!mp.pendingJoint || mp.pendingJoint.type !== 'building') return 'el cuerpo A del joint no se seleccionó';
+    mp.pointerDown(at(7.5, 4.5));
+    if (mp.joints.length !== 1) return 'el joint revolute no se creó';
+    const rj = mp.joints[0];
+    if (rj.type !== 'revolute' || rj.a.type !== 'building' || rj.b.kind !== 'enemy' || rj.b.label !== 'Limo' || rj.anchorX !== 4.5 || rj.anchorY !== 4.5) return 'joint revolute con cuerpos o anclaje incorrectos';
+    // Prismático y distancia con otros cuerpos.
+    const a = rj.a;
+    const b2 = { type: 'entity', id: 0, kind: 'resource', tx: 7, ty: 5, label: 'Recurso' };
+    const b3 = { type: 'entity', id: 0, kind: 'entity', tx: 7, ty: 6, label: 'Entidad' };
+    const pj = mp._createJoint('prismatic', a, b2);
+    const dj = mp._createJoint('distance', a, b3);
+    if (!pj || !dj || mp.joints.length !== 3) return 'no se crearon los joints prismático y distance';
+    if (Math.abs(pj.axisX - Math.cos(Math.atan2(1, 3))) > 0.01 || pj.maxDistance <= pj.minDistance) return 'joint prismático con eje o límites incorrectos';
+    const distAB = Math.hypot(7.5 - 4.5, 6.5 - 4.5);
+    if (Math.abs(dj.restLength - distAB) > 0.01) return 'joint distance con longitud de reposo incorrecta';
+    if (!events.includes('Añadir joint revolute') || !events.includes('Añadir joint prismatic') || !events.includes('Añadir joint distance')) return 'faltan notificaciones de joints';
+    // Probar movimiento: los cuerpos simulados se mueven y vuelven a su sitio al detener.
+    if (!mp.startTest() || !mp.testing || mp.testJoints.length !== 3) return 'la prueba de movimiento no arrancó';
+    for (let i = 0; i < 3; i++) mp.frame(0.1, true);
+    if (mp.testPoses.size !== 3) return 'la prueba no creó las poses simuladas';
+    const poseR = mp.testPoses.get('entity:enemy:7,4');
+    if (!poseR || Math.abs(poseR.x - 7.5) + Math.abs(poseR.y - 4.5) < 0.1) return 'el joint revolute no movió el cuerpo B';
+    const poseP = mp.testPoses.get('entity:resource:7,5');
+    if (!poseP || Math.abs(poseP.x - 7.5) + Math.abs(poseP.y - 5.5) < 0.1) return 'el joint prismático no movió el cuerpo B';
+    const poseD = mp.testPoses.get('entity:entity:7,6');
+    if (!poseD || Math.abs(poseD.x - 7.5) + Math.abs(poseD.y - 6.5) < 0.1) return 'el joint distance no movió el cuerpo B';
+    const t0 = mp.testJoints[0];
+    const angleBefore = t0.body.angle;
+    mp.setMotor(-1);
+    mp.frame(0.1, true);
+    if (!(t0.body.angle < angleBefore - 0.05)) return `el motor − no giró el revolute: ${angleBefore} → ${t0.body.angle}`;
+    mp.setMotor(0);
+    const angleStopped = t0.body.angle;
+    mp.frame(0.1, true);
+    if (Math.abs(t0.body.angle - angleStopped) > 1e-6) return 'Parar no detuvo el motor del revolute';
+    mp.toggleTest();
+    if (mp.testing || mp.testJoints.length !== 0 || mp.testPoses.size !== 0) return 'detener la prueba no limpió la simulación';
+    // El estado se guarda y se restaura igual (proyecto).
+    const state = mp.getState();
+    if (state.colliders.length !== 3 || state.joints.length !== 3) return 'getState no devolvió las definiciones';
+    const mp2 = new MapPhysics({ overlay: false });
+    mp2.setState(JSON.parse(JSON.stringify(state)));
+    if (JSON.stringify(mp2.getState()) !== JSON.stringify(state)) return 'setState no restauró las definiciones';
+    // Seleccionar, borrar y limpiar.
+    mp.setTool('select');
+    mp.pointerDown(at(4.5, 4.5));
+    if (!mp.selected || mp.selected.kind !== 'collider' || mp.selected.id !== circle.id) return 'la selección no eligió el círculo';
+    mp.setTool('erase');
+    mp.pointerDown(at(4.5, 4.5));
+    if (mp.colliders.length !== 2 || !events.includes('Borrar collider')) return 'borrar collider falló';
+    mp.setShow(false);
+    if (mp.show !== false) return 'ocultar overlay falló';
+    mp.onTabHidden();
+    if (!mp.clear() || mp.colliders.length !== 0 || mp.joints.length !== 0) return 'limpiar colliders y joints falló';
     return true;
   });
 

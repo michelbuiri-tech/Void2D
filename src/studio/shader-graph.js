@@ -773,6 +773,7 @@ export class ShaderGraph {
     this.onToast = options.onToast || (() => {});
     this.onSave = options.onSave || null;
     this.onBack = options.onBack || null;
+    this.onChange = options.onChange || null;
     this.root = null;
     this.nodesEl = null;
     this.wiresEl = null;
@@ -914,6 +915,9 @@ export class ShaderGraph {
       this.graph.name = String(this.nameInput.value || 'Shader 2D').slice(0, 48);
       this.updateStats();
     });
+    this.nameInput?.addEventListener('change', () => {
+      this.onChange?.('Shader Graph · renombrar', 'shader:name');
+    });
     this.searchInput?.addEventListener('input', () => this.renderPalette());
     root.querySelector('#shaderZoomIn')?.addEventListener('click', () => {
       this._zoomAtStageCenter(1.2);
@@ -984,6 +988,7 @@ export class ShaderGraph {
       const row = t.closest('.shader-uniform');
       const valueEl = row?.querySelector('[data-uniform-value]');
       if (valueEl) valueEl.textContent = param.kind === 'toggle' ? (value ? 'on' : 'off') : param.kind === 'color' ? value : formatNumber(value);
+      this.onChange?.(`Shader Graph · ${def.title} · ${param.label}`, `shader:uniform:${node.id}:${key}`);
     });
   }
 
@@ -992,6 +997,7 @@ export class ShaderGraph {
     this.recompile();
     this.updateStats();
     if (toastMessage) this.onToast(toastMessage);
+    this.onChange?.(`Shader Graph · ${toastMessage || 'cambio en el grafo'}`);
   }
 
   open() {
@@ -1205,6 +1211,7 @@ export class ShaderGraph {
       window.removeEventListener('pointerup', up);
       window.removeEventListener('pointercancel', up);
       this._cancelDrag = null;
+      if (moved) this.onChange?.(`Shader Graph · mover ${node.title}`, `shader:move:${node.id}`);
     };
     this._cancelDrag = up;
     window.addEventListener('pointermove', move);

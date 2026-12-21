@@ -1,5 +1,9 @@
 // UI declarativa del motor: layouts, temas, anclajes con desplazamiento,
-// nodos de imagen con 9-slice, accesibilidad y foco.
+// nodos de imagen con 9-slice, fuentes SDF, accesibilidad y foco.
+import {
+  SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY, missingGlyphMessage,
+} from './sdf-font.js';
+
 export const THEMES = {
   bosque: { forest: '#43c08f', deep: '#0f6047', panel: '#081813', ink: '#e9f5ee' },
   ambar: { forest: '#f0b758', deep: '#8b5d22', panel: '#1b1307', ink: '#fff1d6' },
@@ -31,6 +35,297 @@ export class UISystem {
     this.theme = 'bosque';
     this.mounted = new Map();
     this.nineCache = new Map();
+    this.sdfFonts = new Map();
+    this.sdfDefault = '';
+    this.sdfRevision = 0;
+    this.sdfTexts = new Map();
+    this.fontErrors = [];
+    this.onFontError = null;
+    this._fontAutoTried = false;
+    this._lastFontErrorText = '';
+    this._lastFontErrorAt = 0;
+  }
+
+  // ---------- Fuentes SDF ----------
+  getDpr() {
+    if (typeof window === 'undefined') return 1;
+    const n = Number(window.devicePixelRatio);
+    return Number.isFinite(n) ? Math.max(1, Math.min(4, n)) : 1;
+  }
+
+  _fontError(err) {
+    const message = err && err.message ? err.message : String(err);
+    const now = Date.now();
+    const duplicate = message === this._lastFontErrorText && now - this._lastFontErrorAt < 1500;
+    this._lastFontErrorText = message;
+    this._lastFontErrorAt = now;
+    if (duplicate) return message;
+    this.fontErrors.push({ time: now, message });
+    if (this.fontErrors.length > 30) this.fontErrors.shift();
+    if (typeof console !== 'undefined') console.warn('Fuente SDF:', message);
+    if (this.onFontError) {
+      try { this.onFontError(message); } catch (e) { /* ignorar */ }
+    }
+    return message;
+  }
+
+  _ensureAutoFont() {
+    if (this.sdfFonts.has('probon') || this._fontAutoTried) return;
+    this._fontAutoTried = true;
+    try {
+      const font = SDFFont.fromTypeface({
+        id: 'probon', name: 'Probon SDF', family: DEFAULT_SDF_FAMILY,
+        baseSize: 32, spread: 6, charset: DEFAULT_SDF_CHARSET,
+      });
+      font.auto = true;
+      this.sdfFonts.set('probon', font);
+      if (!this.sdfDefault) this.sdfDefault = 'probon';
+      this.sdfRevision++;
+    } catch (err) {
+      this._fontError(err);
+    }
+  }
+
+  ensureDefaultSdfFont() {
+    this._ensureAutoFont();
+    return this.getSDFFont();
+  }
+
+  registerSDFFont(id, font, options = {}) {
+    if (!font || typeof font.renderText !== 'function') return null;
+    const key = String(id || font.id || 'probon') || 'probon';
+    font.id = key;
+    font.name = String(font.name || key);
+    font.auto = !!options.auto;
+    this.sdfFonts.set(key, font);
+    if (!this.sdfDefault || !this.sdfFonts.has(this.sdfDefault)) this.sdfDefault = key;
+    this.sdfRevision++;
+    this.refreshSdfText();
+    return font;
+  }
+
+  getSDFFont(id = null) {
+    const explicit = id !== null && id !== undefined && id !== true && id !== '' && id !== 'default';
+    if (explicit) {
+      const key = String(id);
+      if (!this.sdfFonts.has(key) && key === 'probon') this._ensureAutoFont();
+      return this.sdfFonts.get(key) || null;
+    }
+    if (!this.sdfDefault || (this.sdfDefault === 'probon' && !this.sdfFonts.has('probon'))) this._ensureAutoFont();
+    return this.sdfFonts.get(this.sdfDefault) || null;
+  }
+
+  setDefaultSDFFont(id) {
+    const key = String(id ?? '');
+    if (!this.sdfFonts.has(key)) return false;
+    this.sdfDefault = key;
+    this.sdfRevision++;
+    this.refreshSdfText();
+    return true;
+  }
+
+  removeSDFFont(id) {
+    const key = String(id ?? '');
+    if (!this.sdfFonts.has(key)) return false;
+    this.sdfFonts.delete(key);
+    if (this.sdfDefault === key) this.sdfDefault = this.sdfFonts.keys().next().value || '';
+    this.sdfRevision++;
+    this.refreshSdfText();
+    return true;
+  }
+
+  listSDFFonts() {
+    return [...this.sdfFonts.entries()].map(([id, f]) => ({
+      id, name: f.name || id, source: f.source, glyphs: f.glyphs.size,
+      atlasWidth: f.atlasWidth, atlasHeight: f.atlasHeight, baseSize: f.baseSize,
+      active: id === this.sdfDefault,
+    }));
+  }
+
+  getFontsState() {
+    const fonts = [];
+    for (const [id, font] of this.sdfFonts) {
+      if (font.auto) continue;
+      try {
+        const state = font.toJSON();
+        state.id = id;
+        state.name = font.name || id;
+        fonts.push(state);
+      } catch (err) { this._fontError(err); }
+    }
+    return { version: 1, default: this.sdfDefault, fonts };
+  }
+
+  restoreFontsState(state) {
+    this.sdfFonts.clear();
+    this.sdfDefault = '';
+    this._fontAutoTried = false;
+    this.sdfRevision++;
+    const errors = [];
+    if (state && typeof state === 'object') {
+      const list = Array.isArray(state.fonts) ? state.fonts : [];
+      for (const item of list) {
+        try {
+          const font = SDFFont.fromJSON(item);
+          const id = String(item.id || font.id);
+          font.id = id;
+          font.auto = false;
+          this.sdfFonts.set(id, font);
+        } catch (err) {
+          errors.push(this._fontError(err));
+        }
+      }
+      const def = String(state.default || '');
+      if (def && this.sdfFonts.has(def)) this.sdfDefault = def;
+      else if (def === 'probon' && !this.sdfFonts.has('probon')) {
+        this.sdfDefault = '';
+        this._fontAutoTried = false;
+        this._ensureAutoFont();
+      } else this.sdfDefault = this.sdfFonts.keys().next().value || '';
+    }
+    this.sdfRevision++;
+    this.refreshSdfText();
+    return { ok: errors.length === 0, fonts: this.sdfFonts.size, default: this.sdfDefault, errors };
+  }
+
+  resolveUiColor(value, fallback = '#e9f5ee') {
+    let s = String(value ?? '').trim();
+    if (!s) return fallback;
+    const m = s.match(/^var\(\s*(--[\w-]+)\s*(?:,([^)]+))?\)$/);
+    if (m) {
+      let v = '';
+      try { v = getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim(); } catch (err) { v = ''; }
+      s = v || String(m[2] || '').trim() || fallback;
+    }
+    return s;
+  }
+
+  _resolveSdfFont(fontId) {
+    if (fontId) {
+      const font = this.sdfFonts.get(fontId);
+      if (font) return font;
+      this._fontError(new SDFFontError(`Fuente SDF "${fontId}" no registrada · elige una fuente en Editor → UI o usa "font": true.`));
+    }
+    return this.getSDFFont();
+  }
+
+  _sdfKey(text, opts) {
+    return [this.sdfRevision, this.getDpr(), opts.fontId || '', text, Number(opts.size) || 0, Number(opts.scale) || 1, Number(opts.maxWidth) || 0, opts.color || '', opts.bold ? 1 : 0, opts.className || ''].join('|');
+  }
+
+  // Envuelve el texto en líneas que caben en `maxWidth` px CSS usando las métricas SDF.
+  _wrapSdfText(font, text, sizePx, maxWidth) {
+    const limit = Math.max(8, (Number(maxWidth) || 0) * font.baseSize / Math.max(1, sizePx));
+    const spaceAdv = font.glyphs.get(' ')?.advance ?? font.baseSize * 0.33;
+    const advanceOf = (ch) => font.glyphs.get(ch)?.advance ?? font.baseSize * 0.5;
+    const wordWidth = (word) => { let w = 0; for (const ch of word) w += advanceOf(ch); return w; };
+    const out = [];
+    for (const rawLine of String(text ?? '').split('\n')) {
+      let cur = '';
+      let curW = 0;
+      for (const word of rawLine.split(' ')) {
+        const w = wordWidth(word);
+        const add = cur ? spaceAdv + w : w;
+        if (cur && curW + add > limit) {
+          out.push(cur);
+          cur = word;
+          curW = w;
+        } else {
+          cur = cur ? `${cur} ${word}` : word;
+          curW += add;
+        }
+      }
+      out.push(cur);
+    }
+    return out.join('\n');
+  }
+
+  _renderSdf(el, text, opts) {
+    const font = this._resolveSdfFont(opts.fontId || '');
+    if (!font) return false;
+    const dpr = this.getDpr();
+    const size = Math.max(4, Math.min(256, Number(opts.size) || 12));
+    const scale = Math.max(0.25, Math.min(8, Number(opts.scale) || 1));
+    const color = this.resolveUiColor(opts.color || 'var(--ink)');
+    const key = this._sdfKey(text, opts);
+    if (el.__sdfKey === key && el.firstElementChild && el.firstElementChild.classList.contains('sdf-text')) {
+      this.sdfTexts.set(el, { text, options: opts });
+      return true;
+    }
+    let rendered;
+    try {
+      const source = Number(opts.maxWidth) > 0 ? this._wrapSdfText(font, text, size * scale, opts.maxWidth) : text;
+      rendered = font.renderText(source, { size: size * scale, dpr, color, bold: !!opts.bold, fallback: true });
+    } catch (err) {
+      this._fontError(err);
+      return false;
+    }
+    let missingMsg = '';
+    if (rendered.missing && rendered.missing.length) {
+      missingMsg = missingGlyphMessage(font, rendered.missing);
+      this._fontError(new SDFFontError(missingMsg, { missing: rendered.missing }));
+    }
+    el.__sdfKey = key;
+    el.textContent = '';
+    const canvas = rendered.canvas;
+    canvas.className = `sdf-text${opts.className ? ' ' + opts.className : ''}`;
+    canvas.style.display = 'block';
+    canvas.style.width = `${Math.round(rendered.cssWidth * 100) / 100}px`;
+    canvas.style.height = `${Math.round(rendered.cssHeight * 100) / 100}px`;
+    canvas.style.imageRendering = 'auto';
+    canvas.style.pointerEvents = 'none';
+    canvas.style.maxWidth = 'none';
+    canvas.style.flex = '0 0 auto';
+    const sr = document.createElement('span');
+    sr.className = 'sr-only';
+    sr.textContent = text;
+    el.classList.add('sdf-host');
+    el.append(canvas, sr);
+    if (!el.getAttribute('aria-label')) el.setAttribute('aria-label', text);
+    if (missingMsg) {
+      el.dataset.sdfMissing = rendered.missing.join('');
+      el.title = missingMsg;
+    } else if (el.dataset.sdfMissing) {
+      delete el.dataset.sdfMissing;
+    }
+    this.sdfTexts.set(el, { text, options: opts });
+    return true;
+  }
+
+  // Sustituye el texto de un elemento por un canvas SDF nítido (con texto
+  // accesible oculto). Si no hay fuente SDF, deja el texto normal.
+  setSdfText(el, text, options = {}) {
+    if (!el) return false;
+    const value = String(text ?? '');
+    const rec = {
+      text: value,
+      options: {
+        size: options.size,
+        scale: options.scale,
+        maxWidth: options.maxWidth,
+        color: options.color || '',
+        bold: !!options.bold,
+        fontId: options.font === undefined || options.font === null || options.font === true || options.font === '' || options.font === 'default' ? '' : String(options.font),
+        className: options.className || '',
+      },
+    };
+    const ok = this._renderSdf(el, rec.text, rec.options);
+    if (!ok) {
+      delete el.__sdfKey;
+      el.classList.remove('sdf-host');
+      el.textContent = value;
+      this.sdfTexts.delete(el);
+    }
+    return ok;
+  }
+
+  refreshSdfText() {
+    let count = 0;
+    for (const [el, rec] of [...this.sdfTexts]) {
+      if (!el || !el.isConnected) { this.sdfTexts.delete(el); continue; }
+      if (this._renderSdf(el, rec.text, rec.options)) count++;
+    }
+    return count;
   }
 
   applyTheme(name) {
@@ -240,17 +535,45 @@ export class UISystem {
     }
     if (type === 'label') {
       const el = document.createElement('span');
-      el.textContent = node.text ?? '';
+      const text = node.text ?? '';
+      const useSdf = node.font !== undefined && node.font !== false && node.font !== null && node.font !== '';
+      if (useSdf) {
+        this.setSdfText(el, text, {
+          font: node.font === true || node.font === 'default' ? undefined : String(node.font),
+          size: node.size || 11,
+          scale: node.scale ?? 1,
+          maxWidth: node.maxWidth,
+          color: node.color || (node.dim ? 'var(--muted)' : 'var(--ink)'),
+          bold: !!node.bold,
+          className: 'sdf-label',
+        });
+      } else {
+        el.textContent = text;
+      }
       el.style.fontSize = `${node.size || 11}px`;
-      el.style.color = node.dim ? 'var(--muted)' : 'var(--ink)';
+      el.style.color = node.color || (node.dim ? 'var(--muted)' : 'var(--ink)');
       if (node.bold) el.style.fontWeight = '700';
+      if (node.lineHeight) el.style.lineHeight = String(node.lineHeight);
       return el;
     }
     if (type === 'button') {
       const el = document.createElement('button');
       el.type = 'button';
       el.className = `btn ${node.accent ? 'accent' : 'ghost'}`;
-      el.textContent = node.text ?? 'Botón';
+      const text = node.text ?? 'Botón';
+      const useSdf = node.font !== undefined && node.font !== false && node.font !== null && node.font !== '';
+      if (useSdf) {
+        this.setSdfText(el, text, {
+          font: node.font === true || node.font === 'default' ? undefined : String(node.font),
+          size: node.size || 11,
+          scale: node.scale ?? 1,
+          color: node.color || (node.accent ? '#041b13' : 'var(--ink)'),
+          bold: !!node.bold,
+          className: 'sdf-btn',
+        });
+      } else {
+        el.textContent = text;
+      }
       el.dataset.focusable = '';
       if (node.action) {
         const fn = actions[node.action];

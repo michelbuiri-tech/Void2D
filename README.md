@@ -31,10 +31,11 @@ El botón **Studio** de la barra superior abre **Probon Studio** a pantalla comp
 - **Centro · Viewport**: el juego sigue renderizando detrás mientras editas; la simulación no se pausa y el jugador queda protegido en modo Studio.
 - **Derecha · IA**: copiloto local vinculado al grafo y al runtime, más el **Puente de IA externa** para FreeMilk, FreeBuff u otra IA y el editor **Código del motor** (ProbonScript que se ejecuta dentro del motor). El copiloto local ejecuta órdenes como «pon tormenta», «haz de noche», «crea un colono», «añade 20 madera», «pinta un árbol», «añade un nodo Audio», «conecta IA con Colonos», «calidad media», «optimiza 60 FPS» o «guarda» al instante. El puente externo elige rol, genera un prompt con el estado del motor (incluido tu código) y ejecuta las órdenes JSON que devuelva la IA, también `run_code` para lanzar código dentro del motor.
 - **Derecha · Inspector**: propiedades y acciones en vivo del nodo seleccionado; desde ahí se controla cámara, calidad, audio, IA, guardado y colonos.
-- **Derecha · Galería**: editor pixel art integrado con rejilla 16×16, lápiz, borrador, balde, gotero, espejo, paleta, plantillas (limo, árbol, espada, casa, personaje, corazón, flor, estrella, hongo), fotogramas, deshacer/rehacer, exportar PNG y guardar en el proyecto.
+- **Derecha · Galería**: editor pixel art integrado con rejilla 16×16, lápiz, borrador, balde, gotero, espejo, paleta, plantillas (limo, árbol, espada, casa, personaje, corazón, flor, estrella, hongo), fotogramas, deshacer/rehacer, **capas** con visibilidad y opacidad, **huesos** con pesos por píxel y pose por fotograma, **varios timelines** por sprite con FPS, **vista previa** de la animación, exportación PNG del fotograma y de la hoja del timeline y guardado en el proyecto.
+- **Derecha · Versiones**: **historial global** con deshacer y rehacer (botones **Deshacer** / **Rehacer** en la barra superior, `Ctrl/Cmd+Z` y `Ctrl/Cmd+Shift+Z` o `Ctrl+Y`, o pulsando cualquier paso de la lista) que registra los cambios de **mapa**, **datos**, **UI**, **Shader Graph**, **atlas externos** y **galería**; los gestos continuos (arrastrar el pincel, pintar píxeles, mover sliders o nodos) se funden en un solo paso. Incluye **versiones visuales del proyecto**: cada versión guarda miniatura, fecha, resumen (tiles/objetos del mapa, ítems/recetas, layout UI, nodos del shader, hojas de atlas y capas/huesos/timelines/fotogramas de la galería) y una copia completa; se pueden previsualizar sin tocar el proyecto, renombrar al crearlas y restaurar. Las versiones viven en su propia clave local (`probon.project.versions`), separadas de la partida y del proyecto guardado: al restaurar se crea antes una copia automática «Antes de restaurar» y el guardado actual no cambia hasta pulsar **Guardar**.
 - **Derecha · Errores**: localizador de errores con captura de ventana, promesas, motor y mods; muestra archivo/línea, pila, pista de corrección, autocomprobación de ECS/atlas/transforms/chunks/guardado y autocorrección de entidades con frames o transforms inválidos.
 - **Derecha · Optimizador**: analiza FPS, frame medio/p95, draw calls, memoria, luces, partículas, chunks y sprites; aplica calidad, presupuesto de luces, radio de chunks y partículas para mantener 60 FPS; el modo automático baja la calidad cuando el frame supera el presupuesto y la vuelve a subir cuando hay margen estable.
-- **Arriba**: **Guardar** guarda partida + proyecto (datos, UI 9-slice, HUD, shader graph 2D, atlas externos PNG, mods, grafo, galería pixel); **Exportar** descarga un archivo `.probon`; **Cargar** recupera el proyecto de este dispositivo, incluidos los atlas externos reimportados; **Importar** lee un `.probon`; **Shader 2D** abre el editor de materiales canvas_item por nodos; **Herramientas** abre el editor clásico (Mapa, Datos, Rig, Animación, UI, Partículas, Física, Script/Mods, Importar, Consola, Perfil, Inspector); **Jugar** vuelve al juego.
+- **Arriba**: **Guardar** guarda partida + proyecto (datos, UI 9-slice, fuentes SDF, HUD, shader graph 2D, atlas externos PNG, mods, grafo, galería pixel); **Exportar** descarga un archivo `.probon`; **Cargar** recupera el proyecto de este dispositivo, incluidos los atlas externos reimportados; **Importar** lee un `.probon`; **Shader 2D** abre el editor de materiales canvas_item por nodos; **Herramientas** abre el editor clásico (Mapa, Datos, Rig, Animación, UI, Partículas, Física, Script/Mods, Importar, Consola, Perfil, Inspector); **Jugar** vuelve al juego.
 - **Abajo**: consola del Studio con acciones de IA, optimizador, guardado y errores.
 
 ### Shader Graph 2D
@@ -61,13 +62,11 @@ En la pestaña **IA** del Studio, debajo del copiloto local, está el **Puente d
 
 ### Qué más le falta al 2D y siguientes pasos
 
-Ya están cubiertos nodos, IA, píxel, optimización, diagnóstico, guardado, chunks, luces, shaders, partículas, física, esqueleto, UI 9-slice arrastrable, Shader Graph 2D, reimportación de PNG/atlas externos y terrenos Wang de dos bordes. Lo que añadiría en la siguiente iteración, siempre pensando en 2D:
+Ya están cubiertos nodos, IA, píxel, optimización, diagnóstico, guardado, chunks, luces, shaders, partículas, física, esqueleto, UI 9-slice arrastrable con fuentes SDF, Shader Graph 2D, reimportación de PNG/atlas externos, terrenos Wang de dos bordes, historial global con deshacer/rehacer, versiones visuales del proyecto y colliders/joints dibujables en el mapa con prueba de movimiento. Lo que añadiría en la siguiente iteración, siempre pensando en 2D:
 
-1. **Fuentes SDF** y arrastre libre del resto de nodos, además de imágenes externas en el HUD.
-2. **Editor de sprites con capas, huesos y timelines múltiples** y un **sprite sheet slicer**; la galería es de un fotograma por celda.
-3. **Editor de física con joints dibujables** dentro del mapa y **colliders visuales** en el viewport, no solo en el laboratorio.
-4. **Undo/redo global del proyecto** y **control de versiones visual** de escenas/prefabs, no solo el guardado `.probon`.
-5. **Exportación nativa real** (Tauri/Capacitor) y perfiles de render por móvil; ahora se ofrece PWA + servidor Node.
+1. Arrastre libre del resto de nodos, además de imágenes externas en el HUD.
+2. **Sprite sheet slicer** para dividir hojas de sprites externas en fotogramas; la galería ya incluye capas, huesos con pesos y varios timelines por sprite.
+3. **Exportación nativa real** (Tauri/Capacitor) y perfiles de render por móvil; ahora se ofrece PWA + servidor Node.
 
 ## Qué incluye
 
@@ -98,13 +97,16 @@ Ya están cubiertos nodos, IA, píxel, optimización, diagnóstico, guardado, ch
 - Minimapa, hotbar, diario, colonia, vida/energía/hambre, subtítulos y telemetría.
 
 ### Editor visual (`Editor`)
-- **Mapa**: pincel de tiles 1×1/3×3/5×5, autotiling por 8 vecinos con 47 variantes y reglas editables por grupo (pradera, bosque, sendero, agua y muro), **Wang de dos bordes** con dos terrenos elegibles, 16 piezas de transición por vecinos N/E/S/W (lados, esquinas y bordes orgánicos), vista previa de las 16 piezas, pinceles rápidos para base/borde y reglas Wang guardadas/restauradas en el proyecto `.probon`; el render resuelve la variante Wang por vecinos en tiempo real y cae al autotiling de 8 vecinos cuando no hay borde. Vista previa de bordes/esquinas, colocación de edificios, borrado de objetos, snapping de 1 tile y cursor gizmo con validez.
+- **Mapa**: pincel de tiles 1×1/3×3/5×5, autotiling por 8 vecinos con 47 variantes y reglas editables por grupo (pradera, bosque, sendero, agua y muro), **Wang de dos bordes** con dos terrenos elegibles, 16 piezas de transición por vecinos N/E/S/W (lados, esquinas y bordes orgánicos), vista previa de las 16 piezas, pinceles rápidos para base/borde y reglas Wang guardadas/restauradas en el proyecto `.probon`; el render resuelve la variante Wang por vecinos en tiempo real y cae al autotiling de 8 vecinos cuando no hay borde. Vista previa de bordes/esquinas, colocación de edificios, borrado de objetos, snapping de 1 tile y cursor gizmo con validez. Añade **colliders y joints dibujables** (`src/editor/map-physics.js`): colliders de círculo, caja y polígono y joints revolute, prismático y distancia dibujados sobre entidades y edificios; se superponen en el viewport con un canvas 2D, se seleccionan, borran y **prueban con movimiento** (motor ±, parar y vaivén automático con los joints del laboratorio) y se guardan/restauran en el proyecto `.probon` (`mapPhysics`) y en el historial. El botón **Ver viewport** reduce el panel del editor a una hoja inferior para dibujar sobre el mapa en móvil.
 - **Datos**: editor JSON validado de ítems, recetas, edificios, enemigos y biomas, con aplicación en runtime.
 - **Rig**: huesos, jerarquía, longitud/rotación con arrastre, rest pose, pintado de pesos por vértice con mapa de calor y auto-pesos.
 - **Animación**: timeline con fotogramas, curvas Bézier/Hermite por canal, eventos, onion skin, clips, poses guardadas y biblioteca.
 - **Rigging esquelético** (`src/animation/skeleton.js`): FK, IK TwoBone, CCDIK y FABRIK, slots/attachments, mallas con pesos, skinning CPU, importación/exportación JSON propia, Spine y DragonBones.
-- **UI**: pestaña con nodos de imagen 9-slice, ancla, ancho/alto, offsets y cuatro márgenes editables; tema global; vista previa donde el panel se arrastra para colocarlo; el layout se guarda en el proyecto y se puede aplicar al diario o al crafteo.
-- **UI declarativa** (`src/ui/ui.js`): layouts JSON, nodos de imagen con 9-slice y márgenes editables, anclajes con desplazamiento, temas globales (bosque, ámbar, océano, contraste), botones con acciones y aplicación del mismo panel 9-slice al HUD del diario o del crafteo.
+- **UI**: pestaña con nodos de imagen 9-slice, ancla, ancho/alto, offsets y cuatro márgenes editables; tema global; **fuentes SDF** (generación desde tipografía o PNG de glifos, vista previa a escala, fuente activa, errores de glifos ausentes); vista previa donde el panel se arrastra para colocarlo; el layout se guarda en el proyecto y se puede aplicar al diario o al crafteo.
+- **UI declarativa** (`src/ui/ui.js`): layouts JSON, nodos de imagen con 9-slice y márgenes editables, anclajes con desplazamiento, temas globales (bosque, ámbar, océano, contraste), nodos `label` y `button` con texto nítido por fuente SDF y aplicación del mismo panel 9-slice al HUD del diario o del crafteo.
+- **Fuentes SDF** (`src/ui/sdf-font.js`): genera un atlas de distancias firmadas (8 bits) desde una tipografía del sistema o desde un PNG de glifos en rejilla (columnas × filas + charset), con métricas de avance, línea base, línea y nitidez; rasteriza texto a cualquier tamaño por interpolación bilineal del campo de distancias y `smoothstep`, sin pixelarse, en el HUD (valores vitales y estado), la hotbar (teclas y contadores), los paneles del diario/crafteo y los nodos `label`/`button` con `"font": true` o `"font": "id"` (los `label` admiten `"maxWidth"` para envolver líneas); valida glifos ausentes con errores que indican carácter y código Unicode; guarda el atlas y sus métricas en el proyecto `.probon` (`sdfFonts`) y en el estado de la UI.
+- **Galería pixel con capas, huesos y timelines** (`src/studio/pixel-gallery.js`): capas por sprite con visibilidad y opacidad; huesos con posición, ángulo, largo y pesos pintados por píxel (herramienta Peso); pose por fotograma (desplazamiento y rotación) que deforma los píxeles según sus pesos; varios timelines por sprite con FPS propios; vista previa animada; exportación PNG del fotograma actual y de la hoja del timeline; guardado/restauración de capas, huesos, pesos y clips en el proyecto `.probon` (compatible con proyectos anteriores de un solo fotograma por capa).
+- **Historial global y versiones visuales** (`src/studio/history.js`, `src/studio/versions.js`, `src/studio/studio.js`): el historial guarda estados de mapa (tiles, reglas de autotiling/Wang, edificios, recursos retirados y colliders/joints dibujables), datos, UI (layout, paneles HUD y tema), Shader Graph, atlas externos y galería, con etiquetas por dominio, deshacer, rehacer y salto a cualquier paso; los gestos continuos se funden en un solo paso. Las versiones visuales se guardan aparte en `probon.project.versions` con miniatura PNG, fecha, resumen y copia del proyecto, se previsualizan sin cambiar el proyecto y al restaurarlas se crea antes una copia «Antes de restaurar» sin sobrescribir la partida ni el proyecto guardado hasta pulsar **Guardar**.
 - **Partículas**: editor de estallidos con cantidad, velocidad, vida, gravedad, tamaño y color; vista previa y aplicación al mundo.
 - **Física**: puerta con revolute + límites/motor, deslizador prismático, tela y cuerda por Verlet, y fluido aproximado por densidad.
 - **Script / Mods**: editor ProbonScript con validación por archivo/línea, autocompletado, hot reload y mods por capas.
@@ -144,7 +146,7 @@ test
 eval = 2 + 3 * 4
 ```
 
-`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, catálogo).
+`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, catálogo).
 
 ## Ajustes y accesibilidad
 - Volúmenes de maestro, música y efectos; activar/desactivar capas.
@@ -152,6 +154,7 @@ eval = 2 + 3 * 4
 - Subtítulos activables, escalado de UI y calidad de render.
 - Remapeo de teclas por acción; navegación por mando en paneles y editor.
 - La simulación se pausa en el editor y en paneles; el render sigue activo.
+- Interfaz adaptable a vista vertical y horizontal: HUD, hotbar, controles táctiles, paneles, editor, Studio y Shader Graph se reajustan al tamaño de la pantalla y a las áreas seguras (notch, isla dinámica e indicador de inicio), con scroll interno en las columnas y paneles cuando falta espacio y botones/pestañas que se envuelven en pantallas estrechas.
 
 ## Estructura
 
@@ -163,8 +166,9 @@ src/core/                    ECS, chunks, física, pathfinding, guardado, profil
 src/render/                  atlas procedural y reimportable, renderizador WebGL2, partículas
 src/game/                    juego de ejemplo y datos
 src/animation/               Skeleton2D con FK/IK/skinning/clips
-src/editor/                  editor, RigLab, PhysicsLab, importadores
-src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor y proyecto .probon
+src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores
+src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones y proyecto .probon
+src/ui/                       UISystem declarativa, 9-slice, FocusNavigator y fuentes SDF
 src/mods/                    gestor de mods por capas
 src/scripting/               ProbonScript
 src/audio/                   WebAudio, música dinámica y SFX

@@ -10,14 +10,27 @@ import { defaultWangRules, normalizeWangRules } from '../core/wang.js';
 import { ShaderGraph } from './shader-graph.js';
 import { AIBridge } from './ai-bridge.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE } from './engine-code.js';
+import { History } from './history.js';
+import { VersionStore } from './versions.js';
+import { generateChunkTiles } from '../core/worldgen.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
   ['inspector', 'Inspector'],
   ['gallery', 'Galería'],
+  ['versions', 'Versiones'],
   ['errors', 'Errores'],
   ['optimizer', 'Optimizador'],
 ];
+
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function fmtTime(ts) {
+  try { return new Date(ts).toLocaleString('es-ES', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }); }
+  catch (err) { return ''; }
+}
 
 const TOOL_TABS = [
   ['mapa', 'Mapa'], ['datos', 'Datos'], ['rig', 'Rig'], ['anim', 'Animación'],
@@ -55,12 +68,16 @@ export class Studio {
       onSelect: (node) => this._onGraphSelect(node),
       onToast: (m) => this.onToast(m),
     });
-    this.gallery = new PixelGallery({ onToast: (m) => this.onToast(m) });
+    this.gallery = new PixelGallery({
+      onToast: (m) => this.onToast(m),
+      onChange: (label, key) => this._recordHistory(label, 'galería', key),
+    });
     this.shaderGraph = new ShaderGraph({
       engine: this.engine,
       onToast: (m) => this.onToast(m),
       onSave: () => this.saveAll(),
       onBack: () => this.closeShader(),
+      onChange: (label, key) => this._recordHistory(label, 'shader', key),
     });
     this.ai = new ProbonAI({
       game: this.game, engine: this.engine, mods: this.mods, ui: this.ui,
@@ -77,7 +94,20 @@ export class Studio {
       this.optimizer.onLog = (m) => this.log(m, 'warn');
       this.optimizer.onChange = () => { if (this.openState && this.rightTab === 'optimizer') this._renderOptimizer(); };
     }
+    this.versionStore = new VersionStore();
+    this.projectVersions = this.versionStore.list();
+    this.versionPreviewId = '';
+    this.history = new History({
+      limit: 60,
+      capture: () => this._captureHistory(),
+      apply: (snapshot) => this._applyHistory(snapshot),
+      onChange: () => this._onHistoryChange(),
+    });
+    this._bindEditorHistory();
+    this.history.seed('Inicio');
     this._createDom();
+    this._bindHistoryKeys();
+    this._onHistoryChange();
     this.log('Studio listo. Grafo de nodos, IA local, galería pixel y viewport en vivo.', 'ok');
   }
 
@@ -106,6 +136,8 @@ export class Studio {
           <span class="pill" id="studioAiBadge">IA activa</span>
         </div>
         <div class="studio-top-actions">
+          <button type="button" class="btn ghost" id="studioUndo" data-focusable title="Deshacer (Ctrl+Z)" disabled>Deshacer</button>
+          <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled>Rehacer</button>
           <button type="button" class="btn accent" id="studioSave" data-focusable>Guardar</button>
           <button type="button" class="btn ghost" id="studioExport" data-focusable>Exportar</button>
           <button type="button" class="btn ghost" id="studioLoad" data-focusable>Cargar</button>
@@ -150,6 +182,8 @@ export class Studio {
     this.graphHost = root.querySelector('#studioGraphHost');
     this.graph.mount(this.graphHost, { onSelect: (n) => this._onGraphSelect(n), onToast: (m) => this.onToast(m) });
     root.querySelector('#studioSave')?.addEventListener('click', () => this.saveAll());
+    root.querySelector('#studioUndo')?.addEventListener('click', () => this.undo());
+    root.querySelector('#studioRedo')?.addEventListener('click', () => this.redo());
     root.querySelector('#studioExport')?.addEventListener('click', () => this.exportProject());
     root.querySelector('#studioLoad')?.addEventListener('click', () => this.loadProject());
     root.querySelector('#studioImport')?.addEventListener('click', () => root.querySelector('#studioProjectFile')?.click());
@@ -263,7 +297,8 @@ export class Studio {
     else if (tab === 'gallery') {
       this.gallery.mount(body, { onSaveProject: () => this.saveAll() });
       this.gallery.refitForDock();
-    } else if (tab === 'errors') this._renderErrors(body);
+    } else if (tab === 'versions') this._renderVersions(body);
+    else if (tab === 'errors') this._renderErrors(body);
     else if (tab === 'optimizer') this._renderOptimizer(body);
   }
 
@@ -274,10 +309,537 @@ export class Studio {
     }
   }
 
+  // ---------- Historial global (mapa, datos, UI, shader graph, atlas y galería) ----------
+  _bindEditorHistory() {
+    const e = this.editor;
+    if (!e) return;
+    e.onMapEdit = (info = {}) => {
+      const tool = info && info.tool ? String(info.tool) : 'paint';
+      const names = { paint: 'pintar tile', autotile: 'autotiling', build: 'colocar objeto', delete: 'borrar objeto' };
+      this._recordHistory(`Mapa: ${names[tool] || tool}`, 'mapa', `mapa:${tool}`);
+    };
+    e.onMapRulesEdit = (label, key) => this._recordHistory(`Mapa: ${label || 'reglas'}`, 'mapa', `mapa:${key || label || 'reglas'}`);
+    e.onMapPhysicsEdit = (label) => this._recordHistory(`Mapa: ${label || 'colliders y joints'}`, 'mapa');
+    e.onDataEdit = (label) => this._recordHistory(`Datos: ${label || 'aplicar'}`, 'datos');
+    e.onUiEdit = (label) => {
+      const text = label || 'cambios';
+      this._recordHistory(`UI: ${text}`, 'ui', `ui:${text.toLowerCase()}`);
+    };
+    e.onAtlasEdit = (label) => this._recordHistory(`Atlas externos: ${label || 'importar'}`, 'atlas');
+  }
+
+  _bindHistoryKeys() {
+    window.addEventListener('keydown', (e) => {
+      if (!this.openState) return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const t = e.target;
+      const tag = t?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || t?.isContentEditable) return;
+      const key = String(e.key || '').toLowerCase();
+      if (key === 'z' && !e.shiftKey) { e.preventDefault(); this.undo(); }
+      else if ((key === 'z' && e.shiftKey) || key === 'y') { e.preventDefault(); this.redo(); }
+    });
+  }
+
+  _cloneJson(fn, fallback = null) {
+    try {
+      const from = typeof fn === 'function' ? fn() : fn;
+      return from === undefined || from === null ? fallback : JSON.parse(JSON.stringify(from));
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  _sameJson(a, b) {
+    try { return JSON.stringify(a) === JSON.stringify(b); }
+    catch (err) { return false; }
+  }
+
+  _captureHistoryMap() {
+    const world = this.game.world;
+    const serialized = world.serialize();
+    return {
+      seed: this.engine.seed | 0,
+      chunks: serialized.chunks || [],
+      autotile: serialized.autotile || null,
+      wang: serialized.wang || null,
+      physics: this.editor?.getMapPhysicsState?.() || null,
+      buildings: [...this.game.buildings.values()].map((b) => ({ kind: b.kind, tx: b.tx, ty: b.ty, opened: b.opened || 0 })),
+      removedResources: [...this.game.removedResources],
+    };
+  }
+
+  _captureHistory() {
+    return {
+      name: this.projectName,
+      map: this._cloneJson(() => this._captureHistoryMap()),
+      data: this._cloneJson(() => this.game.data),
+      ui: this.editor ? {
+        layout: this.editor.uiLayoutText,
+        hudTargets: [...(this.editor.hudTargets || [])],
+        theme: this.ui?.theme || null,
+      } : null,
+      shaderGraph: this._cloneJson(() => this.shaderGraph?.getState?.()),
+      atlasImports: this._cloneJson(() => this.editor?.getAtlasImports?.() || []),
+      gallery: this._cloneJson(() => this.gallery?.toJSON?.()),
+    };
+  }
+
+  _recordHistory(label, domain = 'general', coalesceKey = '') {
+    if (!this.history) return false;
+    const options = coalesceKey ? { coalesceKey, withinMs: 900 } : {};
+    return this.history.record(String(label || 'Cambio'), domain, options);
+  }
+
+  _applyHistoryMap(map) {
+    if (!map || typeof map !== 'object') return;
+    const world = this.game.world;
+    const g = this.game;
+    const seed = Number.isFinite(Number(map.seed)) ? (Number(map.seed) | 0) : world.seed;
+    const seedChanged = seed !== (world.seed | 0) || seed !== (this.engine.seed | 0);
+    this.engine.seed = seed;
+    world.seed = seed;
+    world.overrides.clear();
+    for (const item of map.chunks || []) {
+      if (!Array.isArray(item) || item.length < 3) continue;
+      const cx = item[0] | 0, cy = item[1] | 0;
+      const entries = item[2] || [];
+      const ov = new Map();
+      for (let i = 0; i + 1 < entries.length; i += 2) ov.set(entries[i] | 0, entries[i + 1] & 255);
+      if (ov.size) world.overrides.set(`${cx},${cy}`, ov);
+    }
+    world.autotileRules = normalizeAutotileRules(map.autotile);
+    world.wangRules = map.wang ? normalizeWangRules(map.wang) : defaultWangRules();
+    // Regenera los chunks cargados con la semilla y los deltas restaurados.
+    for (const chunk of world.chunks.values()) {
+      const tiles = generateChunkTiles(world.seed, chunk.cx, chunk.cy);
+      if (chunk.tiles && chunk.tiles.length === tiles.length && typeof chunk.tiles.set === 'function') chunk.tiles.set(tiles);
+      else chunk.tiles = tiles;
+      world.applyOverrides(chunk.cx, chunk.cy, chunk.tiles);
+      chunk.resourcesReady = false;
+    }
+    // Edificios y recursos retirados: se sincronizan con el estado restaurado.
+    let resourcesDirty = seedChanged;
+    const buildings = Array.isArray(map.buildings) ? map.buildings : null;
+    if (buildings) {
+      const wanted = new Set(buildings.map((b) => `${b.kind}@${b.tx | 0},${b.ty | 0}`));
+      for (const [id, rec] of [...g.buildings]) {
+        if (!wanted.has(`${rec.kind}@${rec.tx},${rec.ty}`)) {
+          g._removeBuilding(id);
+          resourcesDirty = true;
+        }
+      }
+    }
+    if (Array.isArray(map.removedResources)) {
+      const next = new Set(map.removedResources.map(String));
+      let changed = next.size !== g.removedResources.size;
+      if (!changed) for (const k of next) if (!g.removedResources.has(k)) { changed = true; break; }
+      if (changed) {
+        g.removedResources = next;
+        resourcesDirty = true;
+      }
+    }
+    if (resourcesDirty) {
+      const r = g.ecs.component('resource');
+      for (const set of [...g.chunkResources.values()]) {
+        for (const id of set) {
+          if (!g.ecs.alive[id]) continue;
+          const tx = r.tx[id], ty = r.ty[id];
+          g.occupancy.delete(`${tx},${ty}`);
+          g.claimedResources?.delete?.(id);
+          g.ecs.destroy(id);
+        }
+      }
+      g.chunkResources.clear();
+    }
+    if (buildings) {
+      const have = new Set([...g.buildings.values()].map((rec) => `${rec.kind}@${rec.tx},${rec.ty}`));
+      for (const b of buildings) {
+        const key = `${b.kind}@${b.tx | 0},${b.ty | 0}`;
+        if (have.has(key) || !g.data.buildings[b.kind]) continue;
+        g._createBuilding(b.kind, b.tx | 0, b.ty | 0, b.opened | 0, false);
+        have.add(key);
+      }
+    }
+    if (resourcesDirty) {
+      for (const chunk of world.chunks.values()) g._spawnResourcesForChunk(chunk);
+    }
+    if (map.physics) this.editor?.applyMapPhysicsState?.(map.physics);
+    g._hudDirty = true;
+    this.editor?.refreshAutotilePanel?.();
+    this.editor?.refreshWangPanel?.();
+  }
+
+  _applyHistoryData(data) {
+    if (!data || typeof data !== 'object') return;
+    const g = this.game;
+    let next = null;
+    try { next = JSON.parse(JSON.stringify(data)); } catch (err) { next = null; }
+    if (!next) return;
+    try {
+      if (this.editor && typeof this.editor._validateData === 'function') this.editor._validateData(next);
+    } catch (err) {
+      this.log(`Historial: datos inválidos, se omite el bloque: ${err.message}`, 'warn');
+      return;
+    }
+    g.data.items = next.items;
+    g.data.recipes = next.recipes;
+    g.data.buildings = next.buildings;
+    g.data.enemies = next.enemies;
+    if (next.biomes) g.data.biomes = next.biomes;
+    for (const id of Object.keys(g.data.items)) g._registerItemId(id);
+    g._ensureHotbar();
+    g.updateQuests?.();
+    g._hudDirty = true;
+  }
+
+  _applyHistory(snapshot) {
+    if (!snapshot || typeof snapshot !== 'object') return;
+    if (snapshot.map) this._applyHistoryMap(snapshot.map);
+    if (snapshot.data) this._applyHistoryData(snapshot.data);
+    if (snapshot.ui && this.editor) {
+      const ui = snapshot.ui;
+      if (typeof ui.layout === 'string') this.editor.uiLayoutText = ui.layout;
+      this.editor.hudTargets = new Set((Array.isArray(ui.hudTargets) ? ui.hudTargets : [])
+        .filter((id) => id === 'questPanel' || id === 'craftPanel'));
+      if (ui.theme && this.ui?.applyTheme && this.ui.theme !== ui.theme && this.ui.getThemes?.().includes(ui.theme)) {
+        this.ui.applyTheme(ui.theme);
+      }
+      this.editor.refreshUiTab?.();
+      this.editor.applyUiHud?.();
+    }
+    if (snapshot.shaderGraph) {
+      try { this.shaderGraph?.setState(snapshot.shaderGraph); }
+      catch (err) { this.log(`No se pudo restaurar el Shader Graph: ${err.message}`, 'err'); }
+    }
+    if (Array.isArray(snapshot.atlasImports) && this.editor?.applyAtlasImports) {
+      this.editor.applyAtlasImports(snapshot.atlasImports, { silent: true }).catch((err) => {
+        this.log(`No se pudieron restaurar los atlas externos: ${err.message}`, 'err');
+        this.diagnostics?.capture(err, { source: 'historial', hint: 'Reimporta el PNG + JSON desde Editor → Importar.' });
+      });
+    }
+    if (snapshot.gallery) {
+      try { this.gallery?.fromJSON(snapshot.gallery); }
+      catch (err) { this.log(`No se pudo restaurar la galería: ${err.message}`, 'err'); }
+    }
+    this.game._hudDirty = true;
+    if (this.editor?.tab === 'datos' && this.editor?.openState) this.editor._buildDataTab?.();
+    if (this.openState && this.rightTab === 'inspector') {
+      const body = this._q('#studioRightBody');
+      if (body) this._renderInspector(body);
+    }
+    this.onLive();
+  }
+
+  _onHistoryChange() {
+    const h = this.history;
+    if (!h) return;
+    const undoBtn = this._q('#studioUndo');
+    const redoBtn = this._q('#studioRedo');
+    if (undoBtn) {
+      const can = h.canUndo();
+      undoBtn.disabled = !can;
+      undoBtn.title = can ? `Deshacer: ${h.entries[h.index].label} (Ctrl+Z)` : 'Nada que deshacer';
+    }
+    if (redoBtn) {
+      const can = h.canRedo();
+      redoBtn.disabled = !can;
+      redoBtn.title = can ? `Rehacer: ${h.entries[h.index + 1].label} (Ctrl+Shift+Z)` : 'Nada que rehacer';
+    }
+    this._refreshVersions();
+  }
+
+  undo() {
+    const done = this.history?.undo();
+    if (!done) { this.onToast('Nada que deshacer.'); return false; }
+    this.log(`Deshecho: ${done.label} (${done.domain}).`, 'warn');
+    this.onToast(`Deshecho: ${done.label}.`);
+    if (this.openState) this.onLive();
+    return true;
+  }
+
+  redo() {
+    const done = this.history?.redo();
+    if (!done) { this.onToast('Nada que rehacer.'); return false; }
+    this.log(`Rehecho: ${done.label} (${done.domain}).`, 'ok');
+    this.onToast(`Rehecho: ${done.label}.`);
+    if (this.openState) this.onLive();
+    return true;
+  }
+
+  // ---------- Versiones visuales del proyecto ----------
+  _refreshVersions() {
+    if (!this.openState || this.rightTab !== 'versions') return;
+    const body = this._q('#studioRightBody');
+    if (body) this._renderVersions(body);
+  }
+
+  _buildVersionProject() {
+    const project = this.buildProject();
+    try { project.map = this._captureHistoryMap(); } catch (err) { /* versión sin mapa */ }
+    return project;
+  }
+
+  _versionThumbnail() {
+    try {
+      const url = this.gallery?.scaledDataURL?.(this.gallery.current, 4, true);
+      return typeof url === 'string' && url.startsWith('data:image/') ? url : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  _versionSummary(project) {
+    const p = project || {};
+    const d = p.data || {};
+    const map = p.map || {};
+    const chunks = Array.isArray(map.chunks) ? map.chunks : [];
+    let tiles = 0;
+    for (const c of chunks) tiles += Array.isArray(c?.[2]) ? Math.floor(c[2].length / 2) : 0;
+    const pixel = p.pixel || {};
+    const timelines = Array.isArray(pixel.timelines) ? pixel.timelines : [];
+    let frames = 0;
+    for (const t of timelines) frames += Array.isArray(t.frames) ? t.frames.length : 0;
+    const shader = p.shaderGraph || {};
+    const graph = p.graph || {};
+    const physics = p.mapPhysics || (map.physics || null) || {};
+    const code = typeof p.engineCode === 'string' ? p.engineCode : '';
+    let layout = '—';
+    try {
+      const parsed = typeof p.uiLayout === 'string' && p.uiLayout.trim() ? JSON.parse(p.uiLayout) : null;
+      layout = parsed ? String(parsed.type || 'ui') : '—';
+    } catch (err) {
+      layout = 'JSON';
+    }
+    return {
+      items: Object.keys(d.items || {}).length,
+      recipes: Object.keys(d.recipes || {}).length,
+      buildings: Object.keys(d.buildings || {}).length,
+      enemies: Object.keys(d.enemies || {}).length,
+      chunks: chunks.length,
+      tiles,
+      buildingsMap: Array.isArray(map.buildings) ? map.buildings.length : 0,
+      physicsColliders: Array.isArray(physics.colliders) ? physics.colliders.length : 0,
+      physicsJoints: Array.isArray(physics.joints) ? physics.joints.length : 0,
+      galleryLayers: Array.isArray(pixel.layers) ? pixel.layers.length : 0,
+      galleryBones: Array.isArray(pixel.bones) ? pixel.bones.length : 0,
+      galleryTimelines: timelines.length,
+      galleryFrames: frames,
+      shaderNodes: Array.isArray(shader.nodes) ? shader.nodes.length : 0,
+      shaderEdges: Array.isArray(shader.edges) ? shader.edges.length : 0,
+      graphNodes: Array.isArray(graph.nodes) ? graph.nodes.length : 0,
+      atlasSheets: Array.isArray(p.atlasImports) ? p.atlasImports.length : 0,
+      uiLayout: layout,
+      uiHudTargets: Array.isArray(p.uiHudTargets) ? p.uiHudTargets.length : 0,
+      engineCodeLines: code.trim() ? code.split('\n').length : 0,
+    };
+  }
+
+  _summaryRows(s) {
+    if (!s) return [];
+    return [
+      ['Mapa', `${s.tiles} tiles editados · ${s.buildingsMap} objetos · ${s.chunks} chunks · ${s.physicsColliders || 0} colliders · ${s.physicsJoints || 0} joints`],
+      ['Datos', `${s.items} ítems · ${s.recipes} recetas · ${s.buildings} edificios · ${s.enemies} enemigos`],
+      ['UI', `layout ${s.uiLayout} · ${s.uiHudTargets} paneles HUD`],
+      ['Shader graph', `${s.shaderNodes} nodos · ${s.shaderEdges} cables`],
+      ['Atlas externos', `${s.atlasSheets} hoja${s.atlasSheets === 1 ? '' : 's'}`],
+      ['Galería pixel', `${s.galleryLayers} capas · ${s.galleryBones} huesos · ${s.galleryTimelines} timelines · ${s.galleryFrames} fotogramas`],
+    ];
+  }
+
+  _summaryLine(s) {
+    if (!s) return '';
+    return `Mapa ${s.tiles} · Datos ${s.items}/${s.recipes} · Galería ${s.galleryFrames}f · Shader ${s.shaderNodes}n`;
+  }
+
+  _pushVersion(name, project = null, options = {}) {
+    const built = project || this._buildVersionProject();
+    const cleanName = String(name || '').trim().slice(0, 40) || `Versión ${this.projectVersions.length + 1}`;
+    const entry = {
+      id: `ver_${Date.now().toString(36)}_${Math.floor(Math.random() * 1e6).toString(36)}`,
+      name: cleanName,
+      createdAt: Date.now(),
+      summary: this._versionSummary(built),
+      thumbnail: options.thumbnail !== undefined ? options.thumbnail : this._versionThumbnail(),
+      project: built,
+    };
+    let next = [entry, ...this.projectVersions];
+    if (next.length > this.versionStore.limit) {
+      // Al respaldar antes de restaurar, la versión restaurada no se descarta.
+      const keep = options.keepId ? next.find((v) => v.id === options.keepId) : null;
+      next = next.slice(0, this.versionStore.limit);
+      if (keep && !next.some((v) => v.id === keep.id)) next[next.length - 1] = keep;
+    }
+    const saved = this.versionStore.save(next);
+    if (!saved) {
+      this.log(`No se pudo guardar la versión: ${this.versionStore.lastError || 'error'}`, 'err');
+      if (!options.silent) this.onToast('No se pudo guardar la versión (revisa el espacio local).');
+      return null;
+    }
+    this.projectVersions = next;
+    return entry;
+  }
+
+  createVersion(name = '') {
+    const entry = this._pushVersion(name);
+    if (!entry) return null;
+    this.versionPreviewId = entry.id;
+    this.log(`Versión creada: ${entry.name}.`, 'ok');
+    this.onToast(`Versión «${entry.name}» guardada con miniatura y resumen.`);
+    this._refreshVersions();
+    return entry;
+  }
+
+  previewVersion(id) {
+    const ver = this.projectVersions.find((v) => v.id === id);
+    if (!ver) return false;
+    this.versionPreviewId = ver.id;
+    this._refreshVersions();
+    return true;
+  }
+
+  deleteVersion(id) {
+    const idx = this.projectVersions.findIndex((v) => v.id === id);
+    if (idx < 0) return false;
+    const removed = this.projectVersions[idx];
+    const next = this.projectVersions.filter((v) => v.id !== id);
+    if (!this.versionStore.save(next)) {
+      this.onToast('No se pudo borrar la versión.');
+      this.log(`No se pudo borrar la versión: ${this.versionStore.lastError || 'error'}`, 'err');
+      return false;
+    }
+    this.projectVersions = next;
+    if (this.versionPreviewId === id) this.versionPreviewId = next[0]?.id || '';
+    this.log(`Versión borrada: ${removed.name}.`, 'warn');
+    this.onToast(`Versión «${removed.name}» borrada.`);
+    this._refreshVersions();
+    return true;
+  }
+
+  // Restaura una copia de la versión sin tocar el guardado actual: antes se
+  // guarda el estado actual como versión «Antes de restaurar» y la partida /
+  // proyecto en localStorage solo cambian cuando el usuario pulsa Guardar.
+  restoreVersion(id) {
+    const ver = this.projectVersions.find((v) => v.id === id);
+    if (!ver || !ver.project) { this.onToast('Esa versión ya no está disponible.'); return false; }
+    const current = this._buildVersionProject();
+    const backup = this._sameJson(current, ver.project)
+      ? null
+      : this._pushVersion(`Antes de restaurar · ${ver.name}`.slice(0, 40), current, { silent: true, keepId: ver.id });
+    try {
+      this.applyProject(ver.project, { silent: true });
+      if (ver.project.map) this._applyHistoryMap(ver.project.map);
+    } catch (err) {
+      this.log(`No se pudo restaurar la versión: ${err.message}`, 'err');
+      this.onToast(`No se pudo restaurar la versión: ${err.message}`);
+      this.diagnostics?.capture(err, { source: 'versiones', hint: 'La versión guardada puede estar incompleta.' });
+      return false;
+    }
+    this.game._hudDirty = true;
+    this.history?.record(`Restaurar versión «${ver.name}»`, 'versiones');
+    this.log(`Versión restaurada: ${ver.name}.${backup ? ` Copia previa guardada como «${backup.name}».` : ''}`, 'ok');
+    this.onToast(`Versión «${ver.name}» restaurada sin tocar el guardado actual.`);
+    this.onLive();
+    return true;
+  }
+
+  _renderVersions(body) {
+    const h = this.history;
+    const versions = this.projectVersions;
+    let preview = versions.find((v) => v.id === this.versionPreviewId) || versions[0] || null;
+    this.versionPreviewId = preview ? preview.id : '';
+    const histEntries = h ? h.entries : [];
+    let histHtml = '';
+    if (histEntries.length) {
+      const from = Math.max(0, histEntries.length - 24);
+      const rows = [];
+      for (let i = from; i < histEntries.length; i++) {
+        const e = histEntries[i];
+        const cls = i === h.index ? 'current' : i > h.index ? 'future' : 'past';
+        rows.push(`<button type="button" class="hist-item ${cls}" data-hist="${i}" data-focusable title="${esc(e.label)}"><span class="hist-idx">${i + 1}</span><span class="hist-label">${esc(e.label)}</span><em>${esc(e.domain)} · ${esc(fmtTime(e.at))}</em></button>`);
+      }
+      histHtml = rows.join('');
+    }
+    const previewSummary = preview ? (preview.summary || this._versionSummary(preview.project)) : null;
+    const previewHtml = preview ? `
+      <div class="ver-preview">
+        <div class="ver-thumb-big">${preview.thumbnail ? `<img src="${esc(preview.thumbnail)}" alt="Vista previa de ${esc(preview.name)}">` : '<span class="muted">Sin miniatura</span>'}</div>
+        <div class="ver-info">
+          <strong>${esc(preview.name)}</strong>
+          <small>${esc(fmtTime(preview.createdAt))} · vista previa sin cambiar tu proyecto</small>
+          <ul class="ver-summary">${this._summaryRows(previewSummary).map(([k, v]) => `<li><span>${esc(k)}</span><b>${esc(v)}</b></li>`).join('')}</ul>
+          <div class="tool-row">
+            <button type="button" class="btn accent small" id="verRestore" data-focusable>Restaurar esta versión</button>
+            <button type="button" class="btn ghost small" id="verDelete" data-focusable>Borrar versión</button>
+          </div>
+        </div>
+      </div>
+    ` : '<p class="muted">Aún no hay versiones. Pulsa «Crear versión» para guardar una copia visual del proyecto actual.</p>';
+    const cardsHtml = versions.map((v) => {
+      const s = v.summary || this._versionSummary(v.project);
+      return `<button type="button" class="ver-card${v.id === this.versionPreviewId ? ' active' : ''}" data-ver="${esc(v.id)}" data-focusable>
+        <span class="ver-thumb">${v.thumbnail ? `<img src="${esc(v.thumbnail)}" alt="">` : '<span class="muted">—</span>'}</span>
+        <span class="ver-card-copy"><b>${esc(v.name)}</b><small>${esc(fmtTime(v.createdAt))}</small><em>${esc(this._summaryLine(s))}</em></span>
+      </button>`;
+    }).join('');
+    body.innerHTML = `
+      <div class="studio-panel-head">
+        <div><strong>HISTORIAL GLOBAL</strong><small>${h ? `${h.index + 1} de ${h.entries.length} estados · mapa, datos, UI, shader, atlas y galería` : 'sin historial'}</small></div>
+        <span class="badge">${h?.canUndo() ? 'deshacer listo' : 'inicio'}</span>
+      </div>
+      <p class="muted">Cada cambio de mapa, datos, UI, shader graph, atlas externos y galería queda registrado. Pulsa un paso para volver a él.</p>
+      <div class="tool-row">
+        <button type="button" class="btn ghost small" id="verUndo" data-focusable${h?.canUndo() ? '' : ' disabled'}>Deshacer</button>
+        <button type="button" class="btn ghost small" id="verRedo" data-focusable${h?.canRedo() ? '' : ' disabled'}>Rehacer</button>
+        <span class="muted" id="verHistStatus">${h?.canUndo() ? `Último: ${esc(h.entries[h.index].label)}` : 'Sin cambios todavía'}</span>
+      </div>
+      <div class="hist-list" id="verHistory">${histHtml || '<p class="muted">Sin pasos registrados.</p>'}</div>
+      <div class="studio-panel-head ver-section-head">
+        <div><strong>VERSIONES VISUALES</strong><small>${versions.length} copia${versions.length === 1 ? '' : 's'} · guardadas aparte de tu partida</small></div>
+      </div>
+      <p class="muted">Cada versión guarda miniatura, resumen y una copia del proyecto. Restaurar no sobrescribe el guardado actual: antes se crea una copia «Antes de restaurar» y tu partida guardada sigue intacta hasta que pulses Guardar.</p>
+      <div class="tool-row">
+        <input type="text" id="verName" placeholder="Nombre de la versión (opcional)" maxlength="40" autocomplete="off" spellcheck="false" style="flex:1">
+        <button type="button" class="btn accent small" id="verCreate" data-focusable>Crear versión</button>
+      </div>
+      <div id="verPreview">${previewHtml}</div>
+      ${cardsHtml ? `<div class="ver-list" id="verList">${cardsHtml}</div>` : ''}
+    `;
+    body.querySelector('#verUndo')?.addEventListener('click', () => this.undo());
+    body.querySelector('#verRedo')?.addEventListener('click', () => this.redo());
+    for (const b of body.querySelectorAll('[data-hist]')) {
+      b.addEventListener('click', () => {
+        const done = this.history?.jump(Number(b.dataset.hist));
+        if (!done) return;
+        const verb = done.undone ? 'Deshecho' : 'Rehecho';
+        const steps = done.steps > 1 ? ` (${done.steps} pasos)` : '';
+        this.log(`${verb}${steps}: ${done.label}.`, done.undone ? 'warn' : 'ok');
+        this.onToast(`${verb}${steps}: ${done.label}.`);
+        this.onLive();
+      });
+    }
+    body.querySelector('#verCreate')?.addEventListener('click', () => {
+      const input = body.querySelector('#verName');
+      const name = input?.value || '';
+      if (input) input.value = '';
+      this.createVersion(name);
+    });
+    body.querySelector('#verRestore')?.addEventListener('click', () => {
+      if (this.versionPreviewId) this.restoreVersion(this.versionPreviewId);
+    });
+    body.querySelector('#verDelete')?.addEventListener('click', () => {
+      if (this.versionPreviewId) this.deleteVersion(this.versionPreviewId);
+    });
+    for (const b of body.querySelectorAll('[data-ver]')) {
+      b.addEventListener('click', () => this.previewVersion(b.dataset.ver));
+    }
+  }
+
   frame(dt) {
     this.tickAuto(dt);
     this.engineCode?.tick(dt);
     this.shaderGraph?.frame(dt);
+    if (this.openState && this.rightTab === 'gallery') this.gallery?.frame?.(dt);
     if (!this.openState) return;
     this.liveTimer -= dt;
     if (this.liveTimer <= 0) {
@@ -643,6 +1205,7 @@ export class Studio {
         const err = entry.results.length - ok;
         setBridgeStatus(entry.results.length ? `Ejecutadas ${ok} orden(es)${err ? `, ${err} error(es)` : ''}.` : 'Respuesta leída sin órdenes para ejecutar.');
         this.onToast(entry.results.length ? `IA externa: ${ok} orden(es) aplicada(s).` : 'IA externa: sin cambios.');
+        if (ok) this._recordHistory(`IA externa: ${ok} orden${ok === 1 ? '' : 'es'}`, 'ia');
       } catch (err) {
         setBridgeStatus(`Error en la respuesta: ${err.message}`);
         this.onToast(`IA externa: ${err.message}`);
@@ -665,6 +1228,7 @@ export class Studio {
         const ok = entry.results.filter((r) => r.ok).length;
         setBridgeStatus(`IA conectada: ${ok} orden(es) aplicada(s).`);
         this.onToast(`IA externa: ${ok} orden(es) aplicada(s).`);
+        if (ok) this._recordHistory(`IA externa: ${ok} orden${ok === 1 ? '' : 'es'}`, 'ia');
       } catch (err) {
         bPrompt.value = this.aiBridge.buildPrompt(bRole.value, task, provider);
         setBridgeStatus(`${err.message} Prompt manual listo para copiar.`);
@@ -745,6 +1309,7 @@ export class Studio {
     this._renderAiMessages();
     const input = this._q('#studioAiInput');
     if (input) input.focus();
+    this._recordHistory(`IA: ${String(text).trim().slice(0, 40)}`, 'ia');
     this.onLive();
   }
 
@@ -904,6 +1469,7 @@ export class Studio {
       data,
       uiLayout: this.editor?.uiLayoutText || '',
       uiHudTargets: [...(this.editor?.hudTargets || [])],
+      sdfFonts: this.ui?.getFontsState?.() || null,
       customMod,
       graph: this.graph.getState(),
       pixel: this.gallery.toJSON(),
@@ -913,6 +1479,7 @@ export class Studio {
       atlasImports: this.editor?.getAtlasImports?.() || [],
       autotile: JSON.parse(JSON.stringify(this.game.world.autotileRules)),
       wang: JSON.parse(JSON.stringify(this.game.world.wangRules || defaultWangRules())),
+      mapPhysics: this.editor?.getMapPhysicsState?.() || { version: 1, colliders: [], joints: [] },
     };
   }
 
@@ -953,7 +1520,7 @@ export class Studio {
     this.applyProject(project);
   }
 
-  applyProject(project) {
+  applyProject(project, options = {}) {
     if (!project || typeof project !== 'object') return;
     try {
       if (project.name) {
@@ -973,6 +1540,15 @@ export class Studio {
         for (const id of Object.keys(project.data.items)) this.game._registerItemId(id);
         this.game._ensureHotbar();
         this.game.updateQuests?.();
+      }
+      if (project.sdfFonts) {
+        const restored = this.ui?.restoreFontsState?.(project.sdfFonts);
+        if (restored?.errors?.length) {
+          for (const msg of restored.errors) this.log(`Fuente SDF: ${msg}`, 'err');
+          this.diagnostics?.capture(new Error(restored.errors[0]), {
+            source: 'proyecto', hint: 'El atlas SDF o sus métricas del .probon están incompletos; regenera la fuente desde Editor → UI.',
+          });
+        }
       }
       if (project.uiLayout && this.editor) {
         this.editor.uiLayoutText = project.uiLayout;
@@ -994,6 +1570,9 @@ export class Studio {
       }
       this.game.world.wangRules = project.wang ? normalizeWangRules(project.wang) : defaultWangRules();
       this.editor?.refreshWangPanel?.();
+      if (project.mapPhysics && this.editor?.applyMapPhysicsState) {
+        this.editor.applyMapPhysicsState(project.mapPhysics);
+      }
       if (project.graph) {
         this.graph.setState(project.graph);
       }
@@ -1011,13 +1590,17 @@ export class Studio {
         this.engineCode?.setCode(project.engineCode);
       }
       this.game._hudDirty = true;
-      this.log(`Proyecto cargado: ${this.projectName}.`, 'ok');
-      this.onToast('Proyecto cargado: grafo, galería, datos, UI, shader 2D, código del motor y mods.');
+      if (!options.silent) {
+        this.log(`Proyecto cargado: ${this.projectName}.`, 'ok');
+        this.onToast('Proyecto cargado: grafo, galería, datos, UI, fuentes SDF, shader 2D, código del motor y mods.');
+        // Cargar o importar un proyecto completo reinicia la línea base del historial.
+        this.history?.seed('Proyecto cargado');
+      }
       this.showRight(this.rightTab);
       this.onLive();
     } catch (err) {
       this.log(`Error al cargar el proyecto: ${err.message}`, 'err');
-      this.onToast(`Error al cargar: ${err.message}`);
+      if (!options.silent) this.onToast(`Error al cargar: ${err.message}`);
       this.diagnostics?.capture(err, { source: 'proyecto', hint: 'El archivo .probon puede tener datos incompletos o de otra versión.' });
     }
   }

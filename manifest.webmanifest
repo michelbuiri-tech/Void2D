@@ -4,6 +4,7 @@
   "description": "Motor 2D determinista con editor visual, rigging esquelético y juego de ejemplo.",
   "start_url": "./",
   "display": "standalone",
+  "orientation": "any",
   "background_color": "#06110e",
   "theme_color": "#071512",
   "icons": [

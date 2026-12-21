@@ -22,6 +22,12 @@ const focus = new FocusNavigator();
 const diagnostics = new ErrorLocator();
 const optimizer = new Optimizer();
 diagnostics.install();
+ui.onFontError = (message) => {
+  diagnostics.capture(new Error(message), {
+    source: 'fuente sdf',
+    hint: 'Genera la fuente SDF con ese glifo en Editor → UI → Fuentes SDF.',
+  });
+};
 
 let engine = null;
 let game = null;
@@ -61,6 +67,31 @@ function hideLoading() {
   if (!el) return;
   el.classList.add('done');
   setTimeout(() => { if (el.parentNode) el.style.display = 'none'; }, 500);
+}
+
+// Mide la barra superior real (con notch/rotación) y adapta el HUD y el lienzo.
+function measureTopbar() {
+  const bar = $('topbar');
+  if (!bar) return;
+  const h = Math.round(bar.getBoundingClientRect().height || 0);
+  if (h > 0) document.documentElement.style.setProperty('--topbar-h', `${h}px`);
+}
+
+let viewportRaf = 0;
+function handleViewportChange() {
+  if (viewportRaf) cancelAnimationFrame(viewportRaf);
+  viewportRaf = requestAnimationFrame(() => {
+    viewportRaf = 0;
+    measureTopbar();
+    if (engine) {
+      try { engine.resize(); } catch (err) { /* ignorar */ }
+    }
+    try { ui.refreshSdfText(); } catch (err) { /* ignorar */ }
+    try { editor?.resizeUiPreviews?.(); } catch (err) { /* ignorar */ }
+    if (studio && studio.isOpen && studio.isOpen()) {
+      try { studio.onLive?.(); } catch (err) { /* ignorar */ }
+    }
+  });
 }
 
 function toast(message) {
@@ -176,20 +207,26 @@ function closeButton(id) {
 function updateHud(state) {
   if (!state) return;
   hudState = state;
-  const set = (id, v) => { const e = $(id); if (e) e.textContent = v; };
-  set('statFps', Math.round(state.fps));
-  set('statEntities', state.entities);
-  set('statChunks', state.chunks);
-  set('statTime', state.timeText);
-  set('statWeather', state.weatherText);
+  const set = (id, v, sdf) => {
+    const e = $(id);
+    if (!e) return;
+    if (sdf) ui.setSdfText(e, String(v), sdf);
+    else e.textContent = v;
+  };
+  const ink = { size: 10, color: 'var(--ink)' };
+  set('statFps', Math.round(state.fps), { ...ink, bold: true });
+  set('statEntities', state.entities, { ...ink, bold: true });
+  set('statChunks', state.chunks, { ...ink, bold: true });
+  set('statTime', state.timeText, { size: 10, color: 'var(--muted)' });
+  set('statWeather', state.weatherText, { size: 10, color: 'var(--muted)' });
   const hp = Math.max(0, Math.min(100, (state.health / Math.max(1, state.maxHealth)) * 100));
   const hf = $('healthFill'), ef = $('energyFill'), ff = $('hungerFill');
   if (hf) hf.style.width = `${hp}%`;
   if (ef) ef.style.width = `${Math.max(0, Math.min(100, state.energy))}%`;
   if (ff) ff.style.width = `${Math.max(0, Math.min(100, state.hunger))}%`;
-  set('healthText', `${state.health}/${state.maxHealth}`);
-  set('energyText', Math.round(state.energy));
-  set('hungerText', Math.round(state.hunger));
+  set('healthText', `${state.health}/${state.maxHealth}`, { ...ink, bold: true });
+  set('energyText', Math.round(state.energy), { ...ink, bold: true });
+  set('hungerText', Math.round(state.hunger), { ...ink, bold: true });
   renderHotbar(state);
   const hint = $('toolHint');
   if (hint) hint.textContent = `${state.selectedName} · ${state.selectedHint} · rueda: hotbar · Tab: crafteo`;
@@ -230,7 +267,7 @@ function renderHotbar(state) {
     b.title = data ? `${state.selectedName && i === state.selectedSlot ? state.selectedName : ''}` : 'Vacío';
     const key = document.createElement('span');
     key.className = 'slot-key';
-    key.textContent = String(i + 1);
+    ui.setSdfText(key, String(i + 1), { size: 8, color: 'var(--muted)' });
     b.appendChild(key);
     if (data) {
       const c = document.createElement('canvas');
@@ -239,7 +276,7 @@ function renderHotbar(state) {
       drawItemCanvas(c, data.itemId, 32);
       const count = document.createElement('span');
       count.className = 'slot-count';
-      count.textContent = data.count > 1 ? String(data.count) : '';
+      if (data.count > 1) ui.setSdfText(count, String(data.count), { size: 9, bold: true, color: '#ffffff' });
       b.appendChild(count);
       b.title = `${game?.data?.items?.[data.itemId]?.name || data.itemId} ×${data.count}`;
       b.setAttribute('aria-label', `Ranura ${i + 1}: ${game?.data?.items?.[data.itemId]?.name || data.itemId}, ${data.count}`);
@@ -263,7 +300,9 @@ function renderQuests(quests) {
     wrap.style.marginBottom = '12px';
     const title = document.createElement('div');
     title.className = 'quest-title';
-    title.textContent = q.title;
+    const titleText = document.createElement('span');
+    ui.setSdfText(titleText, q.title, { size: 11, bold: true, color: 'var(--ink)' });
+    title.appendChild(titleText);
     const badge = document.createElement('span');
     badge.className = `badge${q.state === 'completed' ? '' : q.state === 'available' ? ' warn' : ''}`;
     badge.style.marginLeft = '7px';
@@ -426,7 +465,7 @@ function renderCraft() {
     main.className = 'recipe-main';
     const name = document.createElement('div');
     name.className = 'recipe-name';
-    name.textContent = `${r.name} ×${r.count}`;
+    ui.setSdfText(name, `${r.name} ×${r.count}`, { size: 11, bold: true, color: 'var(--ink)' });
     const cost = document.createElement('div');
     cost.className = 'recipe-cost';
     cost.textContent = r.inputs.map((i) => `${i.name} ${i.have}/${i.count}`).join(' · ');
@@ -823,7 +862,14 @@ function bindUi() {
   window.addEventListener('pointerdown', unlock, { capture: true, passive: true });
   window.addEventListener('keydown', unlock, { capture: true });
   window.addEventListener('touchstart', unlock, { capture: true, passive: true });
-  window.addEventListener('resize', () => engine?.resize());
+  window.addEventListener('resize', handleViewportChange);
+  window.addEventListener('orientationchange', () => { handleViewportChange(); setTimeout(handleViewportChange, 260); });
+  window.addEventListener('pageshow', handleViewportChange);
+  window.visualViewport?.addEventListener('resize', handleViewportChange);
+  if (typeof ResizeObserver !== 'undefined') {
+    const bar = $('topbar');
+    if (bar) new ResizeObserver(() => measureTopbar()).observe(bar);
+  }
   window.addEventListener('probon-error', (e) => toast(`Error del motor: ${String(e.detail).split('\n')[0]}`));
 }
 
@@ -832,6 +878,11 @@ async function boot() {
   applySettings();
   bindUi();
   setLoading('Cargando datos del juego…', 12);
+  await frameWait();
+  setLoading('Generando fuentes SDF y texto nítido…', 20);
+  await frameWait();
+  ui.ensureDefaultSdfFont();
+  setLoading('Preparando mundo, colonia y HUD…', 24);
   await frameWait();
 
   const hooks = {
@@ -869,6 +920,7 @@ async function boot() {
   setLoading('Iniciando mundo procedural por chunks…', 64);
   await frameWait();
   engine.resize();
+  measureTopbar();
   try {
     engine.setGame(game);
   } catch (err) {
@@ -881,7 +933,7 @@ async function boot() {
   engine.addSystem('mods', (e, dt) => { mods.emit('tick', { dt, engine: e, game }); });
 
   editor = new Editor({
-    engine, game, mods, audio, ui, focus,
+    engine, game, mods, audio, ui, focus, diagnostics,
     onToast: (m) => toast(m),
     onSubtitle: (t, s) => subtitle(t, s),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
@@ -899,7 +951,7 @@ async function boot() {
     updateMusicMood(dt);
     updateGamepadUi();
   });
-  window.addEventListener('resize', () => { engine.resize(); });
+  handleViewportChange();
   setLoading('Listo · colonia de Probon', 100);
   await frameWait();
   gameReady = true;
