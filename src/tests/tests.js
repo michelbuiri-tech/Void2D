@@ -1800,6 +1800,87 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('multijugador: jugadores remotos interpolados con etiqueta de nombre', () => {
+    if (typeof document !== 'undefined' && !document.getElementById('playerLabels')) return 'falta la capa #playerLabels de las etiquetas';
+    const mkStub = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', { frame: ['u16', 0] });
+      const stub = { frames: [] };
+      const gameStub = {
+        weather: { kind: 'clear', timer: 0 }, timeOfDay: 0.4, playerId: 0,
+        ecs,
+        mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+        setMapPhysics() { return this.mapPhysics; },
+        engine: {
+          spawnSprite: (o) => ecs.create({ transform: { x: Math.round(o.x * FP), y: Math.round(o.y * FP), rot: 0 }, sprite: { frame: 0 } }),
+          atlas: { frameId: (name) => { stub.frames.push(name); return 1; } },
+        },
+      };
+      const nc = new NetClient({ game: gameStub, engine: {} });
+      nc.id = 1;
+      return { nc, ecs, gameStub, stub };
+    };
+    const snap = (x, y, dir) => ({ players: [
+      { id: 2, name: 'Beto', x, y, dir },
+      { id: 1, name: 'Yo', x: 0, y: 0, dir: 0 },
+    ], joints: [], timeOfDay: 0.4, weather: 'clear' });
+    const A = mkStub();
+    A.nc._onSnapshot(snap(0, 0, 2), 1000);
+    A.nc._onSnapshot(snap(1, 1, 2), 1066);
+    const rec = A.nc.interp.get(2);
+    if (!rec || rec.buffer.length !== 2) return 'el cliente no guardó el búfer de snapshots del jugador remoto';
+    if (A.nc.remote.size !== 1) return 'el búfer no creó una sola entidad remota';
+    // Retraso de ~100 ms: a mitad entre dos snapshots se dibuja a mitad.
+    const mid = A.nc.interpolateRemotes(1000 + 100 + 33);
+    if (mid.length !== 1 || Math.abs(mid[0].x - 0.5) > 0.001 || Math.abs(mid[0].y - 0.5) > 0.001) return `la posición no se interpoló: ${mid[0] ? mid[0].x : 'sin vista'}`;
+    if (mid[0].name !== 'Beto') return 'la vista interpolada perdió el nombre del jugador';
+    // Antes del primer snapshot se queda en el primero; después del último, en el último.
+    const first = A.nc.interpolateRemotes(500);
+    if (Math.abs(first[0].x) > 0.001 || Math.abs(first[0].y) > 0.001) return 'antes del primer snapshot no se quedó en el primero';
+    const last = A.nc.interpolateRemotes(2000);
+    if (Math.abs(last[0].x - 1) > 0.001 || Math.abs(last[0].y - 1) > 0.001) return 'después del último snapshot no se quedó en el último';
+    // Un paso de render a 60 FPS mueve el sprite y su frame a la pose interpolada.
+    A.nc.updateRemotes(1000 + 100 + 33);
+    const ent = A.nc.remote.get(2);
+    const t = A.ecs.component('transform');
+    if (!ent || !A.ecs.alive[ent]) return 'el sprite remoto no existe';
+    if (t.x[ent] !== Math.round(0.5 * FP) || t.y[ent] !== Math.round(0.5 * FP)) return `el sprite no tomó la posición interpolada: ${t.x[ent] / FP}, ${t.y[ent] / FP}`;
+    if (A.nc.lastPeers.length !== 1 || A.nc.lastPeers[0].name !== 'Beto' || Math.abs(A.nc.lastPeers[0].x - 0.5) > 0.001) return 'la etiqueta no recibió nombre y posición interpolada';
+    if (!A.stub.frames.includes('player_right0')) return 'el sprite remoto no usa el frame de su dirección';
+    // Dos pasos intermedios dan poses distintas a 60 FPS (no salta de snapshot).
+    A.nc.updateRemotes(1000 + 100 + 16);
+    const x1 = t.x[ent] / FP;
+    A.nc.updateRemotes(1000 + 100 + 49);
+    const x2 = t.x[ent] / FP;
+    if (!(x1 < x2 && Math.abs(x2 - x1) > 0.1)) return `el sprite no se mueve suave entre snapshots: ${x1.toFixed(3)} → ${x2.toFixed(3)}`;
+    // La dirección va por el camino corto (up → right pasa por 270° → 0°).
+    const B = mkStub();
+    B.nc._onSnapshot(snap(0, 0, 3), 1000);
+    B.nc._onSnapshot(snap(0, 0, 2), 1066);
+    const dMid = B.nc.interpolateRemotes(1000 + 100 + 33);
+    if (dMid.length !== 1 || Math.abs(dMid[0].turn - 3584) > 1) return `la dirección no fue por el camino corto: ${dMid[0] ? dMid[0].turn : 'sin vista'}`;
+    const dQuarter = B.nc.interpolateRemotes(1000 + 100 + 16.5);
+    if (dQuarter[0].dir !== 3) return `la dirección temprana debería seguir siendo up: ${dQuarter[0].dir}`;
+    const dLate = B.nc.interpolateRemotes(1000 + 100 + 49.5);
+    if (dLate[0].dir !== 2) return `la dirección tardía debería ser right: ${dLate[0].dir}`;
+    // Error grande: se corrige en seco y descarta el búfer viejo.
+    A.nc._onSnapshot(snap(10, 10, 2), 1300);
+    const recSnap = A.nc.interp.get(2);
+    if (!recSnap || recSnap.buffer.length !== 1) return `el salto grande no descartó el búfer viejo: ${recSnap ? recSnap.buffer.length : 'sin registro'}`;
+    const snapped = A.nc.interpolateRemotes(1310);
+    if (Math.abs(snapped[0].x - 10) > 0.0001 || Math.abs(snapped[0].y - 10) > 0.0001) return `el salto grande no se corrigió en seco: ${snapped[0].x}, ${snapped[0].y}`;
+    // Error pequeño: sigue interpolando desde la nueva pose.
+    A.nc._onSnapshot(snap(10.5, 10, 2), 1366);
+    const small = A.nc.interpolateRemotes(1300 + 100 + 33);
+    if (Math.abs(small[0].x - 10.25) > 0.001) return `el error pequeño no se interpoló: ${small[0].x}`;
+    // La entidad remota sigue siendo una sola y al limpiar desaparece.
+    if (A.nc.remote.size !== 1) return 'la interpolación duplicó la entidad remota';
+    A.nc._clearRemote();
+    if (A.nc.remote.size !== 0 || A.nc.interp.size !== 0) return 'limpiar los remotos no vació búferes y entidades';
+    return true;
+  });
+
   test('inicio: pantalla amigable con botones grandes para todo el motor', () => {
     const calls = [];
     const hub = new HomeHub({

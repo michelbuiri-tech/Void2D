@@ -1,6 +1,6 @@
 // Cliente multijugador de Probon: WebSocket autoritativo, interés espacial,
 // protocolo versionado y predicción/reconciliación del jugador local.
-import { FP } from '../core/fixed.js';
+import { FP, TURNS, normTurn, lerpTurn } from '../core/fixed.js';
 import {
   PROTOCOL_VERSION, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
@@ -10,6 +10,14 @@ import { reconcileJointSnapshot } from './map-sync.js';
 
 export { PROTOCOL_VERSION };
 const DIR_NAMES = ['down', 'left', 'right', 'up'];
+// Jugadores remotos: búfer de snapshots, retraso de ~100 ms e interpolación a
+// 60 FPS; la dirección va por el camino corto y un salto grande se corrige en
+// seco (sin interpolar el error).
+const REMOTE_INTERP_MS = 100;
+const REMOTE_SNAP_TILES = 2;
+const REMOTE_BUFFER = 6;
+const DIR_TURNS = [TURNS / 4, TURNS / 2, 0, (TURNS * 3) / 4];
+const TURN_DIRS = [2, 0, 1, 3];
 
 // Identificador de sesión del cliente: el servidor lo usa para liberar la
 // plaza vieja cuando la misma sesión vuelve tras una caída de red.
@@ -65,6 +73,7 @@ export class NetClient {
     this.rejoin = null;
     this.everOpened = false;
     this.intentionalClose = false;
+    this.interp = new Map();
   }
 
   // Abre el WebSocket y pide la lista de salas; para entrar o crear una sala
@@ -498,7 +507,7 @@ export class NetClient {
     }
   }
 
-  _onSnapshot(msg) {
+  _onSnapshot(msg, now = performance.now()) {
     if (!this.game || !this.engine) return;
     this.lastSnapshot = performance.now();
     if (Array.isArray(msg.joints)) reconcileJointSnapshot(this.game.mapPhysics, msg.joints);
@@ -530,50 +539,138 @@ export class NetClient {
     for (const p of players) {
       if (p.id === this.id) continue;
       seen.add(p.id);
-      this._upsertRemote(p);
+      this._bufferRemote(p, now);
     }
     for (const id of [...this.remote.keys()]) {
-      if (!seen.has(id)) {
-        const ent = this.remote.get(id);
-        if (ent && this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
-        this.remote.delete(id);
-      }
+      if (seen.has(id)) continue;
+      const ent = this.remote.get(id);
+      if (ent && this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
+      this.remote.delete(id);
     }
-    const list = players.filter((p) => p.id !== this.id).map((p) => ({
-      id: p.id, x: p.x, y: p.y, name: p.name || `Jugador ${p.id}`,
-    }));
+    for (const id of [...this.interp.keys()]) {
+      if (!seen.has(id)) this.interp.delete(id);
+    }
+    const list = [];
+    for (const id of seen) {
+      const rec = this.interp.get(id);
+      if (rec) list.push({ id, x: rec.x, y: rec.y, name: rec.name });
+    }
     this.lastPeers = list;
     this.onPeers(list);
   }
 
-  _upsertRemote(p) {
+  // Guarda el snapshot del jugador remoto en su búfer. Si el salto respecto a
+  // lo dibujado es grande, se corrige en seco y se descarta el búfer viejo.
+  _bufferRemote(p, now = performance.now()) {
     const game = this.game;
     if (!game || !game.engine) return;
     if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
-    let ent = this.remote.get(p.id);
     const dir = Math.max(0, Math.min(3, p.dir | 0));
-    const frame = `player_${DIR_NAMES[dir]}0`;
-    if (!ent || !game.ecs.alive[ent]) {
-      ent = game.engine.spawnSprite({
-        x: p.x, y: p.y, frame, layer: 1, shadow: 55, outline: 1,
-        tint: 0xbfe6ffff, alpha: 255, unlit: 0,
-      });
-      if (ent) this.remote.set(p.id, ent);
-    } else {
-      const t = game.ecs.component('transform');
-      t.x[ent] = Math.round(p.x * FP);
-      t.y[ent] = Math.round(p.y * FP);
-      const s = game.ecs.component('sprite');
-      if (s) s.frame[ent] = game.engine.atlas.frameId(frame);
+    const name = String(p.name || `Jugador ${p.id}`).slice(0, 16);
+    const turn = DIR_TURNS[dir];
+    let rec = this.interp.get(p.id);
+    if (!rec) {
+      rec = { id: p.id, name, buffer: [], x: p.x, y: p.y, turn, dir };
+      this.interp.set(p.id, rec);
+      this._ensureRemoteEntity(rec);
+      rec.buffer.push({ t: now, x: p.x, y: p.y, turn });
+      return;
     }
+    rec.name = name;
+    if (Math.hypot(p.x - rec.x, p.y - rec.y) > REMOTE_SNAP_TILES) {
+      rec.buffer.length = 0;
+      rec.x = p.x;
+      rec.y = p.y;
+      rec.turn = turn;
+      rec.dir = dir;
+      rec.buffer.push({ t: now, x: p.x, y: p.y, turn });
+      return;
+    }
+    rec.buffer.push({ t: now, x: p.x, y: p.y, turn });
+    if (rec.buffer.length > REMOTE_BUFFER) rec.buffer.shift();
+  }
+
+  _ensureRemoteEntity(rec) {
+    const game = this.game;
+    if (!game || !game.engine) return 0;
+    let ent = this.remote.get(rec.id);
+    if (ent && game.ecs.alive[ent]) return ent;
+    ent = game.engine.spawnSprite({
+      x: rec.x, y: rec.y, frame: `player_${DIR_NAMES[rec.dir]}0`, layer: 1, shadow: 55, outline: 1,
+      tint: 0xbfe6ffff, alpha: 255, unlit: 0,
+    });
+    if (ent) this.remote.set(rec.id, ent);
+    return ent || 0;
+  }
+
+  // Dibuja cada jugador remoto en el instante actual menos el retraso (~100 ms),
+  // interpolando entre los dos snapshots que lo rodean.
+  interpolateRemotes(now = performance.now(), delay = REMOTE_INTERP_MS) {
+    const renderTime = now - delay;
+    const views = [];
+    for (const rec of this.interp.values()) {
+      const buf = rec.buffer;
+      if (!buf.length) continue;
+      let a = buf[0];
+      let b = null;
+      if (renderTime > a.t) {
+        for (let i = 1; i < buf.length; i++) {
+          if (buf[i].t >= renderTime) { b = buf[i]; break; }
+          a = buf[i];
+        }
+      }
+      let x, y, turn;
+      if (!b || b === a || b.t <= a.t) {
+        const s = b || a;
+        x = s.x;
+        y = s.y;
+        turn = s.turn;
+      } else {
+        const f = Math.max(0, Math.min(1, (renderTime - a.t) / (b.t - a.t)));
+        x = a.x + (b.x - a.x) * f;
+        y = a.y + (b.y - a.y) * f;
+        // La dirección se interpola por el camino corto.
+        turn = lerpTurn(a.turn, b.turn, f);
+      }
+      rec.x = x;
+      rec.y = y;
+      rec.turn = turn;
+      rec.dir = TURN_DIRS[Math.round(normTurn(turn) / (TURNS / 4)) % 4];
+      while (buf.length > 2 && buf[1].t <= renderTime) buf.shift();
+      views.push({ id: rec.id, name: rec.name, x, y, dir: rec.dir, turn });
+    }
+    return views;
+  }
+
+  // Un paso de render (60 FPS): mueve el sprite de cada jugador remoto a su
+  // pose interpolada y deja sus datos para burbujas y etiquetas.
+  updateRemotes(now = performance.now()) {
+    const views = this.interpolateRemotes(now);
+    const game = this.game;
+    if (!game || !game.engine) return views;
+    const t = game.ecs.component('transform');
+    const s = game.ecs.component('sprite');
+    const list = [];
+    for (const v of views) {
+      const ent = this.remote.get(v.id);
+      if (!ent || !game.ecs.alive[ent]) continue;
+      t.x[ent] = Math.round(v.x * FP);
+      t.y[ent] = Math.round(v.y * FP);
+      if (s) s.frame[ent] = game.engine.atlas.frameId(`player_${DIR_NAMES[v.dir]}0`);
+      list.push({ id: v.id, name: v.name, x: v.x, y: v.y, dir: v.dir });
+    }
+    this.lastPeers = list;
+    return views;
   }
 
   _clearRemote() {
-    if (!this.game) return;
-    for (const ent of this.remote.values()) {
-      if (this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
+    if (this.game) {
+      for (const ent of this.remote.values()) {
+        if (this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
+      }
     }
     this.remote.clear();
+    this.interp.clear();
     this.bubbles.clear();
     this.lastPeers = [];
     this.onPeers([]);

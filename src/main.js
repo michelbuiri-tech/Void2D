@@ -44,6 +44,7 @@ let netSelectedRoom = 0;
 let gameReady = false;
 let chatOpen = false;
 const chatBubbleEls = new Map();
+const playerLabelEls = new Map();
 let activeModal = null;
 let toastTimer = 0;
 let subtitleTimer = 0;
@@ -234,7 +235,7 @@ function updateChatBubbles() {
     if (bubbles.length) {
       const peers = new Map((net.lastPeers || []).map((p) => [p.id, p]));
       const zoom = engine.renderer?.camera?.zoom || 1;
-      const lift = 30 * zoom + 10;
+      const lift = 32 * zoom + 24;
       for (const b of bubbles) {
         const peer = peers.get(b.id);
         if (!peer) continue;
@@ -258,6 +259,41 @@ function updateChatBubbles() {
     if (active.has(id)) continue;
     el.remove();
     chatBubbleEls.delete(id);
+  }
+}
+
+// Etiqueta con el nombre del jugador sobre cada sprite remoto, en su posición
+// interpolada de este cuadro.
+function updatePlayerLabels() {
+  const layer = $('playerLabels');
+  if (!layer) return;
+  const active = new Set();
+  if (net && engine && gameReady) {
+    const peers = net.lastPeers || [];
+    if (peers.length) {
+      const zoom = engine.renderer?.camera?.zoom || 1;
+      const lift = 32 * zoom + 4;
+      for (const p of peers) {
+        const name = p.name || `Jugador ${p.id}`;
+        const s = engine.renderer.worldToScreen(p.x, p.y);
+        let el = playerLabelEls.get(p.id);
+        if (!el) {
+          el = document.createElement('div');
+          el.className = 'player-label';
+          layer.appendChild(el);
+          playerLabelEls.set(p.id, el);
+        }
+        if (el.textContent !== name) el.textContent = name;
+        el.style.left = `${s.x.toFixed(1)}px`;
+        el.style.top = `${(s.y - lift).toFixed(1)}px`;
+        active.add(p.id);
+      }
+    }
+  }
+  for (const [id, el] of [...playerLabelEls]) {
+    if (active.has(id)) continue;
+    el.remove();
+    playerLabelEls.delete(id);
   }
 }
 
@@ -1347,7 +1383,9 @@ async function boot() {
     updatePauseBannerSafe();
     updateMusicMood(dt);
     updateGamepadUi();
+    if (net && gameReady) net.updateRemotes();
     updateChatBubbles();
+    updatePlayerLabels();
   });
   handleViewportChange();
   setLoading('Listo · colonia de Probon', 100);
