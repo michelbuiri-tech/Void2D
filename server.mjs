@@ -6,13 +6,15 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
+import { normalizeMapPhysics } from './src/core/map-defs.js';
+import { PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS } from './src/net/protocol.js';
+import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8080;
 const SEED = 1337;
-const PROTOCOL = 1;
+const PROTOCOL = PROTOCOL_VERSION;
 const TICK = 1 / 60;
-const INTEREST_RADIUS = 24;
 const START = spawnTile(SEED);
 
 const MIME = {
@@ -39,6 +41,30 @@ let weather = 'clear';
 let weatherTimer = 50;
 let lastWeatherRoll = 0;
 const WEATHERS = ['clear', 'cloudy', 'rain', 'storm', 'snow'];
+
+// Definiciones de colliders y joints del proyecto activo en el servidor: el
+// primer cliente que se une las siembra, los cambios locales llegan como
+// «physics» y se aplican en caliente a todos los clientes conectados.
+let activePhysics = normalizeMapPhysics(null);
+let activePhysicsJson = JSON.stringify(activePhysics);
+let mapSim = buildMapSim(activePhysics);
+
+function applyPhysics(raw, { broadcast = true, except = null } = {}) {
+  const state = normalizeMapPhysics(raw);
+  const json = JSON.stringify(state);
+  if (json === activePhysicsJson) return false;
+  activePhysics = state;
+  activePhysicsJson = json;
+  mapSim = buildMapSim(state);
+  console.log(`[probon] física del mapa activa: ${state.colliders.length} colliders y ${state.joints.length} joints`);
+  if (broadcast) {
+    for (const c of clients) {
+      if (c === except || !c.player) continue;
+      sendJson(c, { t: 'physics', v: PROTOCOL, definitions: activePhysics });
+    }
+  }
+  return true;
+}
 
 function chooseWeather() {
   const roll = (Math.sin(weatherTimer * 12.9898 + timeOfDay * 78.233 + tick * 0.001) * 43758.5453) % 1;
@@ -107,8 +133,27 @@ function handleMessage(client, text) {
     client.player = createPlayer(nextId++, client.socket, msg.name);
     client.player.client = client;
     client.id = client.player.id;
-    sendJson(client, { t: 'welcome', v: PROTOCOL, id: client.player.id, seed: SEED, timeOfDay, weather });
+    // El primer cliente siembra las definiciones activas si el servidor aún
+    // no tiene ninguna; el resto las recibe siempre en la bienvenida.
+    if (msg.mapPhysics && !activePhysics.colliders.length && !activePhysics.joints.length) {
+      const incoming = normalizeMapPhysics(msg.mapPhysics);
+      if (incoming.colliders.length || incoming.joints.length) {
+        applyPhysics(incoming, { broadcast: true, except: client });
+      }
+    }
+    sendJson(client, {
+      t: 'welcome', v: PROTOCOL, id: client.player.id, seed: SEED, timeOfDay, weather,
+      mapPhysics: activePhysics,
+    });
     console.log(`[probon] jugador ${client.player.id} conectado (${client.player.name}); clientes ${[...clients].filter((c) => c.player).length}`);
+    return;
+  }
+  if (msg.t === 'physics' && client.player) {
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !client.player.warned) {
+      client.player.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    applyPhysics(msg.definitions, { broadcast: true, except: client });
     return;
   }
   if (msg.t === 'input' && client.player) {
@@ -403,11 +448,15 @@ setInterval(() => {
     else if (!playerTileSolid(nx, p.y)) { p.x = nx; }
     else if (!playerTileSolid(p.x, ny)) { p.y = ny; }
   }
+  // Los joints del mapa se simulan con el mismo paso fijo determinista que
+  // usan los clientes (60 Hz), así ambos llegan al mismo estado.
+  mapSim.runtime.frame();
 }, 1000 / 60);
 
 // Envío de snapshots a 15 Hz, con interés espacial por cliente.
 setInterval(() => {
   const all = [...clients].map((c) => c.player).filter(Boolean);
+  const jointStates = readJointStates(mapSim);
   for (const client of clients) {
     const me = client.player;
     if (!me) continue;
@@ -418,9 +467,10 @@ setInterval(() => {
       t: 'snapshot', v: PROTOCOL, tick,
       timeOfDay: Math.round(timeOfDay * 10000) / 10000,
       weather, players,
+      joints: jointsInInterest(jointStates, me.x, me.y),
     });
   }
-}, 66);
+}, SNAPSHOT_MS);
 
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[probon] servidor autoritativo en http://0.0.0.0:${PORT} (ws /ws, seed ${SEED})`);

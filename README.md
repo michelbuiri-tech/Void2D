@@ -137,8 +137,9 @@ Ya están cubiertos nodos, IA, píxel, optimización, diagnóstico, guardado, ch
 - Mecánica nocturna: si llevas una baya lunar, recuperas energía lentamente de noche.
 
 ### Multijugador
-- `server.mjs`: servidor autoritativo a 60 Hz y snapshots a 15 Hz con WebSocket propio (sin dependencias). Interés espacial de 24 tiles, seed compartido, clima/hora del servidor y posiciones autoritativas.
-- `src/net/client.js`: predicción local del movimiento, reconciliación con snapshots, jugadores remotos renderizados como entidades y protocolo versionado v1.
+- `server.mjs`: servidor autoritativo a 60 Hz y snapshots a 15 Hz con WebSocket propio (sin dependencias). Interés espacial de 24 tiles, seed compartido, clima/hora del servidor y posiciones autoritativas. Las definiciones de colliders y joints del proyecto activo se siembran con el primer cliente, el servidor simula sus joints con el mismo paso fijo determinista de 60 Hz y reparte su estado dentro del interés espacial.
+- `src/net/client.js`: predicción local del movimiento, reconciliación con snapshots, jugadores remotos renderizados como entidades y protocolo versionado v2. Al unirse recibe las definiciones del mapa, reconcilia los joints (suaviza errores pequeños y corrige en seco los grandes) y los cambios locales se aplican en caliente a todos los clientes sin reconectar.
+- `src/net/protocol.js`, `src/net/map-sync.js`: constantes compartidas del protocolo (versión, radio de interés e intervalo de snapshots), mundo mínimo del servidor con los objetivos de los joints, estado de joints filtrado por interés y reconciliación de joints en el cliente.
 
 ## Consola: comandos útiles
 
@@ -183,6 +184,7 @@ src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y
 src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones y proyecto .probon
 src/ui/                       Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator y fuentes SDF
 src/mods/                    gestor de mods por capas
+src/net/                     cliente multijugador, protocolo y sincronización de colliders y joints
 src/scripting/               ProbonScript
 src/audio/                   WebAudio, música dinámica y SFX
 src/tests/                   pruebas ejecutables desde la consola

@@ -667,11 +667,19 @@ function buildMultiplayer() {
         }
       },
       onLog: (m) => { toast(m); },
+      onPhysics: (defs) => {
+        const s = $('netPhysics');
+        if (!s) return;
+        const colliders = Array.isArray(defs?.colliders) ? defs.colliders.length : 0;
+        const joints = Array.isArray(defs?.joints) ? defs.joints.length : 0;
+        s.textContent = `Mapa sincronizado: ${colliders} colliders y ${joints} joints.`;
+        s.className = 'badge';
+      },
     });
   }
   const defaultUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   body.innerHTML = `
-    <p class="muted">Servidor autoritativo de Probon: movimiento, tiempo, clima y mundo compartido. Interés espacial por radio; protocolo versionado; los clientes predicen su posición y reconcilian con el servidor.</p>
+    <p class="muted">Servidor autoritativo de Probon: movimiento, tiempo, clima y mundo compartido. Interés espacial por radio; protocolo versionado; los clientes predicen su posición y reconcilian con el servidor. Las definiciones de colliders y joints del proyecto se reciben al unirse, el servidor simula los joints a 60 Hz y sus cambios se aplican en caliente a todos.</p>
     <div class="field-row"><label>Servidor</label><input type="text" id="netUrl" value="${net.url || defaultUrl}"></div>
     <div class="field-row"><label>Nombre</label><input type="text" id="netName" value="${net.name || 'Explorador'}" maxlength="16"></div>
     <div class="tool-row">
@@ -680,6 +688,7 @@ function buildMultiplayer() {
       <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
     </div>
     <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
+    <p class="muted" id="netPhysics">Física del mapa: sin definiciones recibidas.</p>
     <p class="muted">En Preview el servidor Node sirve esta misma app y el WebSocket en /ws. Si abres los archivos sin servidor, el juego sigue funcionando en local.</p>
   `;
   $('netConnect')?.addEventListener('click', () => {
@@ -953,6 +962,11 @@ async function boot() {
         code.emit('sensor', ev);
         if (ev.event) code.emit(ev.event, ev);
       }
+    },
+    // Cambios locales de colliders y joints del mapa: el multijugador los
+    // manda al servidor para aplicarlos en caliente en todos los clientes.
+    mapPhysicsChange: (state) => {
+      if (net && net.connected) net.sendMapPhysics(state);
     },
   };
   game = new SampleGame({ audio, hooks });

@@ -1,8 +1,10 @@
 // Cliente multijugador de Probon: WebSocket autoritativo, interés espacial,
 // protocolo versionado y predicción/reconciliación del jugador local.
 import { FP } from '../core/fixed.js';
+import { PROTOCOL_VERSION } from './protocol.js';
+import { reconcileJointSnapshot } from './map-sync.js';
 
-export const PROTOCOL_VERSION = 1;
+export { PROTOCOL_VERSION };
 const DIR_NAMES = ['down', 'left', 'right', 'up'];
 
 export class NetClient {
@@ -12,6 +14,7 @@ export class NetClient {
     this.onStatus = options.onStatus || (() => {});
     this.onPeers = options.onPeers || (() => {});
     this.onLog = options.onLog || (() => {});
+    this.onPhysics = options.onPhysics || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -23,6 +26,8 @@ export class NetClient {
     this.lastSnapshot = 0;
     this.lastPeers = [];
     this.serverTime = 0;
+    this.physics = null;
+    this.applyingRemote = false;
   }
 
   connect(url) {
@@ -39,7 +44,7 @@ export class NetClient {
     this.ws.addEventListener('open', () => {
       this.connected = true;
       this.onStatus('Conectado, esperando bienvenida…', 'warn');
-      this._send({ t: 'hello', v: PROTOCOL_VERSION, name: this.name });
+      this._send({ t: 'hello', v: PROTOCOL_VERSION, name: this.name, mapPhysics: this._localDefs() });
       this.timer = setInterval(() => this._sendInput(), 50);
     });
     this.ws.addEventListener('message', (ev) => {
@@ -73,6 +78,43 @@ export class NetClient {
     this.onStatus('Sin conexión', 'warn');
   }
 
+  _localDefs() {
+    try { return this.game?.mapPhysics?.getState?.() || null; } catch (err) { return null; }
+  }
+
+  // Aplica definiciones de colliders y joints que llegan del servidor (al unirse
+  // o en caliente) sin reenviarlas de vuelta para no hacer eco.
+  _applyPhysics(raw, reason) {
+    if (!this.game || !raw) return false;
+    this.applyingRemote = true;
+    try {
+      this.game.setMapPhysics(raw, { remote: true });
+    } catch (err) {
+      return false;
+    } finally {
+      this.applyingRemote = false;
+    }
+    let defs = null;
+    try { defs = this.game.mapPhysics?.getState?.() || null; } catch (err) { defs = null; }
+    if (!defs) defs = raw;
+    this.physics = defs;
+    const colliders = Array.isArray(defs?.colliders) ? defs.colliders.length : 0;
+    const joints = Array.isArray(defs?.joints) ? defs.joints.length : 0;
+    this.onLog(`Mapa del proyecto ${reason}: ${colliders} colliders y ${joints} joints.`);
+    this.onPhysics(defs);
+    return true;
+  }
+
+  // Envía las definiciones activas del proyecto al servidor para que las
+  // aplique en caliente a todos los clientes conectados.
+  sendMapPhysics(defs = null) {
+    if (!this.connected || this.applyingRemote) return false;
+    const definitions = defs || this._localDefs();
+    if (!definitions) return false;
+    this._send({ t: 'physics', v: PROTOCOL_VERSION, definitions });
+    return true;
+  }
+
   _send(obj) {
     if (!this.ws || this.ws.readyState !== 1) return;
     try { this.ws.send(JSON.stringify(obj)); } catch (err) { /* se pierde un mensaje */ }
@@ -103,6 +145,12 @@ export class NetClient {
       this.onStatus(`Conectado como jugador ${this.id} · seed ${msg.seed} · protocolo v${msg.v}`, 'ok');
       if (this.game && Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
       if (this.game && msg.weather) this.game.weather.kind = msg.weather;
+      // El servidor siempre manda las definiciones activas del proyecto.
+      if (msg.mapPhysics) this._applyPhysics(msg.mapPhysics, 'recibido del servidor');
+      return;
+    }
+    if (msg.t === 'physics') {
+      this._applyPhysics(msg.definitions, 'actualizado en caliente');
       return;
     }
     if (msg.t === 'snapshot') {
@@ -117,6 +165,7 @@ export class NetClient {
   _onSnapshot(msg) {
     if (!this.game || !this.engine) return;
     this.lastSnapshot = performance.now();
+    if (Array.isArray(msg.joints)) reconcileJointSnapshot(this.game.mapPhysics, msg.joints);
     const players = Array.isArray(msg.players) ? msg.players : [];
     if (Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
     if (msg.weather && typeof msg.weather === 'string') {

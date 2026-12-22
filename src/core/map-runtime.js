@@ -492,6 +492,78 @@ export class MapPhysicsRuntime {
     }
   }
 
+  // Reconcilia un joint del cliente con el estado autoritativo del servidor:
+  // los errores pequeños se suavizan (12 %) y los grandes se corrigen en seco.
+  reconcileJoint(id, state) {
+    if (!state || typeof state !== 'object') return false;
+    const b = this.bindings.get(id);
+    const ecs = this.game?.ecs;
+    if (!b || !ecs) return false;
+    if (!ecs.alive[b.aEntity] || !ecs.alive[b.bEntity] || !ecs.has(b.bEntity, 'transform')) return false;
+    const sx = Number(state.x), sy = Number(state.y);
+    if (!Number.isFinite(sx) || !Number.isFinite(sy)) return false;
+    const SNAP = 1.15, SMOOTH = 0.06, BLEND = 0.12;
+    if (b.kind === 'revolute') {
+      const j = b.joint;
+      const body = j.body;
+      const rad = Number.isFinite(state.rot) ? (state.rot / TURNS) * TAU : null;
+      const target = rad === null ? body.angle : b.restAngle + rad;
+      let d = target - body.angle;
+      d = Math.atan2(Math.sin(d), Math.cos(d));
+      const err = Math.hypot(sx - body.x, sy - body.y);
+      if (Math.abs(d) > 0.5 || err > SNAP) {
+        body.angle += d;
+        body.angularVelocity = 0;
+      } else if (Math.abs(d) > 0.04 || err > SMOOTH) {
+        body.angle += d * BLEND;
+        body.angularVelocity *= 1 - BLEND;
+      } else {
+        return false;
+      }
+      // El cuerpo móvil sigue sobre el círculo del pivote.
+      body.x = j.anchorX + Math.cos(body.angle) * j.length * 0.5;
+      body.y = j.anchorY + Math.sin(body.angle) * j.length * 0.5;
+      this._applyPose(b, body.x, body.y, body.angle - b.restAngle);
+      return true;
+    }
+    if (b.kind === 'prismatic') {
+      const j = b.joint;
+      const axis = j.axis;
+      const proj = (sx - j.anchorX) * axis.x + (sy - j.anchorY) * axis.y;
+      const target = Math.max(j.minDistance, Math.min(j.maxDistance, proj));
+      const err = target - j.distance;
+      if (Math.abs(err) > SNAP) {
+        j.distance = target;
+        j.velocity = 0;
+      } else if (Math.abs(err) > SMOOTH) {
+        j.distance = Math.max(j.minDistance, Math.min(j.maxDistance, j.distance + err * BLEND));
+        j.velocity *= 1 - BLEND;
+      } else {
+        return false;
+      }
+      j._positionBody();
+      this._applyPose(b, j.body.x, j.body.y, null);
+      return true;
+    }
+    const body = b.bBody;
+    const err = Math.hypot(sx - body.x, sy - body.y);
+    if (err > SNAP) {
+      body.x = sx;
+      body.y = sy;
+      body.vx = 0;
+      body.vy = 0;
+    } else if (err > SMOOTH) {
+      body.x += (sx - body.x) * BLEND;
+      body.y += (sy - body.y) * BLEND;
+      body.vx *= 1 - BLEND;
+      body.vy *= 1 - BLEND;
+    } else {
+      return false;
+    }
+    this._applyPose(b, body.x, body.y, null);
+    return true;
+  }
+
   // Un paso fijo de 60 Hz: mueve los joints activos, detecta la entrada y
   // salida en los sensores y aplica las zonas de efecto a los cuerpos dentro.
   frame() {

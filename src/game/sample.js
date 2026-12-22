@@ -781,9 +781,15 @@ export class SampleGame {
   }
 
   // El proyecto decide qué definiciones de colliders y joints están activas
-  // durante la partida; guardar o cargar el proyecto las actualiza.
-  setMapPhysics(raw) {
+  // durante la partida; guardar o cargar el proyecto las actualiza. Un cambio
+  // local avisa a los hooks (el multijugador lo manda en caliente al servidor);
+  // las definiciones que llegan del servidor no se reenvían.
+  setMapPhysics(raw, options = {}) {
     this.mapPhysics.setDefinitions(raw);
+    const state = this.mapPhysics.getState();
+    if (!options || options.remote !== true) {
+      try { this.hooks.mapPhysicsChange?.(state); } catch (err) { /* un hook roto no rompe el juego */ }
+    }
     return this.mapPhysics;
   }
 

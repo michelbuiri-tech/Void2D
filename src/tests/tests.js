@@ -22,7 +22,9 @@ import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import { SampleGame } from '../game/sample.js';
 import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
-import { FP } from '../core/fixed.js';
+import { FP, normTurn } from '../core/fixed.js';
+import { PROTOCOL_VERSION, NetClient } from '../net/client.js';
+import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -1343,6 +1345,138 @@ export function runTests(engine = null, game = null) {
       if (game.countSensor('presionar') !== before + 1) return 'las entradas del sensor no cuentan para las misiones';
       game.setMapPhysics(prevState);
     }
+    return true;
+  });
+
+  test('multijugador: colliders y joints del mapa se sincronizan con el servidor', () => {
+    if (PROTOCOL_VERSION !== 2) return `el protocolo compartido debe ser v2: ${PROTOCOL_VERSION}`;
+    const camp = (id, tx, ty) => ({ type: 'building', id, kind: 'campfire', tx, ty });
+    const door = (id, tx, ty) => ({ type: 'building', id, kind: 'door', tx, ty });
+    const defs = {
+      colliders: [
+        { id: 'colS', shape: 'circle', target: door(2, 6, 4), use: 'sensor', event: 'presionar', radius: 1.5, enabled: true },
+        { id: 'colB', shape: 'box', target: { type: 'entity', id: 7, kind: 'resource', tx: 9, ty: 9 }, ox: 0, oy: 0, w: 1, h: 1, angle: 0, enabled: true },
+      ],
+      joints: [
+        { id: 'jRev', type: 'revolute', a: camp(1, 4, 4), b: door(2, 6, 4), anchorX: 4.5, anchorY: 4.5, minAngle: -0.6, maxAngle: 0.6, motorSpeed: 1.4, motorTorque: 30, damping: 2, enabled: true },
+        { id: 'jPri', type: 'prismatic', a: camp(3, 4, 8), b: door(4, 6, 8), anchorX: 4.5, anchorY: 8.5, axisX: 1, axisY: 0, minDistance: 0, maxDistance: 3, motorSpeed: 1, motorForce: 45, damping: 0, enabled: true },
+        { id: 'jDis', type: 'distance', a: camp(5, 14, 8), b: door(6, 16, 8), restLength: 1, stiffness: 28, damping: 2, impulse: 5, enabled: true },
+      ],
+    };
+    // Mundo mínimo con las entidades que referencian las definiciones (ids 1..8).
+    const mkWorld = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('building', { kind: ['u8', 0], opened: ['u8', 0] });
+      ecs.defineComponent('resource', { tx: ['i32', 0], ty: ['i32', 0] });
+      ecs.defineComponent('actor', { kind: ['u8', 0] });
+      const buildings = new Map();
+      const spots = [
+        ['building', 1, 'campfire', 4, 4], ['building', 2, 'door', 6, 4],
+        ['building', 3, 'campfire', 4, 8], ['building', 4, 'door', 6, 8],
+        ['building', 5, 'campfire', 14, 8], ['building', 6, 'door', 16, 8],
+        ['resource', 7, 'resource', 9, 9], ['actor', 8, 'player', 2, 2],
+      ];
+      for (const [type, id, kind, tx, ty] of spots) {
+        const x = Math.round((tx + 0.5) * FP), y = Math.round((ty + 0.5) * FP);
+        let e;
+        if (type === 'building') {
+          e = ecs.create({ transform: { x, y, rot: 0 }, building: { kind: kind === 'door' ? 3 : 1, opened: 0 } });
+          buildings.set(e, { entityId: e, kind, tx, ty, opened: 0 });
+        } else if (type === 'resource') {
+          e = ecs.create({ transform: { x, y, rot: 0 }, resource: { tx, ty } });
+        } else {
+          e = ecs.create({ transform: { x, y, rot: 0 }, actor: { kind: 0 } });
+        }
+        if (e !== id) throw new Error(`entidad ${e} en lugar de ${id}`);
+      }
+      return { ecs, buildings, playerId: 8, weather: { kind: 'clear', timer: 0 }, timeOfDay: 0 };
+    };
+
+    // 1) El servidor simula los joints con el mismo paso fijo determinista.
+    const simA = buildMapSim(defs);
+    const simB = buildMapSim(defs);
+    for (let i = 0; i < 45; i++) { simA.runtime.frame(); simB.runtime.frame(); }
+    const stA = readJointStates(simA);
+    const stB = readJointStates(simB);
+    if (stA.length !== 3) return `el servidor debe simular 3 joints: ${stA.length}`;
+    if (JSON.stringify(stA) !== JSON.stringify(stB)) return 'la simulación de joints del servidor no es determinista';
+
+    // 2) El cliente con las mismas definiciones llega al mismo estado.
+    const client = mkWorld();
+    client.mapPhysics = new MapPhysicsRuntime({ game: client });
+    client.mapPhysics.setDefinitions(defs);
+    for (let i = 0; i < 45; i++) client.mapPhysics.frame();
+    const tc = client.ecs.component('transform');
+    const bIds = { jRev: 2, jPri: 4, jDis: 6 };
+    for (const s of stA) {
+      const id = bIds[s.id];
+      if (!id) return `joint desconocido del servidor: ${s.id}`;
+      const px = tc.x[id] / FP, py = tc.y[id] / FP;
+      if (Math.abs(px - s.x) > 0.0015 || Math.abs(py - s.y) > 0.0015) return `${s.id} no coincide con el servidor: (${px.toFixed(3)}, ${py.toFixed(3)}) vs (${s.x}, ${s.y})`;
+      if (tc.rot[id] !== s.rot) return `${s.id} giró distinto: ${tc.rot[id]} vs ${s.rot}`;
+    }
+
+    // 3) El interés espacial reparte joints por cercanía al jugador.
+    const near = jointsInInterest(stA, 5, 4, 10).map((j) => j.id);
+    if (!near.includes('jRev') || !near.includes('jPri')) return `faltan joints cerca del jugador: ${near.join(',')}`;
+    if (near.includes('jDis')) return 'el joint lejano llegó fuera del interés';
+
+    // 4) El cliente recibe, aplica en caliente y reconcilia sin reconectar.
+    const netGame = mkWorld();
+    netGame.mapPhysics = new MapPhysicsRuntime({ game: netGame });
+    const netApply = [];
+    let nc = null;
+    netGame.setMapPhysics = (raw, opts) => {
+      netApply.push({
+        remote: !!(opts && opts.remote),
+        applying: !!nc && nc.applyingRemote === true,
+        echo: nc ? nc.sendMapPhysics(defs) : null,
+      });
+      netGame.mapPhysics.setDefinitions(raw);
+      return netGame.mapPhysics;
+    };
+    nc = new NetClient({ game: netGame, engine: {} });
+    const sent = [];
+    nc._send = (obj) => { sent.push(obj); };
+    nc.connected = true;
+    nc._onMessage({ t: 'welcome', v: 2, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
+    if (!netApply.length || !netApply[0].remote || !netApply[0].applying) return 'la bienvenida no aplicó el mapa como remoto';
+    if (netApply[0].echo !== false) return 'aplicar el mapa del servidor devolvió un eco al servidor';
+    if (!nc.physics || nc.physics.colliders.length !== 2 || nc.physics.joints.length !== 3) return 'el cliente no guardó las definiciones recibidas';
+    if (!nc.sendMapPhysics(defs) || sent.length !== 1) return 'el cliente no envió los cambios locales del mapa';
+    if (sent[0].t !== 'physics' || sent[0].v !== PROTOCOL_VERSION) return `mensaje de física inesperado: ${sent[0].t} v${sent[0].v}`;
+    const hot = { ...defs, colliders: defs.colliders.slice(0, 1) };
+    nc._onMessage({ t: 'physics', v: 2, definitions: hot });
+    if (netGame.mapPhysics.colliders.length !== 1) return `el cambio en caliente no se aplicó: ${netGame.mapPhysics.colliders.length}`;
+    if (netApply.length !== 2) return `la física se aplicó ${netApply.length} veces en lugar de 2`;
+
+    const tn = netGame.ecs.component('transform');
+    for (let i = 0; i < 30; i++) netGame.mapPhysics.frame();
+    // Revolute: un giro muy desviado se corrige en seco y sigue en su órbita.
+    const curRot = tn.rot[2];
+    nc._onSnapshot({ players: [], joints: [{ id: 'jRev', x: tn.x[2] / FP, y: tn.y[2] / FP, rot: normTurn(curRot + 1000) }] });
+    if (tn.rot[2] !== normTurn(curRot + 1000)) return `el revolute no se corrigió en seco: ${tn.rot[2]} vs ${normTurn(curRot + 1000)}`;
+    const orbit = Math.hypot(tn.x[2] / FP - 4.5, tn.y[2] / FP - 4.5);
+    if (Math.abs(orbit - 2) > 0.01) return `el revolute reconciliado salió de su órbita: ${orbit.toFixed(2)}`;
+    // Revolute: un error pequeño se suaviza (12 %), sin saltar al objetivo.
+    const r1 = tn.rot[2];
+    nc._onSnapshot({ players: [], joints: [{ id: 'jRev', x: tn.x[2] / FP, y: tn.y[2] / FP, rot: normTurn(r1 + 40) }] });
+    let dr = (tn.rot[2] - r1) % 4096;
+    if (dr > 2048) dr -= 4096;
+    if (dr < -2048) dr += 4096;
+    if (tn.rot[2] === r1 || tn.rot[2] === normTurn(r1 + 40)) return `el revolute no suavizó el error pequeño: ${tn.rot[2]}`;
+    if (dr < 3 || dr > 7) return `el revolute suavizó ${dr} turnos en lugar de ~4.8`;
+    // Prismático: un error grande se corrige en seco y uno pequeño se suaviza.
+    nc._onSnapshot({ players: [], joints: [{ id: 'jPri', x: 4.5, y: 8.5, rot: 0 }] });
+    if (Math.abs(tn.x[4] / FP - 4.5) > 0.0001 || Math.abs(tn.y[4] / FP - 8.5) > 0.0001) return `el prismático no se corrigió en seco: ${(tn.x[4] / FP).toFixed(3)}, ${(tn.y[4] / FP).toFixed(3)}`;
+    nc._onSnapshot({ players: [], joints: [{ id: 'jPri', x: 5.5, y: 8.5, rot: 0 }] });
+    if (Math.abs(tn.x[4] / FP - 4.62) > 0.02) return `el prismático no suavizó el error pequeño: ${(tn.x[4] / FP).toFixed(3)}`;
+    // Distancia: un error grande se corrige en seco y uno pequeño se suaviza.
+    nc._onSnapshot({ players: [], joints: [{ id: 'jDis', x: 40, y: 40, rot: 0 }] });
+    if (tn.x[6] !== Math.round(40 * FP) || tn.y[6] !== Math.round(40 * FP)) return 'el joint distancia no se corrigió en seco';
+    nc._onSnapshot({ players: [], joints: [{ id: 'jDis', x: 40.5, y: 40, rot: 0 }] });
+    if (Math.abs(tn.x[6] / FP - 40.06) > 0.01 || tn.y[6] !== Math.round(40 * FP)) return `el joint distancia no suavizó el error pequeño: ${(tn.x[6] / FP).toFixed(3)}`;
     return true;
   });
 
