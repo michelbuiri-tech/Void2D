@@ -1,7 +1,10 @@
 // Protocolo versionado de Probon para el multijugador autoritativo.
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 export const INTEREST_RADIUS = 24;
 export const SNAPSHOT_MS = 66;
+// Reconexión automática tras caer la conexión: espera inicial y tope (1, 2, 4… s).
+export const RECONNECT_BASE_MS = 1000;
+export const RECONNECT_MAX_MS = 30000;
 // Chat entre jugadores: largo máximo, mensajes guardados en el historial y
 // tiempo que la burbuja sobre un jugador remoto permanece antes de irse.
 export const CHAT_MAX_LENGTH = 160;

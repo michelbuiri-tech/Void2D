@@ -812,14 +812,23 @@ function renderRoomList() {
   }
 }
 
-// La sala actual o la lista de salas según el estado del cliente; los botones
-// se apagan cuando no se pueden usar.
+// La sala actual, la lista de salas o la reconexión según el estado del
+// cliente; los botones se apagan cuando no se pueden usar.
 function syncRoomUi() {
   if (!net) return;
+  const reconnecting = !!net.reconnecting;
+  const reconnectBox = $('netReconnect');
+  if (reconnectBox) reconnectBox.classList.toggle('hidden', !reconnecting);
+  const rtext = $('netReconnectText');
+  if (rtext && reconnecting) {
+    const roomName = (net.room && net.room.name) || (net.rejoin && net.rejoin.roomName) || '';
+    const secs = Math.max(1, Math.round((net.reconnectDelay || 0) / 1000));
+    rtext.textContent = `Conexión perdida${roomName ? ` con la sala «${roomName}»` : ''} · intento ${Math.max(1, net.reconnectAttempt || 1)} · próxima espera ${secs} s.`;
+  }
   const lobby = $('netLobby');
   const inRoom = $('netInRoom');
-  if (lobby) lobby.classList.toggle('hidden', !!net.room);
-  if (inRoom) inRoom.classList.toggle('hidden', !net.room);
+  if (lobby) lobby.classList.toggle('hidden', reconnecting || !!net.room);
+  if (inRoom) inRoom.classList.toggle('hidden', reconnecting || !net.room);
   const info = $('netRoomInfo');
   if (info && net.room) {
     const listed = (net.rooms || []).find((r) => r.id === net.room.id);
@@ -827,10 +836,11 @@ function syncRoomUi() {
     info.textContent = `Sala «${net.room.name}» · ${count}/${net.room.maxPlayers} jugadores${net.room.locked ? ' · con contraseña' : ''}`;
   }
   const setDisabled = (id, disabled) => { const b = $(id); if (b) b.disabled = disabled; };
-  setDisabled('netConnect', net.connected);
-  setDisabled('netClose', !net.connected);
-  setDisabled('netLeaveRoom', !net.room);
-  const noLobby = !net.connected || !!net.room;
+  setDisabled('netConnect', net.connected || reconnecting);
+  setDisabled('netClose', !net.connected && !reconnecting);
+  setDisabled('netCancelReconnect', !reconnecting);
+  setDisabled('netLeaveRoom', !net.room || reconnecting);
+  const noLobby = !net.connected || !!net.room || reconnecting;
   setDisabled('netCreateRoom', noLobby);
   setDisabled('netRooms', noLobby);
   setDisabled('netJoinRoom', noLobby);
@@ -870,6 +880,7 @@ function buildMultiplayer() {
       },
       onRooms: () => { syncRoomUi(); },
       onRoom: () => { syncRoomUi(); },
+      onReconnect: () => { syncRoomUi(); },
       onLog: (m) => { toast(m); },
       onChat: () => { if (chatOpen) renderChatHistory(); },
       onPhysics: (defs) => {
@@ -888,6 +899,12 @@ function buildMultiplayer() {
     <div class="tool-row">
       <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
       <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
+    </div>
+    <div id="netReconnect" class="net-reconnect hidden">
+      <div id="netReconnectText" class="net-reconnect-text">Conexión perdida · reintentando…</div>
+      <div class="tool-row">
+        <button type="button" class="btn ghost small" id="netCancelReconnect" data-focusable>Cancelar reconexión</button>
+      </div>
     </div>
     <div id="netLobby">
       <div class="field-row"><label>Servidor</label><input type="text" id="netUrl" value="${net.url || defaultUrl}"></div>
@@ -930,6 +947,7 @@ function buildMultiplayer() {
     net.connect(url);
   });
   $('netClose')?.addEventListener('click', () => net.disconnect());
+  $('netCancelReconnect')?.addEventListener('click', () => { net.cancelReconnect(); audio.ui('click'); });
   $('netRooms')?.addEventListener('click', () => { net.requestRooms(); audio.ui('click'); });
   $('netCreateRoom')?.addEventListener('click', () => {
     net.name = $('netName')?.value.trim() || 'Explorador';

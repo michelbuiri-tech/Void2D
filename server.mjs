@@ -113,11 +113,12 @@ function applyPhysics(room, raw, { broadcast = true, except = null } = {}) {
   return true;
 }
 
-function joinRoom(client, room, name) {
+function joinRoom(client, room, name, session) {
   const player = createPlayer(room, nextId++, name);
   player.client = client;
   client.player = player;
   client.room = room;
+  client.session = String(session || '').slice(0, 64);
   client.id = player.id;
   room.clients.add(client);
   sendJson(client, {
@@ -137,6 +138,7 @@ function leaveRoom(client) {
   const room = client.room || p.room || null;
   client.player = null;
   client.room = null;
+  client.session = '';
   client.id = 0;
   if (!room) return;
   room.clients.delete(client);
@@ -163,6 +165,25 @@ function chooseWeather(room) {
 
 function playerTileSolid(room, tx, ty) {
   return isSolidTile(baseTileAt(room.seed, Math.floor(tx), Math.floor(ty)));
+}
+
+// Si la misma sesión vuelve a entrar tras una caída de red mientras el
+// servidor aún no había notado el corte, se libera su plaza vieja para no
+// duplicar jugadores ni entidades en la sala.
+function takeOverSession(room, client, session) {
+  const sid = String(session || '').slice(0, 64);
+  if (!sid) return null;
+  for (const c of [...room.clients]) {
+    if (c === client || c.session !== sid) continue;
+    room.clients.delete(c);
+    const old = c.player;
+    c.player = null;
+    c.room = null;
+    c.id = 0;
+    c.session = '';
+    return old ? old.id : true;
+  }
+  return null;
 }
 
 function createPlayer(room, id, name) {
@@ -226,7 +247,7 @@ function handleMessage(client, text) {
     const room = createRoomState(roomName, cleanMaxPlayers(msg.maxPlayers), cleanRoomPassword(msg.password));
     const incoming = normalizeMapPhysics(msg.mapPhysics);
     if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: false });
-    joinRoom(client, room, msg.name);
+    joinRoom(client, room, msg.name, msg.session);
     broadcastRoomList();
     return;
   }
@@ -245,13 +266,17 @@ function handleMessage(client, text) {
       sendRoomError(client, 'room-missing', 'La sala ya no existe. Elige otra de la lista.');
       return;
     }
-    if (room.clients.size >= room.maxPlayers) {
-      sendRoomError(client, 'room-full', `La sala «${room.name}» está llena (${room.clients.size}/${room.maxPlayers}).`);
-      return;
-    }
     const password = cleanRoomPassword(msg.password);
     if (room.passwordHash && hashPassword(password) !== room.passwordHash) {
       sendRoomError(client, 'room-password', `Contraseña incorrecta para la sala «${room.name}».`);
+      return;
+    }
+    // La misma sesión que vuelve libera primero su plaza vieja si seguía ahí.
+    if (takeOverSession(room, client, msg.session)) {
+      console.log(`[probon] sala ${room.id}: sesión reconectada, se libera el puesto viejo`);
+    }
+    if (room.clients.size >= room.maxPlayers) {
+      sendRoomError(client, 'room-full', `La sala «${room.name}» está llena (${room.clients.size}/${room.maxPlayers}).`);
       return;
     }
     // El primer cliente de la sala siembra sus definiciones activas si aún
@@ -260,7 +285,7 @@ function handleMessage(client, text) {
       const incoming = normalizeMapPhysics(msg.mapPhysics);
       if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: true });
     }
-    joinRoom(client, room, msg.name);
+    joinRoom(client, room, msg.name, msg.session);
     broadcastRoomList();
     return;
   }
@@ -561,7 +586,7 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
   socket.setNoDelay(true);
-  const client = { socket, buffer: Buffer.alloc(0), player: null, id: 0, room: null };
+  const client = { socket, buffer: Buffer.alloc(0), player: null, id: 0, room: null, session: '' };
   clients.add(client);
   socket.on('data', (chunk) => {
     try { parseFrames(client, chunk); } catch (err) { console.error('[probon] frame:', err.message); socket.destroy(); }

@@ -4,11 +4,28 @@ import { FP } from '../core/fixed.js';
 import {
   PROTOCOL_VERSION, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
+  RECONNECT_BASE_MS, RECONNECT_MAX_MS,
 } from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
 
 export { PROTOCOL_VERSION };
 const DIR_NAMES = ['down', 'left', 'right', 'up'];
+
+// Identificador de sesión del cliente: el servidor lo usa para liberar la
+// plaza vieja cuando la misma sesión vuelve tras una caída de red.
+function makeSession() {
+  try {
+    const g = globalThis.crypto;
+    if (g && typeof g.getRandomValues === 'function') {
+      const a = new Uint8Array(12);
+      g.getRandomValues(a);
+      let s = '';
+      for (const b of a) s += b.toString(16).padStart(2, '0');
+      return s;
+    }
+  } catch (err) { /* sigue abajo */ }
+  return `s${Date.now().toString(36)}${Math.floor(Math.random() * 0xffffffff).toString(36)}`;
+}
 
 export class NetClient {
   constructor(options = {}) {
@@ -21,6 +38,7 @@ export class NetClient {
     this.onChat = options.onChat || (() => {});
     this.onRooms = options.onRooms || (() => {});
     this.onRoom = options.onRoom || (() => {});
+    this.onReconnect = options.onReconnect || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -39,54 +57,167 @@ export class NetClient {
     this.rooms = [];
     this.room = null;
     this.seed = 0;
+    this.session = makeSession();
+    this.reconnecting = false;
+    this.reconnectTimer = null;
+    this.reconnectAttempt = 0;
+    this.reconnectDelay = 0;
+    this.rejoin = null;
+    this.everOpened = false;
+    this.intentionalClose = false;
   }
 
   // Abre el WebSocket y pide la lista de salas; para entrar o crear una sala
-  // se usa joinRoom o createRoom con la conexión ya abierta.
+  // se usa joinRoom o createRoom con la conexión ya abierta. Si la conexión
+  // se cae, se reintenta con espera creciente conservando URL y nombre.
   connect(url) {
     this.disconnect();
     if (!url) { this.onStatus('URL inválida', 'err'); return; }
     this.url = url;
+    this.everOpened = false;
+    this.intentionalClose = false;
+    this.onStatus('Conectando…', 'warn');
+    if (!this._openSocket()) this.onStatus('No se pudo abrir el WebSocket.', 'err');
+  }
+
+  _openSocket() {
+    let ws;
     try {
-      this.ws = new WebSocket(url);
+      ws = new WebSocket(this.url);
     } catch (err) {
       this.onStatus(`No se pudo abrir WebSocket: ${err.message}`, 'err');
-      return;
+      return false;
     }
-    this.onStatus('Conectando…', 'warn');
-    this.ws.addEventListener('open', () => {
-      this.connected = true;
-      this.onStatus('Conectado · pide o crea una sala', 'warn');
-      this.requestRooms();
-      this.timer = setInterval(() => this._sendInput(), 50);
+    this.ws = ws;
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return;
+      this._onOpen();
     });
-    this.ws.addEventListener('message', (ev) => {
+    ws.addEventListener('message', (ev) => {
+      if (this.ws !== ws) return;
       let msg;
       try { msg = JSON.parse(String(ev.data)); } catch (err) { return; }
       this._onMessage(msg);
     });
-    this.ws.addEventListener('error', () => {
+    ws.addEventListener('error', () => {
+      if (this.ws !== ws) return;
+      // En una reconexión el cierre del socket programa el siguiente intento.
+      if (this.reconnecting) return;
       this.onStatus('Error de conexión. ¿Está el servidor Probon activo?', 'err');
     });
-    this.ws.addEventListener('close', () => {
-      this.connected = false;
-      clearInterval(this.timer);
-      this.timer = null;
-      this.id = 0;
+    ws.addEventListener('close', () => {
+      if (this.ws !== ws) return;
+      this._onClose();
+    });
+    return true;
+  }
+
+  _onOpen() {
+    this.connected = true;
+    this.everOpened = true;
+    clearInterval(this.timer);
+    this.timer = setInterval(() => this._sendInput(), 50);
+    if (this.reconnecting) {
+      this.onStatus('Conexión recuperada · volviendo a la sala…', 'warn');
+      if (!this._sendRejoin()) {
+        this._stopReconnect();
+        this.room = null;
+        this.onRoom(null);
+        this.requestRooms();
+      }
+      return;
+    }
+    this.onStatus('Conectado · pide o crea una sala', 'warn');
+    this.requestRooms();
+  }
+
+  // Cierre inesperado del WebSocket: limpia los jugadores remotos viejos y
+  // reintenta la conexión con espera creciente si ya había conexión.
+  _onClose() {
+    this.ws = null;
+    this.connected = false;
+    clearInterval(this.timer);
+    this.timer = null;
+    this.id = 0;
+    this._clearRemote();
+    if (!this.everOpened || this.intentionalClose || !this.url) {
       this.room = null;
-      this.rooms = [];
-      this._clearRemote();
       this.onStatus('Desconectado del servidor.', 'warn');
+      this.onReconnect(false);
       this.onRoom(null);
       this.onRooms([]);
-    });
+      return;
+    }
+    if (!this.reconnecting) {
+      this.reconnecting = true;
+      this.reconnectAttempt = 0;
+    }
+    this._scheduleReconnect();
+  }
+
+  // Espera creciente: 1, 2, 4… segundos hasta el tope.
+  reconnectDelayFor(attempt) {
+    return Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * (2 ** Math.max(0, Math.trunc(Number(attempt) || 0))));
+  }
+
+  _scheduleReconnect() {
+    clearTimeout(this.reconnectTimer);
+    const delay = this.reconnectDelayFor(this.reconnectAttempt);
+    this.reconnectAttempt++;
+    this.reconnectDelay = delay;
+    const secs = Math.max(1, Math.round(delay / 1000));
+    this.onStatus(`Conexión perdida · reintentando en ${secs} s…`, 'warn');
+    this.onReconnect(true);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.reconnecting || this.intentionalClose) return;
+      if (!this._openSocket()) this._scheduleReconnect();
+    }, delay);
+  }
+
+  _stopReconnect() {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    const was = this.reconnecting;
+    this.reconnecting = false;
+    this.reconnectAttempt = 0;
+    this.reconnectDelay = 0;
+    if (was) this.onReconnect(false);
+  }
+
+  // Cancela la reconexión desde el panel: conserva URL y nombre.
+  cancelReconnect() {
+    const was = this.reconnecting || !!this.room;
+    this.intentionalClose = true;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { try { ws.close(); } catch (err) { /* ignorar */ } }
+    clearInterval(this.timer);
+    this.timer = null;
+    this._stopReconnect();
+    this.connected = false;
+    this.id = 0;
+    this.room = null;
+    this.rejoin = null;
+    this._clearRemote();
+    this.onStatus('Reconexión cancelada.', 'warn');
+    this.onRoom(null);
+    this.onRooms([]);
+    return was;
   }
 
   disconnect() {
-    if (this.ws) {
-      try { this.ws.close(); } catch (err) { /* ignorar */ }
-      this.ws = null;
-    }
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.reconnecting = false;
+    this.reconnectAttempt = 0;
+    this.reconnectDelay = 0;
+    this.rejoin = null;
+    this.everOpened = false;
+    this.intentionalClose = true;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) { try { ws.close(); } catch (err) { /* ignorar */ } }
     clearInterval(this.timer);
     this.timer = null;
     this.connected = false;
@@ -95,8 +226,44 @@ export class NetClient {
     this.rooms = [];
     this._clearRemote();
     this.onStatus('Sin conexión', 'warn');
+    this.onReconnect(false);
     this.onRoom(null);
     this.onRooms([]);
+  }
+
+  // Al volver la conexión se repite la bienvenida en la misma sala con su
+  // contraseña; si la sala se cerró, se vuelve a crear con lo guardado.
+  _sendRejoin() {
+    const r = this.rejoin;
+    if (!r) return false;
+    if (r.room) {
+      this._send({
+        t: 'hello', v: PROTOCOL_VERSION, name: r.name || this.name,
+        room: r.room, password: r.password || '', session: this.session,
+        mapPhysics: this._localDefs(),
+      });
+      return true;
+    }
+    return this._sendCreate(r);
+  }
+
+  _sendCreate(r) {
+    if (!r || !r.roomName) return false;
+    this._send({
+      t: 'createRoom', v: PROTOCOL_VERSION, name: r.name || this.name,
+      roomName: r.roomName, maxPlayers: r.maxPlayers, password: r.password || '',
+      session: this.session, mapPhysics: this._localDefs(),
+    });
+    return true;
+  }
+
+  _failReconnect(message) {
+    this._stopReconnect();
+    this.room = null;
+    this.rejoin = null;
+    this.onStatus(message, 'err');
+    this.onRoom(null);
+    this.requestRooms();
   }
 
   requestRooms() {
@@ -106,20 +273,18 @@ export class NetClient {
   }
 
   // Crea una sala con nombre, jugadores máximos y contraseña opcional, y entra
-  // en ella como su primer jugador.
+  // en ella como su primer jugador. Guarda lo necesario para reconectar.
   createRoom(options = {}) {
     if (!this.connected) return false;
     const roomName = cleanRoomName(options.roomName);
     if (!roomName) return false;
-    this._send({
-      t: 'createRoom', v: PROTOCOL_VERSION,
-      name: options.name || this.name,
-      roomName,
+    const r = {
+      mode: 'create', name: options.name || this.name, room: 0, roomName,
       maxPlayers: cleanMaxPlayers(options.maxPlayers),
       password: cleanRoomPassword(options.password),
-      mapPhysics: this._localDefs(),
-    });
-    return true;
+    };
+    this.rejoin = r;
+    return this._sendCreate(r);
   }
 
   // Entra en una sala de la lista; la contraseña es opcional si la sala no tiene.
@@ -127,11 +292,14 @@ export class NetClient {
     if (!this.connected) return false;
     const id = Number(roomId) || 0;
     if (!id) return false;
+    const pass = cleanRoomPassword(password);
+    this.rejoin = { mode: 'join', name: this.name, room: id, roomName: '', maxPlayers: 0, password: pass };
     this._send({
       t: 'hello', v: PROTOCOL_VERSION,
       name: this.name,
       room: id,
-      password: cleanRoomPassword(password),
+      password: pass,
+      session: this.session,
       mapPhysics: this._localDefs(),
     });
     return true;
@@ -145,6 +313,7 @@ export class NetClient {
     this._send({ t: 'leave', v: PROTOCOL_VERSION });
     this.id = 0;
     this.room = null;
+    this.rejoin = null;
     this.physics = null;
     this._clearRemote();
     this.onStatus('Has salido de la sala.', 'warn');
@@ -265,6 +434,13 @@ export class NetClient {
         seed: Number.isFinite(msg.seed) ? msg.seed : 0,
       } : null;
       this.seed = Number.isFinite(msg.seed) ? msg.seed : 0;
+      // La vuelta conserva la sala para reconectar si vuelve a caer.
+      if (this.rejoin && this.room) {
+        this.rejoin.room = this.room.id;
+        this.rejoin.roomName = this.room.name;
+        this.rejoin.maxPlayers = this.room.maxPlayers;
+      }
+      this._stopReconnect();
       this.onStatus(
         this.room
           ? `Conectado como jugador ${this.id} · sala «${this.room.name}» · seed ${msg.seed} · protocolo v${msg.v}`
@@ -305,7 +481,20 @@ export class NetClient {
       return;
     }
     if (msg.t === 'error') {
-      this.onStatus(String(msg.message || 'Error del servidor'), 'err');
+      const message = String(msg.message || 'Error del servidor');
+      const code = String(msg.code || '');
+      if (this.reconnecting && this.rejoin) {
+        // Si la sala se cerró al quedar vacía, se vuelve a crear con lo guardado.
+        if (code === 'room-missing' && this.rejoin.room && this.rejoin.roomName) {
+          this.rejoin.room = 0;
+          this.onStatus(`La sala se cerró; volviendo a crear «${this.rejoin.roomName}»…`, 'warn');
+          if (!this._sendCreate(this.rejoin)) this._failReconnect(message);
+          return;
+        }
+        this._failReconnect(message);
+        return;
+      }
+      this.onStatus(message, 'err');
     }
   }
 

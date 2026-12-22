@@ -1091,6 +1091,8 @@ input[type="range"] { height: 28px; }
 .net-room-name { font-weight: 800; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-room-meta { color: var(--muted); font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
 .net-room-info { padding: 10px 12px; border-radius: 10px; border: 1.5px solid rgba(125, 214, 177, 0.35); background: rgba(16, 44, 36, 0.55); color: var(--ink); font-size: 13px; font-weight: 700; }
+.net-reconnect { margin: 8px 0; padding: 10px 12px; border-radius: 12px; border: 1.5px solid rgba(242, 183, 88, 0.42); background: rgba(242, 183, 88, 0.08); }
+.net-reconnect-text { color: #ffd99c; font-size: 13px; font-weight: 700; line-height: 1.35; margin-bottom: 4px; }
 .btn:disabled { opacity: 0.45; cursor: default; transform: none; }
 .phy-props h3 { margin-bottom: 6px; }
 .phy-props .field-row { margin: 6px 0; }
