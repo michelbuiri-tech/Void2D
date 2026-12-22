@@ -41,6 +41,8 @@ let hubPrevPaused = false;
 let hubPrevBlock = false;
 let net = null;
 let gameReady = false;
+let chatOpen = false;
+const chatBubbleEls = new Map();
 let activeModal = null;
 let toastTimer = 0;
 let subtitleTimer = 0;
@@ -118,6 +120,146 @@ function subtitle(text, seconds = 2.5) {
   subtitleTimer = setTimeout(() => el.classList.remove('show'), Math.max(600, seconds * 1000));
 }
 
+// ---------- Chat multijugador ----------
+function chatTime(ts) {
+  const d = new Date(Number.isFinite(ts) ? ts : Date.now());
+  return d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function renderChatHistory() {
+  const log = $('chatLog');
+  if (!log) return;
+  const entries = net?.chatLog || [];
+  log.innerHTML = '';
+  if (!entries.length) {
+    const empty = document.createElement('div');
+    empty.className = 'chat-empty muted';
+    empty.textContent = 'Sin mensajes todavía.';
+    log.appendChild(empty);
+    return;
+  }
+  for (const m of entries) {
+    const line = document.createElement('div');
+    line.className = `chat-line${m.own ? ' own' : ''}`;
+    const time = document.createElement('span');
+    time.className = 'chat-time';
+    time.textContent = `[${chatTime(m.time)}]`;
+    const name = document.createElement('b');
+    name.className = 'chat-name';
+    name.textContent = `${m.name}: `;
+    const text = document.createElement('span');
+    text.className = 'chat-text';
+    text.textContent = m.text;
+    line.append(time, name, text);
+    log.appendChild(line);
+  }
+  log.scrollTop = log.scrollHeight;
+}
+
+function updateChatStatus() {
+  const s = $('chatStatus');
+  if (!s) return;
+  if (net && net.connected) {
+    const n = (net.lastPeers || []).length;
+    s.textContent = n
+      ? `Conectado · ${n} ${n === 1 ? 'jugador cerca' : 'jugadores cerca'}. El chat llega a quienes estén dentro del interés espacial.`
+      : 'Conectado · el chat llega a los jugadores dentro del interés espacial.';
+    s.className = 'chat-status';
+  } else {
+    s.textContent = 'Sin conexión: conéctate en Amigos para chatear.';
+    s.className = 'chat-status muted';
+  }
+}
+
+function setChatOpen(open) {
+  chatOpen = !!open;
+  const panel = $('chatPanel');
+  if (panel) panel.classList.toggle('hidden', !chatOpen);
+  const btn = $('btnChat');
+  if (btn) {
+    btn.setAttribute('aria-expanded', chatOpen ? 'true' : 'false');
+    btn.setAttribute('aria-label', chatOpen ? 'Cerrar chat' : 'Abrir chat');
+    const chev = btn.querySelector('.chev');
+    if (chev) chev.textContent = chatOpen ? '▾' : '▸';
+  }
+  if (chatOpen) {
+    renderChatHistory();
+    updateChatStatus();
+    if (engine) {
+      // Al escribir en el chat no debe quedar movimiento ni clics pendientes.
+      engine.input.down.clear();
+      engine.input.clearClicks();
+    }
+    try { $('chatInput')?.focus(); } catch (err) { /* ignorar */ }
+  }
+}
+
+function toggleChat() {
+  if (!engine) return;
+  if (editor?.isOpen() || studio?.isOpen()) return;
+  if (homeHub?.isOpen()) closeHomeHub(false);
+  if (activeModal) closeModal();
+  setChatOpen(!chatOpen);
+  audio.ui('click');
+}
+
+function sendChatMessage() {
+  const input = $('chatInput');
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
+  if (!net || !net.connected) {
+    toast('Conéctate al servidor (Amigos) para chatear.');
+    updateChatStatus();
+    return;
+  }
+  if (!net.sendChat(text)) {
+    toast('No se pudo enviar el mensaje.');
+    return;
+  }
+  input.value = '';
+  try { input.focus(); } catch (err) { /* ignorar */ }
+  audio.ui('click');
+}
+
+// Burbujas con el último mensaje de cada jugador remoto, sobre su sprite y
+// desvaneciéndose al final de su vida.
+function updateChatBubbles() {
+  const layer = $('chatBubbles');
+  if (!layer) return;
+  const active = new Set();
+  if (net && engine && gameReady) {
+    const bubbles = net.getBubbles(performance.now());
+    if (bubbles.length) {
+      const peers = new Map((net.lastPeers || []).map((p) => [p.id, p]));
+      const zoom = engine.renderer?.camera?.zoom || 1;
+      const lift = 30 * zoom + 10;
+      for (const b of bubbles) {
+        const peer = peers.get(b.id);
+        if (!peer) continue;
+        const s = engine.renderer.worldToScreen(peer.x, peer.y);
+        let el = chatBubbleEls.get(b.id);
+        if (!el) {
+          el = document.createElement('div');
+          el.className = 'chat-bubble';
+          layer.appendChild(el);
+          chatBubbleEls.set(b.id, el);
+        }
+        if (el.textContent !== b.text) el.textContent = b.text;
+        el.style.left = `${s.x.toFixed(1)}px`;
+        el.style.top = `${(s.y - lift).toFixed(1)}px`;
+        el.style.opacity = b.alpha.toFixed(2);
+        active.add(b.id);
+      }
+    }
+  }
+  for (const [id, el] of [...chatBubbleEls]) {
+    if (active.has(id)) continue;
+    el.remove();
+    chatBubbleEls.delete(id);
+  }
+}
+
 function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -181,6 +323,7 @@ function syncPauseUi() {
 function openHomeHub() {
   if (!homeHub || !engine) return;
   if (homeHub.isOpen()) return;
+  if (chatOpen) setChatOpen(false);
   if (activeModal) closeModal();
   if (editor?.isOpen()) editor.close();
   if (studio?.isOpen()) studio.close();
@@ -282,6 +425,7 @@ function updateHud(state) {
     caption.title = `Probon · seed ${state.seed}`;
   }
   syncPauseUi();
+  updateChatStatus();
   const now = performance.now();
   if (now - minimapLast > 220) { minimapLast = now; drawMinimap(state); }
 }
@@ -667,6 +811,7 @@ function buildMultiplayer() {
         }
       },
       onLog: (m) => { toast(m); },
+      onChat: () => { if (chatOpen) renderChatHistory(); },
       onPhysics: (defs) => {
         const s = $('netPhysics');
         if (!s) return;
@@ -753,6 +898,18 @@ function bindUi() {
   });
   $('btnSettings')?.addEventListener('click', () => { openSettings(); });
   $('btnMultiplayer')?.addEventListener('click', () => { toggleMultiplayer(); });
+  $('btnChat')?.addEventListener('click', () => { toggleChat(); });
+  $('chatClose')?.addEventListener('click', () => { setChatOpen(false); audio.ui('close'); });
+  $('chatSend')?.addEventListener('click', () => { sendChatMessage(); });
+  $('chatInput')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      sendChatMessage();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setChatOpen(false);
+    }
+  });
   $('btnSave')?.addEventListener('click', () => {
     if (!game) return;
     game.save();
@@ -1053,6 +1210,7 @@ async function boot() {
     updatePauseBannerSafe();
     updateMusicMood(dt);
     updateGamepadUi();
+    updateChatBubbles();
   });
   handleViewportChange();
   setLoading('Listo · colonia de Probon', 100);

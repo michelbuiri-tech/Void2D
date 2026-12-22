@@ -140,6 +140,7 @@ Ya están cubiertos nodos, IA, píxel, optimización, diagnóstico, guardado, ch
 - `server.mjs`: servidor autoritativo a 60 Hz y snapshots a 15 Hz con WebSocket propio (sin dependencias). Interés espacial de 24 tiles, seed compartido, clima/hora del servidor y posiciones autoritativas. Las definiciones de colliders y joints del proyecto activo se siembran con el primer cliente, el servidor simula sus joints con el mismo paso fijo determinista de 60 Hz y reparte su estado dentro del interés espacial.
 - `src/net/client.js`: predicción local del movimiento, reconciliación con snapshots, jugadores remotos renderizados como entidades y protocolo versionado v2. Al unirse recibe las definiciones del mapa, reconcilia los joints (suaviza errores pequeños y corrige en seco los grandes) y los cambios locales se aplican en caliente a todos los clientes sin reconectar.
 - `src/net/protocol.js`, `src/net/map-sync.js`: constantes compartidas del protocolo (versión, radio de interés e intervalo de snapshots), mundo mínimo del servidor con los objetivos de los joints, estado de joints filtrado por interés y reconciliación de joints en el cliente.
+- Chat entre jugadores: un botón en el HUD abre un panel con el historial (nombre y hora) y un campo de escritura táctil grande; el cliente manda los mensajes al servidor y el servidor los reparte sólo a los jugadores dentro del interés espacial. Cada jugador remoto muestra sobre su sprite una burbuja con su último mensaje que se desvanece a los pocos segundos.
 
 ## Consola: comandos útiles
 

@@ -1,7 +1,7 @@
 // Cliente multijugador de Probon: WebSocket autoritativo, interés espacial,
 // protocolo versionado y predicción/reconciliación del jugador local.
 import { FP } from '../core/fixed.js';
-import { PROTOCOL_VERSION } from './protocol.js';
+import { PROTOCOL_VERSION, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText } from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
 
 export { PROTOCOL_VERSION };
@@ -15,6 +15,7 @@ export class NetClient {
     this.onPeers = options.onPeers || (() => {});
     this.onLog = options.onLog || (() => {});
     this.onPhysics = options.onPhysics || (() => {});
+    this.onChat = options.onChat || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -28,6 +29,8 @@ export class NetClient {
     this.serverTime = 0;
     this.physics = null;
     this.applyingRemote = false;
+    this.chatLog = [];
+    this.bubbles = new Map();
   }
 
   connect(url) {
@@ -115,6 +118,44 @@ export class NetClient {
     return true;
   }
 
+  // Envía un mensaje de chat al servidor; el servidor lo reparte sólo a los
+  // jugadores dentro del interés espacial (el remitente recibe su eco con hora).
+  sendChat(text) {
+    if (!this.connected) return false;
+    const clean = cleanChatText(text);
+    if (!clean) return false;
+    this._send({ t: 'chat', v: PROTOCOL_VERSION, text: clean });
+    return true;
+  }
+
+  _onChat(msg) {
+    const text = cleanChatText(msg.text);
+    if (!text) return;
+    const id = Number(msg.id) || 0;
+    const name = String(msg.name || `Jugador ${id}`).slice(0, 16);
+    const time = Number.isFinite(msg.time) ? msg.time : Date.now();
+    const entry = { id, name, text, time, own: id > 0 && id === this.id };
+    this.chatLog.push(entry);
+    if (this.chatLog.length > CHAT_HISTORY) this.chatLog.shift();
+    // La burbuja sobre el sprite es sólo para jugadores remotos.
+    if (!entry.own && id > 0) {
+      this.bubbles.set(id, { id, name, text, until: performance.now() + CHAT_BUBBLE_MS });
+      if (this.bubbles.size > CHAT_HISTORY) this.bubbles.delete(this.bubbles.keys().next().value);
+    }
+    this.onChat(entry);
+  }
+
+  // Burbujas activas con su último mensaje; se desvanecen al final de su vida.
+  getBubbles(now = performance.now()) {
+    const out = [];
+    for (const [id, b] of [...this.bubbles]) {
+      const left = b.until - now;
+      if (left <= 0) { this.bubbles.delete(id); continue; }
+      out.push({ id, name: b.name, text: b.text, alpha: Math.min(1, left / 900) });
+    }
+    return out;
+  }
+
   _send(obj) {
     if (!this.ws || this.ws.readyState !== 1) return;
     try { this.ws.send(JSON.stringify(obj)); } catch (err) { /* se pierde un mensaje */ }
@@ -151,6 +192,10 @@ export class NetClient {
     }
     if (msg.t === 'physics') {
       this._applyPhysics(msg.definitions, 'actualizado en caliente');
+      return;
+    }
+    if (msg.t === 'chat') {
+      this._onChat(msg);
       return;
     }
     if (msg.t === 'snapshot') {
@@ -238,6 +283,7 @@ export class NetClient {
       if (this.game.ecs.alive[ent]) this.game.ecs.destroy(ent);
     }
     this.remote.clear();
+    this.bubbles.clear();
     this.lastPeers = [];
     this.onPeers([]);
   }

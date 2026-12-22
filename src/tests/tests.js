@@ -24,6 +24,7 @@ import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP, normTurn } from '../core/fixed.js';
 import { PROTOCOL_VERSION, NetClient } from '../net/client.js';
+import { CHAT_MAX_LENGTH, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText } from '../net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
 
 function memoryStorage() {
@@ -1477,6 +1478,70 @@ export function runTests(engine = null, game = null) {
     if (tn.x[6] !== Math.round(40 * FP) || tn.y[6] !== Math.round(40 * FP)) return 'el joint distancia no se corrigió en seco';
     nc._onSnapshot({ players: [], joints: [{ id: 'jDis', x: 40.5, y: 40, rot: 0 }] });
     if (Math.abs(tn.x[6] / FP - 40.06) > 0.01 || tn.y[6] !== Math.round(40 * FP)) return `el joint distancia no suavizó el error pequeño: ${(tn.x[6] / FP).toFixed(3)}`;
+    return true;
+  });
+
+  test('multijugador: chat entre jugadores con historial y burbujas', () => {
+    if (CHAT_MAX_LENGTH !== 160 || CHAT_HISTORY < 10 || CHAT_BUBBLE_MS < 1000) return 'constantes del chat inesperadas';
+    // El botón del HUD, el panel y su campo de escritura existen en la interfaz.
+    if (typeof document !== 'undefined') {
+      for (const id of ['btnChat', 'chatPanel', 'chatLog', 'chatInput', 'chatSend', 'chatBubbles', 'chatStatus']) {
+        if (!document.getElementById(id)) return `falta el elemento #${id} del chat`;
+      }
+      if (document.getElementById('chatInput')?.maxLength !== CHAT_MAX_LENGTH) return 'el campo de chat no limita el largo';
+    }
+    const received = [];
+    const gameStub = {
+      mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+      setMapPhysics() { return this.mapPhysics; },
+    };
+    const nc = new NetClient({ game: gameStub, engine: {}, onChat: (entry) => received.push(entry) });
+    const sent = [];
+    nc._send = (obj) => { sent.push(obj); };
+    // Sin conexión no se envían mensajes.
+    if (nc.sendChat('hola') !== false) return 'el chat envió un mensaje sin conexión';
+    nc.connected = true;
+    // El cliente limpia, recorta y limita el texto antes de mandarlo.
+    if (nc.sendChat('   ') !== false) return 'el chat envió un mensaje vacío';
+    if (!nc.sendChat('  hola\u0007 mundo  ') || sent.length !== 1) return 'el cliente no mandó el mensaje';
+    if (sent[0].t !== 'chat' || sent[0].v !== PROTOCOL_VERSION) return `mensaje de chat inesperado: ${sent[0].t} v${sent[0].v}`;
+    if (sent[0].text !== 'hola mundo') return `el texto del chat no se limpió: "${sent[0].text}"`;
+    nc.sendChat('x'.repeat(400));
+    if (sent[1].text.length !== CHAT_MAX_LENGTH) return `el chat no limitó el largo: ${sent[1].text.length}`;
+    nc.id = 2;
+    const t0 = Date.now();
+    // Mensaje de otro jugador: queda en el historial y muestra su burbuja.
+    nc._onMessage({ t: 'chat', v: 2, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
+    if (received.length !== 1 || received[0].own || received[0].name !== 'Ana' || received[0].text !== '¡Hola a todos!' || received[0].time !== t0) return 'el chat no recibió el mensaje del servidor';
+    if (nc.chatLog.length !== 1) return 'el mensaje recibido no quedó en el historial';
+    if (!nc.bubbles.has(5)) return 'el mensaje del jugador remoto no creó su burbuja';
+    const bub = nc.getBubbles(performance.now());
+    if (bub.length !== 1 || bub[0].id !== 5 || bub[0].text !== '¡Hola a todos!' || !(bub[0].alpha > 0.9)) return 'la burbuja del jugador remoto no está activa';
+    const until = nc.bubbles.get(5).until;
+    const fading = nc.getBubbles(until - 450);
+    if (fading.length !== 1 || Math.abs(fading[0].alpha - 0.5) > 0.02) return `la burbuja no se desvanece al final: ${fading[0] ? fading[0].alpha : 'sin burbuja'}`;
+    if (nc.getBubbles(until + 1).length !== 0 || nc.bubbles.size !== 0) return 'la burbuja no desaparece al cumplir su tiempo';
+    // El eco del propio mensaje va al historial pero no crea burbuja propia.
+    nc._onMessage({ t: 'chat', v: 2, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
+    if (!received[1] || !received[1].own) return 'el eco del propio mensaje no se marcó como propio';
+    if (nc.bubbles.has(2)) return 'el propio mensaje creó una burbuja sobre el jugador local';
+    // Un mensaje vacío o de protocolo viejo no ensucia el historial.
+    const before = nc.chatLog.length;
+    nc._onMessage({ t: 'chat', v: 2, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
+    if (nc.chatLog.length !== before) return 'un mensaje vacío entró en el historial';
+    nc._onMessage({ t: 'chat', v: 1, id: 5, name: 'Ana', text: 'viejo', time: t0 + 20 });
+    if (nc.chatLog.length !== before) return 'un mensaje de protocolo viejo entró en el historial';
+    // El historial se queda con los últimos mensajes y la burbuja con el último.
+    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 2, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
+    if (nc.chatLog.length !== CHAT_HISTORY) return `el historial no se limitó: ${nc.chatLog.length}`;
+    if (nc.chatLog[nc.chatLog.length - 1].text !== `m${CHAT_HISTORY + 4}`) return 'el historial no conservó el último mensaje';
+    const lastBub = nc.getBubbles(performance.now());
+    if (lastBub.length !== 1 || lastBub[0].text !== `m${CHAT_HISTORY + 4}`) return 'la burbuja no tomó el último mensaje';
+    // Al limpiar los jugadores remotos (desconexión) se limpian las burbujas.
+    nc._clearRemote();
+    if (nc.getBubbles(performance.now()).length !== 0) return 'las burbujas no se limpiaron al desconectar';
+    // Texto compartido entre servidor y cliente.
+    if (cleanChatText(' a\nb ') !== 'a b') return 'cleanChatText no limpia los controles';
     return true;
   });
 

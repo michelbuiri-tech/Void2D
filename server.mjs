@@ -7,7 +7,7 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
 import { normalizeMapPhysics } from './src/core/map-defs.js';
-import { PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS } from './src/net/protocol.js';
+import { PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS, cleanChatText } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -154,6 +154,25 @@ function handleMessage(client, text) {
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
     applyPhysics(msg.definitions, { broadcast: true, except: client });
+    return;
+  }
+  if (msg.t === 'chat' && client.player) {
+    const p = client.player;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    const text = cleanChatText(msg.text);
+    if (!text) return;
+    // El mensaje sólo llega a los jugadores dentro del interés espacial del
+    // remitente, con su nombre y la hora del servidor.
+    const out = { t: 'chat', v: PROTOCOL, id: p.id, name: p.name, text, time: Date.now() };
+    for (const c of clients) {
+      const o = c.player;
+      if (!o) continue;
+      if (Math.hypot(o.x - p.x, o.y - p.y) > INTEREST_RADIUS) continue;
+      sendJson(c, out);
+    }
     return;
   }
   if (msg.t === 'input' && client.player) {

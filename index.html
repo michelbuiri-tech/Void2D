@@ -61,6 +61,11 @@
     </aside>
 
     <aside id="rightHud" class="hud-column right">
+      <section class="hud-card chat-card">
+        <button type="button" class="card-title" id="btnChat" data-focusable aria-label="Abrir chat" aria-expanded="false" aria-controls="chatPanel">
+          <span><span class="card-ico" data-icon="chat" aria-hidden="true"></span>Chat</span><span class="chev">▸</span>
+        </button>
+      </section>
       <section class="hud-card minimap-card hide-narrow">
         <canvas id="minimap" width="132" height="132" aria-label="Minimapa"></canvas>
         <div class="minimap-caption" id="minimapCaption">Probon · seed 1337</div>
@@ -84,6 +89,7 @@
     </div>
     <div id="toolHint" class="hint">WASD mover · E interactuar · Clic cavar/atacar · Tab crafteo · B construir</div>
     <div id="subtitles" class="subtitles" aria-live="polite" aria-atomic="true"></div>
+    <div id="chatBubbles" aria-hidden="true"></div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
     <div id="crosshair" aria-hidden="true"></div>
 
@@ -96,6 +102,19 @@
       <header class="panel-head"><h2 id="dialogueSpeaker">Anciano</h2><span id="dialogueStep" class="muted"></span></header>
       <p id="dialogueText"></p>
       <div id="dialogueChoices" class="dialogue-choices"></div>
+    </section>
+
+    <section id="chatPanel" class="chat-panel hidden" role="dialog" aria-label="Chat">
+      <header class="panel-head">
+        <h2>Chat</h2>
+        <button type="button" class="icon-btn" id="chatClose" aria-label="Cerrar chat">✕</button>
+      </header>
+      <div id="chatLog" class="chat-log" role="log" aria-live="polite"></div>
+      <p id="chatStatus" class="chat-status muted">Sin conexión: conéctate en Amigos para chatear.</p>
+      <div class="chat-compose">
+        <input type="text" id="chatInput" class="chat-input" placeholder="Escribe un mensaje…" maxlength="160" autocomplete="off" spellcheck="false" enterkeyhint="send" aria-label="Mensaje del chat">
+        <button type="button" class="btn accent chat-send" id="chatSend" data-focusable aria-label="Enviar mensaje"><span class="ico" data-icon="arrowRight" aria-hidden="true"></span><span class="btn-label">Enviar</span></button>
+      </div>
     </section>
 
     <section id="multiplayerPanel" class="modal-panel corners hidden" role="dialog" aria-label="Multijugador">
