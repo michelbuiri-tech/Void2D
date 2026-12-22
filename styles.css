@@ -1082,6 +1082,16 @@ input[type="range"] { height: 28px; }
 @media (pointer: coarse) and (orientation: landscape) and (max-height: 560px) {
   .chat-panel { max-height: min(48%, 200px); }
 }
+
+/* ---------- Multijugador: salas con contraseña ---------- */
+.net-section-title { color: var(--ink); font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; margin: 12px 0 4px; }
+.net-room-list { display: flex; flex-direction: column; gap: 4px; padding: 6px; min-height: 44px; max-height: 170px; overflow-y: auto; }
+.net-room-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; width: 100%; text-align: left; padding: 9px 10px; min-height: 44px; border-radius: 10px; border: 1.5px solid var(--border); background: rgba(16, 44, 36, 0.55); color: var(--ink); }
+.net-room-row.active { border-color: var(--amber); background: rgba(242, 183, 88, 0.12); }
+.net-room-name { font-weight: 800; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net-room-meta { color: var(--muted); font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
+.net-room-info { padding: 10px 12px; border-radius: 10px; border: 1.5px solid rgba(125, 214, 177, 0.35); background: rgba(16, 44, 36, 0.55); color: var(--ink); font-size: 13px; font-weight: 700; }
+.btn:disabled { opacity: 0.45; cursor: default; transform: none; }
 .phy-props h3 { margin-bottom: 6px; }
 .phy-props .field-row { margin: 6px 0; }
 .phy-props input[type="checkbox"] { justify-self: start; }

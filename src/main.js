@@ -40,6 +40,7 @@ let homeHub = null;
 let hubPrevPaused = false;
 let hubPrevBlock = false;
 let net = null;
+let netSelectedRoom = 0;
 let gameReady = false;
 let chatOpen = false;
 const chatBubbleEls = new Map();
@@ -779,6 +780,64 @@ function renderBindings() {
   }
 }
 
+// ---------- Multijugador: salas ----------
+function renderRoomList() {
+  const list = $('netRoomList');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!net || !net.connected) {
+    list.textContent = 'Conéctate para ver las salas.';
+    return;
+  }
+  const rooms = net.rooms || [];
+  if (!rooms.length) {
+    list.textContent = 'No hay salas abiertas: crea la primera.';
+    return;
+  }
+  if (!rooms.some((r) => r.id === netSelectedRoom)) netSelectedRoom = rooms[0].id;
+  for (const r of rooms) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = `net-room-row${r.id === netSelectedRoom ? ' active' : ''}`;
+    row.dataset.room = String(r.id);
+    row.dataset.focusable = '';
+    const name = document.createElement('span');
+    name.className = 'net-room-name';
+    name.textContent = r.name;
+    const meta = document.createElement('span');
+    meta.className = 'net-room-meta';
+    meta.textContent = `${r.players}/${r.maxPlayers} jugadores${r.locked ? ' · con contraseña' : ''}`;
+    row.append(name, meta);
+    list.appendChild(row);
+  }
+}
+
+// La sala actual o la lista de salas según el estado del cliente; los botones
+// se apagan cuando no se pueden usar.
+function syncRoomUi() {
+  if (!net) return;
+  const lobby = $('netLobby');
+  const inRoom = $('netInRoom');
+  if (lobby) lobby.classList.toggle('hidden', !!net.room);
+  if (inRoom) inRoom.classList.toggle('hidden', !net.room);
+  const info = $('netRoomInfo');
+  if (info && net.room) {
+    const listed = (net.rooms || []).find((r) => r.id === net.room.id);
+    const count = listed ? listed.players : (net.room.players || 0);
+    info.textContent = `Sala «${net.room.name}» · ${count}/${net.room.maxPlayers} jugadores${net.room.locked ? ' · con contraseña' : ''}`;
+  }
+  const setDisabled = (id, disabled) => { const b = $(id); if (b) b.disabled = disabled; };
+  setDisabled('netConnect', net.connected);
+  setDisabled('netClose', !net.connected);
+  setDisabled('netLeaveRoom', !net.room);
+  const noLobby = !net.connected || !!net.room;
+  setDisabled('netCreateRoom', noLobby);
+  setDisabled('netRooms', noLobby);
+  setDisabled('netJoinRoom', noLobby);
+  renderRoomList();
+  updateChatStatus();
+}
+
 // ---------- Multijugador ----------
 function toggleMultiplayer() {
   if (!engine) return;
@@ -800,16 +859,17 @@ function buildMultiplayer() {
       },
       onPeers: (peers) => {
         const list = $('netPeers');
-        if (list) {
-          list.innerHTML = '';
-          if (!peers.length) { list.textContent = 'Sin jugadores remotos.'; return; }
-          for (const p of peers) {
-            const d = document.createElement('div');
-            d.textContent = `Jugador ${p.id} · (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) · ${p.name || 'colono'}`;
-            list.appendChild(d);
-          }
+        if (!list) return;
+        list.innerHTML = '';
+        if (!peers.length) { list.textContent = 'Sin jugadores remotos.'; return; }
+        for (const p of peers) {
+          const d = document.createElement('div');
+          d.textContent = `Jugador ${p.id} · (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) · ${p.name || 'colono'}`;
+          list.appendChild(d);
         }
       },
+      onRooms: () => { syncRoomUi(); },
+      onRoom: () => { syncRoomUi(); },
       onLog: (m) => { toast(m); },
       onChat: () => { if (chatOpen) renderChatHistory(); },
       onPhysics: (defs) => {
@@ -824,15 +884,41 @@ function buildMultiplayer() {
   }
   const defaultUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   body.innerHTML = `
-    <p class="muted">Servidor autoritativo de Probon: movimiento, tiempo, clima y mundo compartido. Interés espacial por radio; protocolo versionado; los clientes predicen su posición y reconcilian con el servidor. Las definiciones de colliders y joints del proyecto se reciben al unirse, el servidor simula los joints a 60 Hz y sus cambios se aplican en caliente a todos.</p>
-    <div class="field-row"><label>Servidor</label><input type="text" id="netUrl" value="${net.url || defaultUrl}"></div>
-    <div class="field-row"><label>Nombre</label><input type="text" id="netName" value="${net.name || 'Explorador'}" maxlength="16"></div>
+    <p class="muted">Servidor autoritativo de Probon con varias partidas a la vez: cada sala tiene nombre, jugadores máximos y contraseña opcional, y mantiene su propio mundo, tiempo, clima y definiciones activas de colliders y joints. Elige una sala de la lista o crea una nueva; al salir se libera el puesto y la sala se cierra cuando queda vacía.</p>
     <div class="tool-row">
-      <button type="button" class="btn accent small" id="netConnect" data-focusable>Conectar</button>
-      <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
       <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
+      <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
     </div>
-    <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
+    <div id="netLobby">
+      <div class="field-row"><label>Servidor</label><input type="text" id="netUrl" value="${net.url || defaultUrl}"></div>
+      <div class="field-row"><label>Nombre</label><input type="text" id="netName" value="${net.name || 'Explorador'}" maxlength="16"></div>
+      <div class="tool-row">
+        <button type="button" class="btn accent small" id="netConnect" data-focusable>Conectar</button>
+      </div>
+      <div class="net-section-title">Crear sala</div>
+      <div class="field-row"><label>Sala</label><input type="text" id="netRoomName" placeholder="Nombre de la sala" maxlength="24" autocomplete="off"></div>
+      <div class="field-row"><label>Máximo</label><input type="number" id="netRoomMax" min="1" max="16" step="1" value="4"></div>
+      <div class="field-row"><label>Contraseña</label><input type="password" id="netRoomPass" placeholder="Opcional" maxlength="32" autocomplete="off"></div>
+      <div class="tool-row">
+        <button type="button" class="btn accent small" id="netCreateRoom" data-focusable>Crear sala</button>
+        <button type="button" class="btn ghost small" id="netRooms" data-focusable>Actualizar salas</button>
+      </div>
+      <div class="net-section-title">Salas del servidor</div>
+      <div id="netRoomList" class="log-list net-room-list">Conéctate para ver las salas.</div>
+      <div class="tool-row">
+        <button type="button" class="btn accent small" id="netJoinRoom" data-focusable>Entrar en la sala</button>
+      </div>
+      <p class="muted">La contraseña de arriba sirve para crear la sala y para entrar en una sala con contraseña.</p>
+    </div>
+    <div id="netInRoom" class="hidden">
+      <div class="net-section-title">Sala actual</div>
+      <div id="netRoomInfo" class="net-room-info">—</div>
+      <div class="tool-row">
+        <button type="button" class="btn ghost small" id="netLeaveRoom" data-focusable>Salir de la sala</button>
+      </div>
+      <div class="net-section-title">Jugadores remotos</div>
+      <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
+    </div>
     <p class="muted" id="netPhysics">Física del mapa: sin definiciones recibidas.</p>
     <p class="muted">En Preview el servidor Node sirve esta misma app y el WebSocket en /ws. Si abres los archivos sin servidor, el juego sigue funcionando en local.</p>
   `;
@@ -844,6 +930,39 @@ function buildMultiplayer() {
     net.connect(url);
   });
   $('netClose')?.addEventListener('click', () => net.disconnect());
+  $('netRooms')?.addEventListener('click', () => { net.requestRooms(); audio.ui('click'); });
+  $('netCreateRoom')?.addEventListener('click', () => {
+    net.name = $('netName')?.value.trim() || 'Explorador';
+    if (!net.connected) { toast('Conéctate al servidor primero.'); return; }
+    const roomName = $('netRoomName')?.value.trim() || '';
+    if (!roomName) { toast('Ponle un nombre a la sala.'); $('netRoomName')?.focus(); return; }
+    if (!net.createRoom({ roomName, maxPlayers: $('netRoomMax')?.value, password: $('netRoomPass')?.value || '' })) {
+      toast('No se pudo crear la sala.');
+      return;
+    }
+    audio.ui('click');
+  });
+  $('netJoinRoom')?.addEventListener('click', () => {
+    net.name = $('netName')?.value.trim() || 'Explorador';
+    if (!net.connected) { toast('Conéctate al servidor primero.'); return; }
+    if (!netSelectedRoom || !(net.rooms || []).some((r) => r.id === netSelectedRoom)) { toast('Elige una sala de la lista.'); return; }
+    if (!net.joinRoom(netSelectedRoom, $('netRoomPass')?.value || '')) { toast('No se pudo entrar en la sala.'); return; }
+    audio.ui('click');
+  });
+  $('netLeaveRoom')?.addEventListener('click', () => { net.leaveRoom(); audio.ui('click'); });
+  $('netRoomList')?.addEventListener('click', (e) => {
+    const row = e.target.closest('button[data-room]');
+    if (!row) return;
+    netSelectedRoom = Number(row.dataset.room) || 0;
+    renderRoomList();
+    audio.ui('click');
+  });
+  if (net.physics) {
+    const s = $('netPhysics');
+    if (s) s.textContent = `Mapa sincronizado: ${net.physics.colliders.length} colliders y ${net.physics.joints.length} joints.`;
+  }
+  syncRoomUi();
+  if (net.connected) net.requestRooms();
 }
 
 function updateMusicMood(dt) {

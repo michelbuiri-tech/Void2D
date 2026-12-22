@@ -1,5 +1,6 @@
-// Servidor autoritativo de Probon: sirve la web, atiende WebSocket y simula
-// jugadores a 60 Hz con interés espacial y protocolo versionado, sin deps.
+// Servidor autoritativo de Probon: sirve la web, atiende WebSocket con salas
+// (nombre, jugadores máximos y contraseña opcional) y simula cada partida a
+// 60 Hz con interés espacial y protocolo versionado, sin deps.
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,7 +8,10 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
 import { normalizeMapPhysics } from './src/core/map-defs.js';
-import { PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS, cleanChatText } from './src/net/protocol.js';
+import {
+  PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS, cleanChatText,
+  cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
+} from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -36,38 +40,115 @@ const MIME = {
 const clients = new Set();
 let nextId = 1;
 let tick = 0;
-let timeOfDay = 0.34;
-let weather = 'clear';
-let weatherTimer = 50;
-let lastWeatherRoll = 0;
 const WEATHERS = ['clear', 'cloudy', 'rain', 'storm', 'snow'];
 
-// Definiciones de colliders y joints del proyecto activo en el servidor: el
-// primer cliente que se une las siembra, los cambios locales llegan como
-// «physics» y se aplican en caliente a todos los clientes conectados.
-let activePhysics = normalizeMapPhysics(null);
-let activePhysicsJson = JSON.stringify(activePhysics);
-let mapSim = buildMapSim(activePhysics);
+// Salas: cada una mantiene su propio mundo (tiempo, clima, jugadores y
+// definiciones activas de colliders y joints). El primer cliente de la sala
+// siembra sus definiciones si aún no tiene; los cambios llegan como «physics»
+// y se aplican en caliente a los clientes de esa sala. La sala se cierra al
+// quedar vacía.
+const ROOM_LIMIT = 32;
+const rooms = new Map();
+let nextRoomId = 1;
 
-function applyPhysics(raw, { broadcast = true, except = null } = {}) {
+function hashPassword(password) {
+  return crypto.createHash('sha256').update(String(password ?? '')).digest('hex');
+}
+
+function createRoomState(name, maxPlayers, password) {
+  const id = nextRoomId++;
+  const physics = normalizeMapPhysics(null);
+  const room = {
+    id, name, maxPlayers,
+    passwordHash: password ? hashPassword(password) : null,
+    seed: SEED,
+    start: { x: START.x, y: START.y },
+    tick: 0,
+    timeOfDay: 0.34,
+    weather: 'clear',
+    weatherTimer: 50,
+    activePhysics: physics,
+    activePhysicsJson: JSON.stringify(physics),
+    mapSim: buildMapSim(physics),
+    clients: new Set(),
+    createdAt: Date.now(),
+  };
+  rooms.set(id, room);
+  return room;
+}
+
+function roomListPayload() {
+  return [...rooms.values()]
+    .sort((a, b) => a.id - b.id)
+    .map((r) => ({
+      id: r.id, name: r.name, players: r.clients.size, maxPlayers: r.maxPlayers,
+      locked: !!r.passwordHash,
+    }));
+}
+
+function broadcastRoomList() {
+  const list = roomListPayload();
+  for (const c of clients) sendJson(c, { t: 'roomList', v: PROTOCOL, rooms: list });
+}
+
+function sendRoomError(client, code, message) {
+  sendJson(client, { t: 'error', v: PROTOCOL, code, message });
+  sendJson(client, { t: 'roomList', v: PROTOCOL, rooms: roomListPayload() });
+}
+
+function applyPhysics(room, raw, { broadcast = true, except = null } = {}) {
   const state = normalizeMapPhysics(raw);
   const json = JSON.stringify(state);
-  if (json === activePhysicsJson) return false;
-  activePhysics = state;
-  activePhysicsJson = json;
-  mapSim = buildMapSim(state);
-  console.log(`[probon] física del mapa activa: ${state.colliders.length} colliders y ${state.joints.length} joints`);
+  if (json === room.activePhysicsJson) return false;
+  room.activePhysics = state;
+  room.activePhysicsJson = json;
+  room.mapSim = buildMapSim(state);
+  console.log(`[probon] sala ${room.id}: física del mapa activa: ${state.colliders.length} colliders y ${state.joints.length} joints`);
   if (broadcast) {
-    for (const c of clients) {
+    for (const c of room.clients) {
       if (c === except || !c.player) continue;
-      sendJson(c, { t: 'physics', v: PROTOCOL, definitions: activePhysics });
+      sendJson(c, { t: 'physics', v: PROTOCOL, definitions: room.activePhysics });
     }
   }
   return true;
 }
 
-function chooseWeather() {
-  const roll = (Math.sin(weatherTimer * 12.9898 + timeOfDay * 78.233 + tick * 0.001) * 43758.5453) % 1;
+function joinRoom(client, room, name) {
+  const player = createPlayer(room, nextId++, name);
+  player.client = client;
+  client.player = player;
+  client.room = room;
+  client.id = player.id;
+  room.clients.add(client);
+  sendJson(client, {
+    t: 'welcome', v: PROTOCOL, id: player.id, seed: room.seed,
+    timeOfDay: room.timeOfDay, weather: room.weather,
+    room: { id: room.id, name: room.name, maxPlayers: room.maxPlayers, locked: !!room.passwordHash, players: room.clients.size },
+    mapPhysics: room.activePhysics,
+  });
+  console.log(`[probon] jugador ${player.id} (${player.name}) entró en la sala ${room.id} «${room.name}» (${room.clients.size}/${room.maxPlayers})`);
+}
+
+// Saca al jugador de su sala y libera su puesto; si la sala queda vacía se
+// cierra. El cliente puede seguir conectado para elegir otra sala.
+function leaveRoom(client) {
+  const p = client.player;
+  if (!p) return;
+  const room = client.room || p.room || null;
+  client.player = null;
+  client.room = null;
+  client.id = 0;
+  if (!room) return;
+  room.clients.delete(client);
+  if (room.clients.size === 0) {
+    rooms.delete(room.id);
+    console.log(`[probon] sala ${room.id} «${room.name}» cerrada al quedar vacía`);
+  }
+  broadcastRoomList();
+}
+
+function chooseWeather(room) {
+  const roll = (Math.sin(room.weatherTimer * 12.9898 + room.timeOfDay * 78.233 + tick * 0.001 + room.id * 0.731) * 43758.5453) % 1;
   const r = Math.abs(roll);
   let kind;
   if (r < 0.38) kind = 'clear';
@@ -75,27 +156,26 @@ function chooseWeather() {
   else if (r < 0.86) kind = 'rain';
   else if (r < 0.95) kind = 'storm';
   else kind = 'snow';
-  if (kind === weather) kind = weather === 'clear' ? 'cloudy' : 'clear';
-  weather = kind;
-  weatherTimer = 35 + Math.abs(Math.sin(weatherTimer)) * 35;
-  lastWeatherRoll = tick;
+  if (kind === room.weather) kind = room.weather === 'clear' ? 'cloudy' : 'clear';
+  room.weather = kind;
+  room.weatherTimer = 35 + Math.abs(Math.sin(room.weatherTimer)) * 35;
 }
 
-function playerTileSolid(tx, ty) {
-  return isSolidTile(baseTileAt(SEED, Math.floor(tx), Math.floor(ty)));
+function playerTileSolid(room, tx, ty) {
+  return isSolidTile(baseTileAt(room.seed, Math.floor(tx), Math.floor(ty)));
 }
 
-function createPlayer(id, ws, name) {
+function createPlayer(room, id, name) {
   const offset = (id % 5) - 2;
-  let x = START.x + 0.5, y = START.y + 0.5;
+  let x = room.start.x + 0.5, y = room.start.y + 0.5;
   for (let tries = 0; tries < 16; tries++) {
     const tx = Math.round(x), ty = Math.round(y);
-    if (!playerTileSolid(tx, ty)) break;
+    if (!playerTileSolid(room, tx, ty)) break;
     x += 1.5;
     y += (tries % 2 ? 0.8 : -0.8);
   }
   return {
-    id, ws, name: String(name || `Colono ${id}`).slice(0, 16),
+    id, room, name: String(name || `Colono ${id}`).slice(0, 16),
     x: x + offset * 0.1, y, dir: 0, dx: 0, dy: 0, seq: 0,
     lastInput: Date.now(), joined: Date.now(),
   };
@@ -128,46 +208,87 @@ function handleMessage(client, text) {
   let msg;
   try { msg = JSON.parse(text); } catch (err) { return; }
   if (!msg || typeof msg !== 'object') return;
+  if (msg.t === 'rooms') {
+    sendJson(client, { t: 'roomList', v: PROTOCOL, rooms: roomListPayload() });
+    return;
+  }
+  if (msg.t === 'createRoom') {
+    if (client.player) return;
+    if (rooms.size >= ROOM_LIMIT) {
+      sendRoomError(client, 'rooms-full', 'El servidor ya tiene demasiadas salas abiertas.');
+      return;
+    }
+    const roomName = cleanRoomName(msg.roomName);
+    if (!roomName) {
+      sendRoomError(client, 'room-name', 'La sala necesita un nombre.');
+      return;
+    }
+    const room = createRoomState(roomName, cleanMaxPlayers(msg.maxPlayers), cleanRoomPassword(msg.password));
+    const incoming = normalizeMapPhysics(msg.mapPhysics);
+    if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: false });
+    joinRoom(client, room, msg.name);
+    broadcastRoomList();
+    return;
+  }
+  if (msg.t === 'leave') {
+    if (!client.player) return;
+    const p = client.player;
+    const room = client.room;
+    leaveRoom(client);
+    console.log(`[probon] jugador ${p.id} salió${room ? ` de la sala ${room.id}` : ''}`);
+    return;
+  }
   if (msg.t === 'hello') {
     if (client.player) return;
-    client.player = createPlayer(nextId++, client.socket, msg.name);
-    client.player.client = client;
-    client.id = client.player.id;
-    // El primer cliente siembra las definiciones activas si el servidor aún
-    // no tiene ninguna; el resto las recibe siempre en la bienvenida.
-    if (msg.mapPhysics && !activePhysics.colliders.length && !activePhysics.joints.length) {
-      const incoming = normalizeMapPhysics(msg.mapPhysics);
-      if (incoming.colliders.length || incoming.joints.length) {
-        applyPhysics(incoming, { broadcast: true, except: client });
-      }
+    const room = rooms.get(Number(msg.room) || 0);
+    if (!room) {
+      sendRoomError(client, 'room-missing', 'La sala ya no existe. Elige otra de la lista.');
+      return;
     }
-    sendJson(client, {
-      t: 'welcome', v: PROTOCOL, id: client.player.id, seed: SEED, timeOfDay, weather,
-      mapPhysics: activePhysics,
-    });
-    console.log(`[probon] jugador ${client.player.id} conectado (${client.player.name}); clientes ${[...clients].filter((c) => c.player).length}`);
+    if (room.clients.size >= room.maxPlayers) {
+      sendRoomError(client, 'room-full', `La sala «${room.name}» está llena (${room.clients.size}/${room.maxPlayers}).`);
+      return;
+    }
+    const password = cleanRoomPassword(msg.password);
+    if (room.passwordHash && hashPassword(password) !== room.passwordHash) {
+      sendRoomError(client, 'room-password', `Contraseña incorrecta para la sala «${room.name}».`);
+      return;
+    }
+    // El primer cliente de la sala siembra sus definiciones activas si aún
+    // no tiene ninguna; el resto las recibe siempre en la bienvenida.
+    if (!room.activePhysics.colliders.length && !room.activePhysics.joints.length) {
+      const incoming = normalizeMapPhysics(msg.mapPhysics);
+      if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: true });
+    }
+    joinRoom(client, room, msg.name);
+    broadcastRoomList();
     return;
   }
   if (msg.t === 'physics' && client.player) {
-    if (msg.v !== undefined && msg.v !== PROTOCOL && !client.player.warned) {
-      client.player.warned = true;
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
-    applyPhysics(msg.definitions, { broadcast: true, except: client });
+    applyPhysics(room, msg.definitions, { broadcast: true, except: client });
     return;
   }
   if (msg.t === 'chat' && client.player) {
     const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
     if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
       p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
     const text = cleanChatText(msg.text);
     if (!text) return;
-    // El mensaje sólo llega a los jugadores dentro del interés espacial del
-    // remitente, con su nombre y la hora del servidor.
+    // El mensaje sólo llega a los jugadores de la misma sala dentro del
+    // interés espacial del remitente, con su nombre y la hora del servidor.
     const out = { t: 'chat', v: PROTOCOL, id: p.id, name: p.name, text, time: Date.now() };
-    for (const c of clients) {
+    for (const c of room.clients) {
       const o = c.player;
       if (!o) continue;
       if (Math.hypot(o.x - p.x, o.y - p.y) > INTEREST_RADIUS) continue;
@@ -239,9 +360,13 @@ function parseFrames(client, data) {
 
 function removeClient(client) {
   if (!client) return;
-  if (client.player) console.log(`[probon] jugador ${client.player.id} desconectado`);
+  const p = client.player;
   clients.delete(client);
-  if (client.player) client.player = null;
+  if (p) {
+    leaveRoom(client);
+    console.log(`[probon] jugador ${p.id} desconectado`);
+  }
+  client.room = null;
 }
 
 const AI_PREFIXES = { freemilk: 'FREEMILK_AI', freebuff: 'FREEBUFF_AI', custom: 'AI' };
@@ -436,7 +561,7 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
   socket.setNoDelay(true);
-  const client = { socket, buffer: Buffer.alloc(0), player: null, id: 0 };
+  const client = { socket, buffer: Buffer.alloc(0), player: null, id: 0, room: null };
   clients.add(client);
   socket.on('data', (chunk) => {
     try { parseFrames(client, chunk); } catch (err) { console.error('[probon] frame:', err.message); socket.destroy(); }
@@ -445,52 +570,58 @@ server.on('upgrade', (req, socket) => {
   socket.on('error', () => removeClient(client));
 });
 
-// Simulación autoritativa a 60 Hz.
+// Simulación autoritativa a 60 Hz: cada sala avanza su propio mundo, su tiempo,
+// su clima, el movimiento de sus jugadores y los joints de su mapa.
 setInterval(() => {
   tick++;
-  timeOfDay += TICK / 200;
-  if (timeOfDay >= 1) timeOfDay -= 1;
-  weatherTimer -= TICK;
-  if (weatherTimer <= 0) chooseWeather();
   const now = Date.now();
-  for (const client of clients) {
-    const p = client.player;
-    if (!p) continue;
-    if (now - p.lastInput > 320) { p.dx = 0; p.dy = 0; }
-    if (!p.dx && !p.dy) continue;
-    let dx = p.dx, dy = p.dy;
-    if (dx && dy) { dx *= 0.7071; dy *= 0.7071; }
-    const step = 2.35 * TICK;
-    let nx = p.x + dx * step;
-    let ny = p.y + dy * step;
-    if (!playerTileSolid(nx, ny)) { p.x = nx; p.y = ny; }
-    else if (!playerTileSolid(nx, p.y)) { p.x = nx; }
-    else if (!playerTileSolid(p.x, ny)) { p.y = ny; }
+  for (const room of rooms.values()) {
+    room.tick++;
+    room.timeOfDay += TICK / 200;
+    if (room.timeOfDay >= 1) room.timeOfDay -= 1;
+    room.weatherTimer -= TICK;
+    if (room.weatherTimer <= 0) chooseWeather(room);
+    for (const client of room.clients) {
+      const p = client.player;
+      if (!p) continue;
+      if (now - p.lastInput > 320) { p.dx = 0; p.dy = 0; }
+      if (!p.dx && !p.dy) continue;
+      let dx = p.dx, dy = p.dy;
+      if (dx && dy) { dx *= 0.7071; dy *= 0.7071; }
+      const step = 2.35 * TICK;
+      let nx = p.x + dx * step;
+      let ny = p.y + dy * step;
+      if (!playerTileSolid(room, nx, ny)) { p.x = nx; p.y = ny; }
+      else if (!playerTileSolid(room, nx, p.y)) { p.x = nx; }
+      else if (!playerTileSolid(room, p.x, ny)) { p.y = ny; }
+    }
+    // Los joints del mapa se simulan con el mismo paso fijo determinista que
+    // usan los clientes (60 Hz), así ambos llegan al mismo estado.
+    room.mapSim.runtime.frame();
   }
-  // Los joints del mapa se simulan con el mismo paso fijo determinista que
-  // usan los clientes (60 Hz), así ambos llegan al mismo estado.
-  mapSim.runtime.frame();
 }, 1000 / 60);
 
-// Envío de snapshots a 15 Hz, con interés espacial por cliente.
+// Envío de snapshots a 15 Hz, con interés espacial por jugador y sala.
 setInterval(() => {
-  const all = [...clients].map((c) => c.player).filter(Boolean);
-  const jointStates = readJointStates(mapSim);
-  for (const client of clients) {
-    const me = client.player;
-    if (!me) continue;
-    const players = all
-      .filter((p) => Math.hypot(p.x - me.x, p.y - me.y) <= INTEREST_RADIUS)
-      .map((p) => ({ id: p.id, name: p.name, x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000, dir: p.dir }));
-    sendJson(client, {
-      t: 'snapshot', v: PROTOCOL, tick,
-      timeOfDay: Math.round(timeOfDay * 10000) / 10000,
-      weather, players,
-      joints: jointsInInterest(jointStates, me.x, me.y),
-    });
+  for (const room of rooms.values()) {
+    const all = [...room.clients].map((c) => c.player).filter(Boolean);
+    const jointStates = readJointStates(room.mapSim);
+    for (const client of room.clients) {
+      const me = client.player;
+      if (!me) continue;
+      const players = all
+        .filter((p) => Math.hypot(p.x - me.x, p.y - me.y) <= INTEREST_RADIUS)
+        .map((p) => ({ id: p.id, name: p.name, x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000, dir: p.dir }));
+      sendJson(client, {
+        t: 'snapshot', v: PROTOCOL, tick,
+        timeOfDay: Math.round(room.timeOfDay * 10000) / 10000,
+        weather: room.weather, players,
+        joints: jointsInInterest(jointStates, me.x, me.y),
+      });
+    }
   }
 }, SNAPSHOT_MS);
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[probon] servidor autoritativo en http://0.0.0.0:${PORT} (ws /ws, seed ${SEED})`);
+  console.log(`[probon] servidor autoritativo en http://0.0.0.0:${PORT} (ws /ws, salas, seed ${SEED})`);
 });

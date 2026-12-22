@@ -1,7 +1,10 @@
 // Cliente multijugador de Probon: WebSocket autoritativo, interés espacial,
 // protocolo versionado y predicción/reconciliación del jugador local.
 import { FP } from '../core/fixed.js';
-import { PROTOCOL_VERSION, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText } from './protocol.js';
+import {
+  PROTOCOL_VERSION, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
+  cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
+} from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
 
 export { PROTOCOL_VERSION };
@@ -16,6 +19,8 @@ export class NetClient {
     this.onLog = options.onLog || (() => {});
     this.onPhysics = options.onPhysics || (() => {});
     this.onChat = options.onChat || (() => {});
+    this.onRooms = options.onRooms || (() => {});
+    this.onRoom = options.onRoom || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -31,8 +36,13 @@ export class NetClient {
     this.applyingRemote = false;
     this.chatLog = [];
     this.bubbles = new Map();
+    this.rooms = [];
+    this.room = null;
+    this.seed = 0;
   }
 
+  // Abre el WebSocket y pide la lista de salas; para entrar o crear una sala
+  // se usa joinRoom o createRoom con la conexión ya abierta.
   connect(url) {
     this.disconnect();
     if (!url) { this.onStatus('URL inválida', 'err'); return; }
@@ -46,8 +56,8 @@ export class NetClient {
     this.onStatus('Conectando…', 'warn');
     this.ws.addEventListener('open', () => {
       this.connected = true;
-      this.onStatus('Conectado, esperando bienvenida…', 'warn');
-      this._send({ t: 'hello', v: PROTOCOL_VERSION, name: this.name, mapPhysics: this._localDefs() });
+      this.onStatus('Conectado · pide o crea una sala', 'warn');
+      this.requestRooms();
       this.timer = setInterval(() => this._sendInput(), 50);
     });
     this.ws.addEventListener('message', (ev) => {
@@ -63,8 +73,12 @@ export class NetClient {
       clearInterval(this.timer);
       this.timer = null;
       this.id = 0;
+      this.room = null;
+      this.rooms = [];
       this._clearRemote();
       this.onStatus('Desconectado del servidor.', 'warn');
+      this.onRoom(null);
+      this.onRooms([]);
     });
   }
 
@@ -77,8 +91,66 @@ export class NetClient {
     this.timer = null;
     this.connected = false;
     this.id = 0;
+    this.room = null;
+    this.rooms = [];
     this._clearRemote();
     this.onStatus('Sin conexión', 'warn');
+    this.onRoom(null);
+    this.onRooms([]);
+  }
+
+  requestRooms() {
+    if (!this.connected) return false;
+    this._send({ t: 'rooms', v: PROTOCOL_VERSION });
+    return true;
+  }
+
+  // Crea una sala con nombre, jugadores máximos y contraseña opcional, y entra
+  // en ella como su primer jugador.
+  createRoom(options = {}) {
+    if (!this.connected) return false;
+    const roomName = cleanRoomName(options.roomName);
+    if (!roomName) return false;
+    this._send({
+      t: 'createRoom', v: PROTOCOL_VERSION,
+      name: options.name || this.name,
+      roomName,
+      maxPlayers: cleanMaxPlayers(options.maxPlayers),
+      password: cleanRoomPassword(options.password),
+      mapPhysics: this._localDefs(),
+    });
+    return true;
+  }
+
+  // Entra en una sala de la lista; la contraseña es opcional si la sala no tiene.
+  joinRoom(roomId, password = '') {
+    if (!this.connected) return false;
+    const id = Number(roomId) || 0;
+    if (!id) return false;
+    this._send({
+      t: 'hello', v: PROTOCOL_VERSION,
+      name: this.name,
+      room: id,
+      password: cleanRoomPassword(password),
+      mapPhysics: this._localDefs(),
+    });
+    return true;
+  }
+
+  // Sale de la sala sin cerrar el WebSocket: libera el puesto, limpia los
+  // jugadores remotos y vuelve a pedir la lista de salas.
+  leaveRoom() {
+    if (!this.connected) return false;
+    if (!this.room && !this.id) return false;
+    this._send({ t: 'leave', v: PROTOCOL_VERSION });
+    this.id = 0;
+    this.room = null;
+    this.physics = null;
+    this._clearRemote();
+    this.onStatus('Has salido de la sala.', 'warn');
+    this.onRoom(null);
+    this.requestRooms();
+    return true;
   }
 
   _localDefs() {
@@ -162,7 +234,7 @@ export class NetClient {
   }
 
   _sendInput() {
-    if (!this.connected || !this.ws || !this.game || !this.engine) return;
+    if (!this.connected || !this.ws || !this.room || !this.game || !this.engine) return;
     const mv = this.engine.input.moveVector();
     const t = this.game.ecs.component('transform');
     const pid = this.game.playerId;
@@ -183,11 +255,41 @@ export class NetClient {
     }
     if (msg.t === 'welcome') {
       this.id = msg.id;
-      this.onStatus(`Conectado como jugador ${this.id} · seed ${msg.seed} · protocolo v${msg.v}`, 'ok');
+      const info = msg.room && typeof msg.room === 'object' ? msg.room : null;
+      this.room = info ? {
+        id: Number(info.id) || 0,
+        name: String(info.name || 'Sala').slice(0, 24),
+        maxPlayers: Number(info.maxPlayers) || 0,
+        players: Number(info.players) || 0,
+        locked: !!info.locked,
+        seed: Number.isFinite(msg.seed) ? msg.seed : 0,
+      } : null;
+      this.seed = Number.isFinite(msg.seed) ? msg.seed : 0;
+      this.onStatus(
+        this.room
+          ? `Conectado como jugador ${this.id} · sala «${this.room.name}» · seed ${msg.seed} · protocolo v${msg.v}`
+          : `Conectado como jugador ${this.id} · seed ${msg.seed} · protocolo v${msg.v}`,
+        'ok'
+      );
       if (this.game && Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
       if (this.game && msg.weather) this.game.weather.kind = msg.weather;
       // El servidor siempre manda las definiciones activas del proyecto.
       if (msg.mapPhysics) this._applyPhysics(msg.mapPhysics, 'recibido del servidor');
+      this.onRoom(this.room);
+      return;
+    }
+    if (msg.t === 'roomList') {
+      this.rooms = (Array.isArray(msg.rooms) ? msg.rooms : [])
+        .filter((r) => r && typeof r === 'object')
+        .map((r) => ({
+          id: Number(r.id) || 0,
+          name: String(r.name || 'Sala').slice(0, 24),
+          players: Math.max(0, Number(r.players) || 0),
+          maxPlayers: Math.max(0, Number(r.maxPlayers) || 0),
+          locked: !!r.locked,
+        }))
+        .filter((r) => r.id > 0);
+      this.onRooms(this.rooms);
       return;
     }
     if (msg.t === 'physics') {

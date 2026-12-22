@@ -24,7 +24,10 @@ import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP, normTurn } from '../core/fixed.js';
 import { PROTOCOL_VERSION, NetClient } from '../net/client.js';
-import { CHAT_MAX_LENGTH, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText } from '../net/protocol.js';
+import {
+  CHAT_MAX_LENGTH, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
+  ROOM_DEFAULT_MAX, ROOM_MAX_PLAYERS, cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
+} from '../net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
 
 function memoryStorage() {
@@ -1350,7 +1353,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: colliders y joints del mapa se sincronizan con el servidor', () => {
-    if (PROTOCOL_VERSION !== 2) return `el protocolo compartido debe ser v2: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 3) return `el protocolo compartido debe ser v3: ${PROTOCOL_VERSION}`;
     const camp = (id, tx, ty) => ({ type: 'building', id, kind: 'campfire', tx, ty });
     const door = (id, tx, ty) => ({ type: 'building', id, kind: 'door', tx, ty });
     const defs = {
@@ -1441,14 +1444,14 @@ export function runTests(engine = null, game = null) {
     const sent = [];
     nc._send = (obj) => { sent.push(obj); };
     nc.connected = true;
-    nc._onMessage({ t: 'welcome', v: 2, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
+    nc._onMessage({ t: 'welcome', v: 3, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
     if (!netApply.length || !netApply[0].remote || !netApply[0].applying) return 'la bienvenida no aplicó el mapa como remoto';
     if (netApply[0].echo !== false) return 'aplicar el mapa del servidor devolvió un eco al servidor';
     if (!nc.physics || nc.physics.colliders.length !== 2 || nc.physics.joints.length !== 3) return 'el cliente no guardó las definiciones recibidas';
     if (!nc.sendMapPhysics(defs) || sent.length !== 1) return 'el cliente no envió los cambios locales del mapa';
     if (sent[0].t !== 'physics' || sent[0].v !== PROTOCOL_VERSION) return `mensaje de física inesperado: ${sent[0].t} v${sent[0].v}`;
     const hot = { ...defs, colliders: defs.colliders.slice(0, 1) };
-    nc._onMessage({ t: 'physics', v: 2, definitions: hot });
+    nc._onMessage({ t: 'physics', v: 3, definitions: hot });
     if (netGame.mapPhysics.colliders.length !== 1) return `el cambio en caliente no se aplicó: ${netGame.mapPhysics.colliders.length}`;
     if (netApply.length !== 2) return `la física se aplicó ${netApply.length} veces en lugar de 2`;
 
@@ -1511,7 +1514,7 @@ export function runTests(engine = null, game = null) {
     nc.id = 2;
     const t0 = Date.now();
     // Mensaje de otro jugador: queda en el historial y muestra su burbuja.
-    nc._onMessage({ t: 'chat', v: 2, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
+    nc._onMessage({ t: 'chat', v: 3, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
     if (received.length !== 1 || received[0].own || received[0].name !== 'Ana' || received[0].text !== '¡Hola a todos!' || received[0].time !== t0) return 'el chat no recibió el mensaje del servidor';
     if (nc.chatLog.length !== 1) return 'el mensaje recibido no quedó en el historial';
     if (!nc.bubbles.has(5)) return 'el mensaje del jugador remoto no creó su burbuja';
@@ -1522,17 +1525,17 @@ export function runTests(engine = null, game = null) {
     if (fading.length !== 1 || Math.abs(fading[0].alpha - 0.5) > 0.02) return `la burbuja no se desvanece al final: ${fading[0] ? fading[0].alpha : 'sin burbuja'}`;
     if (nc.getBubbles(until + 1).length !== 0 || nc.bubbles.size !== 0) return 'la burbuja no desaparece al cumplir su tiempo';
     // El eco del propio mensaje va al historial pero no crea burbuja propia.
-    nc._onMessage({ t: 'chat', v: 2, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
+    nc._onMessage({ t: 'chat', v: 3, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
     if (!received[1] || !received[1].own) return 'el eco del propio mensaje no se marcó como propio';
     if (nc.bubbles.has(2)) return 'el propio mensaje creó una burbuja sobre el jugador local';
     // Un mensaje vacío o de protocolo viejo no ensucia el historial.
     const before = nc.chatLog.length;
-    nc._onMessage({ t: 'chat', v: 2, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
+    nc._onMessage({ t: 'chat', v: 3, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
     if (nc.chatLog.length !== before) return 'un mensaje vacío entró en el historial';
     nc._onMessage({ t: 'chat', v: 1, id: 5, name: 'Ana', text: 'viejo', time: t0 + 20 });
     if (nc.chatLog.length !== before) return 'un mensaje de protocolo viejo entró en el historial';
     // El historial se queda con los últimos mensajes y la burbuja con el último.
-    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 2, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
+    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 3, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
     if (nc.chatLog.length !== CHAT_HISTORY) return `el historial no se limitó: ${nc.chatLog.length}`;
     if (nc.chatLog[nc.chatLog.length - 1].text !== `m${CHAT_HISTORY + 4}`) return 'el historial no conservó el último mensaje';
     const lastBub = nc.getBubbles(performance.now());
@@ -1542,6 +1545,91 @@ export function runTests(engine = null, game = null) {
     if (nc.getBubbles(performance.now()).length !== 0) return 'las burbujas no se limpiaron al desconectar';
     // Texto compartido entre servidor y cliente.
     if (cleanChatText(' a\nb ') !== 'a b') return 'cleanChatText no limpia los controles';
+    return true;
+  });
+
+  test('multijugador: salas con contraseña, jugadores máximos y mundos separados', () => {
+    if (PROTOCOL_VERSION !== 3) return `el protocolo compartido debe ser v3: ${PROTOCOL_VERSION}`;
+    if (ROOM_DEFAULT_MAX !== 4 || ROOM_MAX_PLAYERS !== 16) return 'límites de jugadores inesperados';
+    // Limpieza compartida entre servidor y cliente.
+    if (cleanRoomName('  Sala\nA  ') !== 'Sala A') return 'cleanRoomName no limpia el nombre';
+    if (cleanRoomName('x'.repeat(60)).length !== 24) return 'cleanRoomName no limita el nombre';
+    if (cleanRoomPassword(' clave ') !== 'clave') return 'cleanRoomPassword no recorta la contraseña';
+    if (cleanMaxPlayers(undefined) !== ROOM_DEFAULT_MAX || cleanMaxPlayers(99) !== ROOM_MAX_PLAYERS || cleanMaxPlayers(0) !== ROOM_DEFAULT_MAX || cleanMaxPlayers(-2) !== ROOM_DEFAULT_MAX) return 'cleanMaxPlayers no ajusta al rango';
+    if (cleanMaxPlayers(2) !== 2) return 'cleanMaxPlayers no respeta un valor válido';
+    // El panel Multijugador existe; sus campos de salas se crean al abrirlo.
+    if (typeof document !== 'undefined') {
+      for (const id of ['multiplayerPanel', 'multiplayerBody']) {
+        if (!document.getElementById(id)) return `falta el elemento #${id} de las salas`;
+      }
+    }
+    const receivedRooms = [];
+    const roomChanges = [];
+    const gameStub = {
+      weather: { kind: 'clear', timer: 0 }, timeOfDay: 0,
+      mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+      setMapPhysics() { return this.mapPhysics; },
+    };
+    const nc = new NetClient({
+      game: gameStub, engine: {},
+      onRooms: (rooms) => receivedRooms.push(rooms),
+      onRoom: (room) => roomChanges.push(room),
+    });
+    const sent = [];
+    nc._send = (obj) => { sent.push(obj); };
+    // Sin conexión no se pide la lista, ni se crea, ni se entra, ni se sale.
+    if (nc.requestRooms() !== false) return 'pidió salas sin conexión';
+    if (nc.createRoom({ roomName: 'Sala A' }) !== false) return 'creó una sala sin conexión';
+    if (nc.joinRoom(1, '') !== false) return 'entró en una sala sin conexión';
+    if (nc.leaveRoom() !== false) return 'salió de una sala sin conexión';
+    nc.connected = true;
+    nc.name = 'Ana';
+    // Lista de salas del servidor.
+    if (!nc.requestRooms() || sent[0].t !== 'rooms' || sent[0].v !== PROTOCOL_VERSION) return 'el cliente no pidió la lista de salas';
+    nc._onMessage({ t: 'roomList', v: 3, rooms: [
+      { id: 4, name: 'Sala A', players: 1, maxPlayers: 4, locked: true, password: 'secreto' },
+      { id: 5, name: 'Sala B', players: 0, maxPlayers: 8, locked: false },
+    ] });
+    if (!receivedRooms.length || nc.rooms.length !== 2) return 'el cliente no recibió la lista de salas';
+    const first = receivedRooms[0][0];
+    if (first.name !== 'Sala A' || first.players !== 1 || first.maxPlayers !== 4 || !first.locked) return 'la sala de la lista no se leyó bien';
+    if ('password' in first || 'passwordHash' in first) return 'la lista de salas expuso la contraseña';
+    if (receivedRooms[0][1].locked) return 'una sala sin contraseña salió como bloqueada';
+    // Crear una sala: limpia nombre y máximo, y manda contraseña opcional.
+    if (nc.createRoom({ roomName: '  Sala\nNueva ', maxPlayers: 99, password: ' clave ' }) !== true) return 'el cliente no creó la sala';
+    const cr = sent[sent.length - 1];
+    if (cr.t !== 'createRoom' || cr.v !== PROTOCOL_VERSION) return `mensaje de crear sala inesperado: ${cr.t}`;
+    if (cr.roomName !== 'Sala Nueva' || cr.maxPlayers !== ROOM_MAX_PLAYERS || cr.password !== 'clave' || cr.name !== 'Ana') return 'crear sala no limpió sus datos';
+    if (nc.createRoom({ roomName: '   ' }) !== false) return 'creó una sala sin nombre';
+    // Entrar en una sala con contraseña.
+    if (nc.joinRoom(0, '') !== false) return 'entró en la sala 0';
+    if (nc.joinRoom(4, ' clave ') !== true) return 'el cliente no entró en la sala';
+    const jr = sent[sent.length - 1];
+    if (jr.t !== 'hello' || jr.v !== PROTOCOL_VERSION || jr.room !== 4 || jr.password !== 'clave' || jr.name !== 'Ana') return 'entrar en la sala no mandó sus datos';
+    // Bienvenida con la sala y su mundo: tiempo, clima y definiciones activas.
+    const before = roomChanges.length;
+    nc._onMessage({
+      t: 'welcome', v: 3, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain',
+      room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 },
+      mapPhysics: { colliders: [], joints: [] },
+    });
+    if (!nc.room || nc.room.id !== 4 || nc.room.name !== 'Sala A' || nc.room.maxPlayers !== 4 || nc.room.players !== 2 || !nc.room.locked) return 'la bienvenida no guardó la sala';
+    if (roomChanges.length !== before + 1 || !roomChanges[roomChanges.length - 1] || roomChanges[roomChanges.length - 1].id !== 4) return 'entrar en la sala no avisó al panel';
+    if (nc.id !== 7 || nc.seed !== 1337) return 'la bienvenida no guardó jugador y seed';
+    if (gameStub.timeOfDay !== 0.4 || gameStub.weather.kind !== 'rain') return 'la bienvenida no aplicó tiempo y clima de la sala';
+    // Salir: libera el puesto sin cerrar la conexión y vuelve a pedir la lista.
+    if (nc.leaveRoom() !== true) return 'el cliente no salió de la sala';
+    const lv = sent[sent.length - 2];
+    if (!lv || lv.t !== 'leave' || lv.v !== PROTOCOL_VERSION) return 'salir de la sala no mandó el aviso';
+    if (nc.room !== null || nc.id !== 0) return 'salir de la sala no limpió la sesión';
+    if (sent[sent.length - 1].t !== 'rooms') return 'salir de la sala no pidió la lista';
+    if (roomChanges[roomChanges.length - 1] !== null) return 'salir de la sala no avisó al panel';
+    if (nc.leaveRoom() !== false) return 'salió dos veces de la sala';
+    // Un error del servidor (contraseña incorrecta) llega al estado.
+    let lastStatus = null;
+    nc.onStatus = (text, kind) => { lastStatus = { text, kind }; };
+    nc._onMessage({ t: 'error', v: 3, code: 'room-password', message: 'Contraseña incorrecta para la sala «Sala A».' });
+    if (!lastStatus || lastStatus.kind !== 'err' || !lastStatus.text.includes('Contraseña incorrecta')) return 'el error de contraseña no llegó al cliente';
     return true;
   });
 
