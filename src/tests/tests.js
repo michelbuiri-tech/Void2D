@@ -20,6 +20,7 @@ import { VersionStore } from '../studio/versions.js';
 import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import { SampleGame } from '../game/sample.js';
+import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP } from '../core/fixed.js';
 
@@ -1102,6 +1103,246 @@ export function runTests(engine = null, game = null) {
     if (!lastPri || !near(lastPri.minDistance, -1) || !near(lastPri.maxDistance, 16) || !near(lastPri.motorForce, 90)) return 'los cambios del prismático no se guardaron en el proyecto';
     const lastDis = saved.joints.find((j) => j.id === dis.id);
     if (!lastDis || !near(lastDis.restLength, 24) || !near(lastDis.stiffness, 200) || !near(lastDis.impulse, 20)) return 'los cambios del distance no se guardaron en el proyecto';
+    return true;
+  });
+
+  test('mapa: sensores detectan cuerpos con eventos y zonas aplican efectos', () => {
+    // --- Normalización: usos, evento y zona se guardan en el proyecto ---
+    const state = normalizeMapPhysics({
+      colliders: [
+        { id: 's1', shape: 'circle', target: { type: 'building', id: 1, kind: 'campfire', tx: 2, ty: 2 }, radius: 1, use: 'sensor', event: 'presionar' },
+        { id: 'z1', shape: 'box', target: { type: 'building', id: 1, kind: 'campfire', tx: 4, ty: 2 }, w: 2, h: 2, use: 'zone', effect: 'damage', power: 999 },
+        { id: 'z2', shape: 'circle', target: { type: 'building', id: 1, kind: 'campfire', tx: 6, ty: 2 }, radius: 1, use: 'zone', effect: 'brake', power: 4 },
+        { id: 'c1', shape: 'circle', target: { type: 'building', id: 1, kind: 'campfire', tx: 8, ty: 2 }, radius: 1 },
+      ],
+    });
+    if (state.colliders.length !== 4) return `normalización perdió colliders: ${state.colliders.length}`;
+    const [s1, z1, z2, c1] = state.colliders;
+    if (s1.use !== 'sensor' || s1.event !== 'presionar') return 'el sensor no se normalizó con su evento';
+    if (z1.use !== 'zone' || z1.effect !== 'damage' || z1.power !== 50) return `la zona de daño no se normalizó: ${z1.effect} ${z1.power}`;
+    if (z2.use !== 'zone' || z2.effect !== 'brake' || z2.power !== 0.95) return `la zona de freno no se limitó: ${z2.effect} ${z2.power}`;
+    if ((c1.use || 'solid') !== 'solid' || c1.event || c1.effect) return 'el collider sólido recibió campos de sensor o zona';
+    const again = normalizeMapPhysics(JSON.parse(JSON.stringify(state)));
+    if (JSON.stringify(again) !== JSON.stringify(state)) return 'la normalización de sensores y zonas no es estable';
+
+    // --- Runtime sobre un juego de prueba ---
+    const ecs = new ECS(64);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('collider', { type: ['u8', 0], w: ['i32', 0], h: ['i32', 0], r: ['i32', 0], solid: ['u8', 0] });
+    ecs.defineComponent('actor', { kind: ['u8', 0] });
+    ecs.defineComponent('health', { hp: ['i32', 100], maxHp: ['i32', 100] });
+    ecs.defineComponent('sprite', { flash: ['u8', 0] });
+    ecs.defineComponent('resource', { tx: ['i32', 0], ty: ['i32', 0], hp: ['i32', 4], maxHp: ['i32', 4] });
+    ecs.defineComponent('building', { kind: ['u8', 0], opened: ['u8', 0] });
+    const buildings = new Map();
+    const fire = ecs.create({ transform: { x: Math.round(2.5 * FP), y: Math.round(2.5 * FP), rot: 0 }, building: { kind: 1, opened: 0 } });
+    buildings.set(fire, { entityId: fire, kind: 'campfire', tx: 2, ty: 2, opened: 0 });
+    const bt = (kind, id, tx, ty) => ({ type: 'building', id, kind, tx, ty });
+    const at = (tile) => Math.round(tile * FP);
+    const rA = Math.round(0.32 * FP);
+    const player = ecs.create({ transform: { x: at(2.6), y: at(2.5), rot: 0 }, actor: { kind: 0 }, health: { hp: 80, maxHp: 100 }, collider: { r: rA } });
+    const colonist = ecs.create({ transform: { x: at(3.6), y: at(2.5), rot: 0 }, actor: { kind: 1 }, health: { hp: 60, maxHp: 100 }, collider: { r: rA } });
+    const enemy = ecs.create({ transform: { x: at(4.5), y: at(2.5), rot: 0 }, actor: { kind: 2 }, health: { hp: 30, maxHp: 30 }, collider: { r: rA } });
+    const resource = ecs.create({ transform: { x: at(9.5), y: at(9.5), rot: 0 }, resource: { tx: 9, ty: 9, hp: 4, maxHp: 4 }, collider: { r: at(0.22) } });
+    const gameStub = {
+      ecs, buildings, playerId: player, elderId: 0,
+      data: { buildings: { campfire: { name: 'Hoguera' } } },
+      _moveEntity: (id, vx, vy) => {
+        const t = ecs.component('transform');
+        t.x[id] = (t.x[id] | 0) + (vx | 0);
+        t.y[id] = (t.y[id] | 0) + (vy | 0);
+      },
+    };
+    const events = [];
+    const mp = new MapPhysicsRuntime({ game: gameStub, onEvent: (ev) => events.push(ev) });
+    const tf = ecs.component('transform');
+    const hp = ecs.component('health');
+    const res = ecs.component('resource');
+    const sensorDefs = {
+      colliders: [
+        { shape: 'circle', target: bt('campfire', fire, 2, 2), use: 'sensor', event: 'presionar', radius: 3 },
+        { shape: 'circle', target: bt('campfire', fire, 2, 2), use: 'sensor', event: 'apagado', radius: 3, enabled: false },
+      ],
+      joints: [],
+    };
+    mp.setDefinitions(sensorDefs);
+    if (mp.sensors.length !== 1 || mp.solidColliders.length !== 0) return `solo debe actuar el sensor activo (${mp.sensors.length})`;
+    mp.frame();
+    const enters = events.filter((e) => e.type === 'enter');
+    if (enters.length !== 3) return `el sensor no detectó a jugador, colono y limo: ${enters.length}`;
+    const kinds = enters.map((e) => e.kind).sort().join(',');
+    if (kinds !== 'colonist,enemy,player') return `el sensor detectó tipos inesperados: ${kinds}`;
+    if (!enters.every((e) => e.sensor === 'presionar' && e.event === 'presionar:enter' && e.label === 'Círculo 1')) return 'el evento del sensor no lleva su nombre';
+    mp.frame();
+    if (events.length !== 3) return 'el sensor repitió la entrada con el cuerpo dentro';
+    // Los recursos también entran y salen del sensor.
+    tf.x[resource] = at(2.7);
+    tf.y[resource] = at(2.5);
+    mp.frame();
+    if (!events.some((e) => e.type === 'enter' && e.kind === 'resource')) return 'el sensor no detectó al recurso';
+    tf.x[player] = at(12);
+    mp.frame();
+    const exit = events.find((e) => e.type === 'exit');
+    if (!exit || exit.kind !== 'player' || exit.event !== 'presionar:exit') return 'el sensor no emitió la salida del jugador';
+    if (mp.collideCircle(player, at(2.6), at(2.5), rA) !== null) return 'el sensor bloqueó el paso como si fuera sólido';
+    if (mp.blocksPoint(2.5, 2.5, 0.2, 9, 9)) return 'el sensor impidió aparecer recursos';
+
+    // --- Zona de impulso: empuja a los cuerpos fuera del centro ---
+    mp.setDefinitions({
+      colliders: [{ shape: 'circle', target: bt('campfire', fire, 2, 2), use: 'zone', effect: 'impulse', power: 3, radius: 3 }],
+      joints: [],
+    });
+    tf.x[player] = at(2.6); tf.y[player] = at(2.5);
+    tf.x[resource] = at(2.8); tf.y[resource] = at(2.5);
+    const px0 = tf.x[player];
+    mp.frame();
+    const stepImp = Math.round(3 * FP / 60);
+    if (tf.x[player] - px0 !== stepImp) return `el impulso no empujó al jugador: ${tf.x[player] - px0} (esperado ${stepImp})`;
+    if (tf.x[resource] !== at(2.8)) return 'el impulso movió a un recurso quieto';
+    if (mp.collideCircle(player, at(2.6), at(2.5), rA) !== null) return 'la zona bloqueó el paso como si fuera sólida';
+
+    // --- Zona de freno: quita parte del movimiento del cuerpo ---
+    mp.setDefinitions({
+      colliders: [{ shape: 'circle', target: bt('campfire', fire, 2, 2), use: 'zone', effect: 'brake', power: 0.5, radius: 3 }],
+      joints: [],
+    });
+    tf.x[player] = at(4); tf.y[player] = at(2.5);
+    mp.frame(); // fija la posición de referencia del cuerpo
+    const brakeBase = tf.x[player];
+    tf.x[player] += 100; // movimiento de este tick (p. ej. el sistema del jugador)
+    mp.frame();
+    if (tf.x[player] !== brakeBase + 50) return `el freno no redujo el movimiento a la mitad: ${tf.x[player] - brakeBase}`;
+    mp.frame();
+    if (tf.x[player] !== brakeBase + 50) return 'el freno siguió frenando sin movimiento';
+
+    // --- Zona de daño: quita vida mientras el cuerpo está dentro ---
+    mp.setDefinitions({
+      colliders: [{ shape: 'circle', target: bt('campfire', fire, 2, 2), use: 'zone', effect: 'damage', power: 12, radius: 3 }],
+      joints: [],
+    });
+    tf.x[player] = at(2.6); tf.y[player] = at(2.5);
+    tf.x[enemy] = at(4.5); tf.y[enemy] = at(2.5);
+    tf.x[resource] = at(2.7); tf.y[resource] = at(2.5);
+    hp.hp[player] = 80;
+    hp.hp[enemy] = 30;
+    res.hp[resource] = 4;
+    for (let i = 0; i < 5; i++) mp.frame();
+    if (hp.hp[player] !== 79) return `la zona de daño no dañó al jugador: ${hp.hp[player]}`;
+    if (hp.hp[enemy] !== 29) return `la zona de daño no dañó al limo: ${hp.hp[enemy]}`;
+    if (res.hp[resource] !== 3) return `la zona de daño no dañó al recurso: ${res.hp[resource]}`;
+    tf.x[player] = at(12);
+    for (let i = 0; i < 10; i++) mp.frame();
+    if (hp.hp[player] !== 79) return 'la zona de daño siguió dañando fuera de ella';
+
+    // --- Zona de curación: devuelve vida sin pasar del máximo ---
+    mp.setDefinitions({
+      colliders: [{ shape: 'circle', target: bt('campfire', fire, 2, 2), use: 'zone', effect: 'heal', power: 12, radius: 3 }],
+      joints: [],
+    });
+    tf.x[colonist] = at(3.6); tf.y[colonist] = at(2.5);
+    tf.x[resource] = at(2.7); tf.y[resource] = at(2.5);
+    hp.hp[colonist] = 50;
+    res.hp[resource] = 1;
+    for (let i = 0; i < 5; i++) mp.frame();
+    if (hp.hp[colonist] !== 51) return `la zona de curación no curó al colono: ${hp.hp[colonist]}`;
+    if (res.hp[resource] !== 2) return `la zona de curación no curó al recurso: ${res.hp[resource]}`;
+    hp.hp[colonist] = 100;
+    for (let i = 0; i < 20; i++) mp.frame();
+    if (hp.hp[colonist] !== 100) return `la curación pasó del máximo: ${hp.hp[colonist]}`;
+    res.hp[resource] = 4;
+    for (let i = 0; i < 10; i++) mp.frame();
+    if (res.hp[resource] !== 4) return `la curación pasó del máximo del recurso: ${res.hp[resource]}`;
+
+    // --- Misiones: los sensores cuentan para objetivos de tipo «sensor» ---
+    const qm = new QuestManager();
+    qm.add({ id: 'q-sensor', title: 'Pisa el sensor', objectives: [{ type: 'sensor', id: 'presionar', count: 2 }] });
+    qm.accept('q-sensor');
+    let done = false;
+    qm.onComplete = () => { done = true; };
+    if (qm.evaluate({ sensorCount: (id) => (id === 'presionar' ? 1 : 0) }).length !== 0) return 'la misión del sensor se completó con una sola entrada';
+    if (qm.evaluate({ sensorCount: (id) => (id === 'presionar' ? 2 : 0) }).length !== 1 || !done) return 'la misión del sensor no se completó con dos entradas';
+
+    // --- Editor: usos en el panel, sonda de prueba y eventos en el visor ---
+    const editorGame = { ecs, buildings, playerId: player, elderId: 0, data: gameStub.data };
+    const engineStub = {
+      canvas: { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 800 }) },
+      renderer: {
+        screenToWorld: (sx, sy) => ({ x: sx / 32, y: sy / 32 }),
+        worldToScreen: (wx, wy) => ({ x: wx * 32, y: wy * 32 }),
+      },
+    };
+    const editEvents = [];
+    const ed = new MapPhysics({ overlay: false, engine: engineStub, game: editorGame, onChange: (label, key) => editEvents.push({ label, key }) });
+    ed.setTool('circle');
+    const col = ed._createCollider({ shape: 'circle', target: bt('campfire', fire, 2, 2), ox: 0, oy: 0, radius: 1 });
+    if (!col || (col.use || 'solid') !== 'solid') return 'el collider nuevo no empieza siendo sólido';
+    const useSpec = ed.propSpecs().find((s) => s.prop === 'use');
+    if (!useSpec || useSpec.kind !== 'select') return 'el panel no ofrece el uso del collider';
+    if (!ed.applyProp('use', 'sensor') || col.use !== 'sensor' || !col.event) return 'el panel no convirtió el collider en sensor';
+    if (!ed.propSpecs().some((s) => s.prop === 'event' && s.kind === 'text')) return 'el panel del sensor no muestra el evento';
+    if (!ed.applyProp('event', 'presionar') || col.event !== 'presionar') return 'el panel no cambió el evento del sensor';
+    ed.applyProp('event', 'x y!');
+    if (col.event !== 'xy') return 'el evento del sensor no se limpió de caracteres raros';
+    ed.applyProp('event', 'presionar');
+    if (!ed.selectionText().includes('Sensor «presionar»')) return 'la información no describe el sensor';
+    if (!ed.startTest() || ed.testProbes.length !== 1) return 'la prueba no creó la sonda del sensor';
+    for (let i = 0; i < 12; i++) ed.frame(0.1, true);
+    if (!ed.testEvents.some((e) => e.name === 'presionar:enter' && e.text.includes('entra'))) return 'la prueba no mostró la entrada del sensor';
+    if (!ed.testEvents.some((e) => e.name === 'presionar:exit' && e.text.includes('sale'))) return 'la prueba no mostró la salida del sensor';
+    ed.toggleTest();
+    if (ed.testing || ed.testProbes.length !== 0 || ed.testEvents.length !== 0) return 'detener la prueba no limpió las sondas';
+    // Zona de efecto: efecto y potencia en el panel, sonda con daño y curación.
+    if (!ed.applyProp('use', 'zone') || col.use !== 'zone' || col.effect !== 'impulse' || !(col.power > 0)) return 'el panel no convirtió el collider en zona de efecto';
+    const effSpec = ed.propSpecs().find((s) => s.prop === 'effect');
+    if (!effSpec || effSpec.kind !== 'select' || !effSpec.options.some(([v]) => v === 'damage') || !effSpec.options.some(([v]) => v === 'heal')) return 'el panel de la zona no ofrece impulso, freno, daño y curación';
+    if (!ed.applyProp('effect', 'damage')) return 'el panel no cambió el efecto de la zona';
+    if (!ed.applyProp('power', 12) || col.power !== 12) return 'el panel no cambió la potencia de la zona';
+    if (!ed.startTest() || ed.testProbes.length !== 1) return 'la prueba no creó la sonda de la zona';
+    for (let i = 0; i < 15; i++) ed.frame(0.1, true);
+    if (!ed.testEvents.some((e) => e.name === 'zone:damage' && e.text.includes('daño'))) return 'la prueba no mostró el daño de la zona';
+    const pDamage = ed.testProbes[0];
+    if (!pDamage || pDamage.hp >= 100) return `la sonda no perdió vida en la zona de daño: ${pDamage ? pDamage.hp : 'sin sonda'}`;
+    ed.toggleTest();
+    ed.applyProp('effect', 'heal');
+    ed.applyProp('power', 12);
+    if (!ed.startTest()) return 'la prueba no arrancó con la zona de curación';
+    const pHeal = ed.testProbes[0];
+    const hp0 = pHeal ? pHeal.hp : 0;
+    for (let i = 0; i < 15; i++) ed.frame(0.1, true);
+    if (!ed.testEvents.some((e) => e.name === 'zone:heal' && e.text.includes('curación'))) return 'la prueba no mostró la curación de la zona';
+    if (!pHeal || pHeal.hp <= hp0) return `la sonda no ganó vida en la zona de curación: ${pHeal ? pHeal.hp : 'sin sonda'}`;
+    ed.toggleTest();
+    // El proyecto guarda y restaura los usos, el evento y el efecto.
+    const saved = ed.getState();
+    const savedCol = saved.colliders.find((c) => c.id === col.id);
+    if (!savedCol || savedCol.use !== 'zone' || savedCol.effect !== 'heal' || savedCol.power !== 12) return 'el proyecto no guardó la zona de efecto';
+    ed.applyProp('use', 'sensor');
+    ed.applyProp('event', 'presionar');
+    const saved2 = ed.getState();
+    const restored = new MapPhysics({ overlay: false });
+    restored.setState(saved2);
+    const rc = restored.colliders.find((c) => c.id === col.id);
+    if (!rc || rc.use !== 'sensor' || rc.event !== 'presionar') return 'cargar el proyecto no restauró el sensor';
+
+    // --- Juego real: toma los sensores y zonas del proyecto y reparte eventos ---
+    if (game && game.mapPhysics && typeof game.setMapPhysics === 'function') {
+      const prevState = game.mapPhysics.getState();
+      const saveBefore = JSON.stringify(game.serialize());
+      game.setMapPhysics({
+        colliders: [
+          { shape: 'circle', target: { type: 'building', id: 1, kind: 'campfire', tx: 0, ty: 0 }, use: 'sensor', event: 'presionar', radius: 2 },
+          { shape: 'box', target: { type: 'building', id: 1, kind: 'campfire', tx: 0, ty: 0 }, use: 'zone', effect: 'heal', power: 4, w: 2, h: 2 },
+          { shape: 'circle', target: { type: 'building', id: 1, kind: 'campfire', tx: 0, ty: 0 }, radius: 1 },
+        ],
+        joints: [],
+      });
+      if (game.mapPhysics.sensors.length !== 1 || game.mapPhysics.zones.length !== 1 || game.mapPhysics.solidColliders.length !== 1) return 'el juego no separó sensores, zonas y colliders sólidos';
+      if (JSON.stringify(game.serialize()) !== saveBefore) return 'aplicar sensores y zonas alteró el guardado';
+      const before = game.countSensor('presionar');
+      game._onMapEvent({ type: 'enter', sensor: 'presionar', event: 'presionar:enter', entity: game.playerId, kind: 'player', tx: 0, ty: 0 });
+      if (game.countSensor('presionar') !== before + 1) return 'las entradas del sensor no cuentan para las misiones';
+      game.setMapPhysics(prevState);
+    }
     return true;
   });
 

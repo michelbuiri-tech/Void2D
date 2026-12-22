@@ -941,6 +941,19 @@ async function boot() {
     onModError: (id, msg) => {
       diagnostics.capture(new Error(msg), { source: `mod:${id}`, file: `mods/${id}.pbs`, hint: 'Corrige el script del mod y pulsa Validar y aplicar.' });
     },
+    // Eventos de los sensores del mapa: los reciben los mods y ProbonScript.
+    mapEvent: (ev) => {
+      if (!ev) return;
+      if (mods) {
+        mods.emit('sensor', ev);
+        if (ev.event) mods.emit(ev.event, ev);
+      }
+      const code = studio?.engineCode;
+      if (code) {
+        code.emit('sensor', ev);
+        if (ev.event) code.emit(ev.event, ev);
+      }
+    },
   };
   game = new SampleGame({ audio, hooks });
   setLoading('Cargando mods por capas…', 28);

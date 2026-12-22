@@ -11,6 +11,19 @@ export const MAP_PHYSICS_LIMIT = { colliders: 64, joints: 64, points: 12 };
 export const SHAPE_LABELS = { circle: 'Círculo', box: 'Caja', polygon: 'Polígono' };
 export const JOINT_LABELS = { revolute: 'Revolute', prismatic: 'Prismático', distance: 'Distancia' };
 
+// Usos de un collider: sólido (choca), sensor (entrada/salida) y zona de efecto.
+export const MAP_COLLIDER_USES = ['solid', 'sensor', 'zone'];
+export const MAP_ZONE_EFFECTS = ['impulse', 'brake', 'damage', 'heal'];
+export const MAP_COLLIDER_USE_LABELS = { solid: 'Sólido', sensor: 'Sensor', zone: 'Zona de efecto' };
+export const MAP_ZONE_EFFECT_LABELS = { impulse: 'Impulso', brake: 'Freno', damage: 'Daño', heal: 'Curación' };
+export const MAP_ZONE_POWER_RANGES = { impulse: [0.5, 12], brake: [0.1, 0.95], damage: [0.5, 50], heal: [0.5, 50] };
+export const MAP_ZONE_EFFECT_DEFAULTS = { impulse: 3, brake: 0.5, damage: 4, heal: 4 };
+
+export function normalizeEventName(v, index = 0) {
+  const clean = String(v == null ? '' : v).replace(/[^a-zA-Z0-9_:-]/g, '').slice(0, 24);
+  return clean || `sensor${index + 1}`;
+}
+
 export function num(v, min, max, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback;
@@ -36,6 +49,62 @@ export function pointInPolygon(x, y, pts) {
 export function targetKey(t) {
   if (!t) return '';
   return `${t.type}:${t.kind}:${t.tx | 0},${t.ty | 0}`;
+}
+
+// Empuja un círculo (en tiles) fuera de una forma del mapa (círculo o
+// polígono): devuelve la nueva posición del centro o null si no la toca.
+// La usan la física del mapa y las sondas de prueba del editor.
+export function resolveCircleShape(cx, cy, r, shape) {
+  if (!shape) return null;
+  if (shape.shape === 'circle') {
+    const dx = cx - shape.cx, dy = cy - shape.cy;
+    const minD = r + shape.r;
+    const d2 = dx * dx + dy * dy;
+    if (d2 >= minD * minD) return null;
+    let d = Math.sqrt(d2);
+    let nx = dx, ny = dy;
+    if (d < 1e-9) { nx = 1; ny = 0; d = 1; }
+    const push = minD - d;
+    return { x: cx + (nx / d) * push, y: cy + (ny / d) * push };
+  }
+  const pts = shape.points;
+  if (!pts || pts.length < 3) return null;
+  const inside = pointInPolygon(cx, cy, pts);
+  // Punto y borde más cercanos del polígono.
+  let qx = 0, qy = 0, qd2 = Infinity, ex = 0, ey = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    const ex0 = b.x - a.x, ey0 = b.y - a.y;
+    const len2 = ex0 * ex0 + ey0 * ey0;
+    let t = len2 > 0 ? ((cx - a.x) * ex0 + (cy - a.y) * ey0) / len2 : 0;
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    const px0 = a.x + ex0 * t, py0 = a.y + ey0 * t;
+    const dx0 = cx - px0, dy0 = cy - py0;
+    const d2 = dx0 * dx0 + dy0 * dy0;
+    if (d2 < qd2) { qd2 = d2; qx = px0; qy = py0; ex = ex0; ey = ey0; }
+  }
+  if (inside) {
+    // El centro está dentro: sale por el borde más cercano y queda a un radio.
+    let nx = qx - cx, ny = qy - cy;
+    const d = Math.hypot(nx, ny);
+    if (d > 1e-9) { nx /= d; ny /= d; }
+    else {
+      const len = Math.hypot(ex, ey) || 1;
+      nx = ey / len; ny = -ex / len;
+      if (pointInPolygon(qx + nx * 0.01, qy + ny * 0.01, pts)) { nx = -nx; ny = -ny; }
+    }
+    return { x: qx + nx * r, y: qy + ny * r };
+  }
+  if (qd2 >= r * r) return null;
+  const d = Math.sqrt(qd2);
+  let nx = cx - qx, ny = cy - qy;
+  if (d < 1e-9) {
+    const len = Math.hypot(ex, ey) || 1;
+    nx = ey / len; ny = -ex / len;
+    if (pointInPolygon(cx + nx * 0.01, cy + ny * 0.01, pts)) { nx = -nx; ny = -ny; }
+    return { x: qx + nx * r, y: qy + ny * r };
+  }
+  return { x: qx + (nx / d) * r, y: qy + (ny / d) * r };
 }
 
 export function normalizeTarget(raw) {
@@ -91,6 +160,14 @@ function normalizeCollider(raw, index, used) {
     }
     if (pts.length < 3) return null;
     out.points = pts;
+  }
+  out.use = MAP_COLLIDER_USES.includes(raw.use) ? raw.use : 'solid';
+  if (out.use === 'sensor') {
+    out.event = normalizeEventName(raw.event, index);
+  } else if (out.use === 'zone') {
+    out.effect = MAP_ZONE_EFFECTS.includes(raw.effect) ? raw.effect : 'impulse';
+    const range = MAP_ZONE_POWER_RANGES[out.effect];
+    out.power = round3(num(raw.power, range[0], range[1], MAP_ZONE_EFFECT_DEFAULTS[out.effect]));
   }
   return out;
 }

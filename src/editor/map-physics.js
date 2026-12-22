@@ -5,14 +5,20 @@ import { Body, RevoluteJoint, PrismaticJoint, DistanceJoint, LAB_DT } from '../c
 import { FP } from '../core/fixed.js';
 import {
   MAP_PHYSICS_VERSION, MAP_COLLIDER_SHAPES, MAP_JOINT_TYPES, MAP_PHYSICS_TOOLS, MAP_PHYSICS_LIMIT,
-  SHAPE_LABELS, JOINT_LABELS, num, round3, rotate, pointInPolygon, targetKey, normalizeTarget,
-  normalizeMapPhysics,
+  SHAPE_LABELS, JOINT_LABELS, MAP_COLLIDER_USES, MAP_ZONE_EFFECTS, MAP_COLLIDER_USE_LABELS,
+  MAP_ZONE_EFFECT_LABELS, MAP_ZONE_POWER_RANGES, MAP_ZONE_EFFECT_DEFAULTS, normalizeEventName,
+  num, round3, rotate, pointInPolygon, targetKey, normalizeTarget, normalizeMapPhysics,
+  resolveCircleShape,
 } from '../core/map-defs.js';
 
 export {
   MAP_PHYSICS_VERSION, MAP_COLLIDER_SHAPES, MAP_JOINT_TYPES, MAP_PHYSICS_TOOLS, MAP_PHYSICS_LIMIT,
   normalizeMapPhysics,
 };
+
+// Colores del overlay para los usos de collider (sólido, sensor y zona).
+const USE_COLORS = { solid: '#8fe5bf', sensor: '#7fc8f8', zone: '#e6b86a' };
+const ZONE_COLORS = { impulse: '#8fc8f0', brake: '#c9c9df', damage: '#ff9a8a', heal: '#9fe8b0' };
 
 function distToSegment(px, py, ax, ay, bx, by) {
   const dx = bx - ax, dy = by - ay;
@@ -45,6 +51,8 @@ export class MapPhysics {
     this._gizmoPointerId = undefined;
     this.testing = false;
     this.testJoints = [];
+    this.testProbes = [];
+    this.testEvents = [];
     this.testPoses = new Map();
     this.testAcc = 0;
     this.testTime = 0;
@@ -139,8 +147,8 @@ export class MapPhysics {
     const polygonDraft = this.draft && this.draft.shape === 'polygon';
     const hints = {
       off: total,
-      circle: 'Collider círculo: toca y arrastra desde el centro sobre una entidad o edificio.',
-      box: 'Collider caja: toca y arrastra desde una esquina sobre una entidad o edificio.',
+      circle: 'Collider círculo: toca y arrastra desde el centro sobre una entidad o edificio. Su uso (sólido, sensor o zona) se cambia en Propiedades.',
+      box: 'Collider caja: toca y arrastra desde una esquina sobre una entidad o edificio. Su uso (sólido, sensor o zona) se cambia en Propiedades.',
       polygon: polygonDraft
         ? `Polígono: ${this.draft.points.length}/12 puntos. Toca el primer punto o pulsa «Cerrar polígono».`
         : 'Collider polígono: toca puntos sobre una entidad o edificio.',
@@ -159,7 +167,10 @@ export class MapPhysics {
     let out = hints[this.tool] || total;
     if (this.testing) {
       const mode = this.testAuto ? 'auto' : this.testMotor === 0 ? 'parado' : this.testMotor > 0 ? 'motor +' : 'motor −';
-      out = `Probando ${this.testJoints.length} joint${this.testJoints.length === 1 ? '' : 's'} · ${mode} · ${this.testTime.toFixed(1)} s — ${out}`;
+      const nj = `${this.testJoints.length} joint${this.testJoints.length === 1 ? '' : 's'}`;
+      const np = `${this.testProbes.length} sonda${this.testProbes.length === 1 ? '' : 's'}`;
+      const last = this.testEvents.length ? ` · último: ${this.testEvents[this.testEvents.length - 1].text}` : '';
+      out = `Probando ${nj} y ${np} · ${mode} · ${this.testTime.toFixed(1)} s${last} — ${out}`;
     }
     return out;
   }
@@ -173,7 +184,13 @@ export class MapPhysics {
       const c = this.colliders.find((x) => x.id === this.selected.id);
       if (!c) return '';
       const geo = c.shape === 'circle' ? `radio ${c.radius} tiles` : c.shape === 'box' ? `${c.w}×${c.h} tiles` : `${c.points.length} puntos`;
-      return `Seleccionado: ${c.name} · ${SHAPE_LABELS[c.shape]} sobre ${c.target.label} (${c.target.tx},${c.target.ty}) · ${geo}`;
+      const use = c.use || 'solid';
+      const role = use === 'sensor'
+        ? `Sensor «${c.event}» sobre ${c.target.label} (${c.target.tx},${c.target.ty})`
+        : use === 'zone'
+          ? `Zona de ${(MAP_ZONE_EFFECT_LABELS[c.effect] || c.effect).toLowerCase()} (${c.power}) sobre ${c.target.label} (${c.target.tx},${c.target.ty})`
+          : `${SHAPE_LABELS[c.shape]} sobre ${c.target.label} (${c.target.tx},${c.target.ty})`;
+      return `Seleccionado: ${c.name} · ${role} · ${geo}`;
     }
     const j = this.joints.find((x) => x.id === this.selected.id);
     if (!j) return '';
@@ -308,6 +325,15 @@ export class MapPhysics {
     return { points, cx: pose.x, cy: pose.y };
   }
 
+  // Forma del collider en el mundo con el formato de la física del mapa
+  // (círculo o polígono): la usan las sondas de la prueba en el visor.
+  _colliderShape(col) {
+    const pose = this._colliderPose(col);
+    const geom = this._colliderWorld(col, pose);
+    if (col.shape === 'circle') return { shape: 'circle', cx: geom.cx, cy: geom.cy, r: geom.r };
+    return { shape: 'polygon', points: geom.points, cx: geom.cx, cy: geom.cy };
+  }
+
   _jointWorld(joint) {
     const a = this._drawPose(joint.a);
     const b = this._drawPose(joint.b);
@@ -350,8 +376,15 @@ export class MapPhysics {
       ox: round3(num(data.ox, -16, 16, 0)),
       oy: round3(num(data.oy, -16, 16, 0)),
       angle: round3(num(data.angle, -Math.PI * 2, Math.PI * 2, 0)),
+      use: MAP_COLLIDER_USES.includes(data.use) ? data.use : 'solid',
       enabled: true,
     };
+    if (col.use === 'sensor') col.event = normalizeEventName(data.event, this.colliders.length);
+    else if (col.use === 'zone') {
+      col.effect = MAP_ZONE_EFFECTS.includes(data.effect) ? data.effect : 'impulse';
+      const range = MAP_ZONE_POWER_RANGES[col.effect];
+      col.power = round3(num(data.power, range[0], range[1], MAP_ZONE_EFFECT_DEFAULTS[col.effect]));
+    }
     if (shape === 'circle') col.radius = round3(num(data.radius, 0.1, 8, 0.5));
     else if (shape === 'box') {
       col.w = round3(num(data.w, 0.1, 16, 1));
@@ -364,7 +397,8 @@ export class MapPhysics {
     this.colliders.push(col);
     this.selected = { kind: 'collider', id: col.id };
     this.selectedVertex = -1;
-    this.onToast(`${col.name} añadido sobre ${target.label} (${target.tx},${target.ty}).`);
+    const useLabel = col.use === 'sensor' ? ` · sensor «${col.event}»` : col.use === 'zone' ? ` · zona de ${(MAP_ZONE_EFFECT_LABELS[col.effect] || col.effect).toLowerCase()}` : '';
+    this.onToast(`${col.name} añadido sobre ${target.label} (${target.tx},${target.ty})${useLabel}.`);
     this._changed(`Añadir collider ${shape}`);
     return col;
   }
@@ -486,12 +520,12 @@ export class MapPhysics {
     return true;
   }
 
-  // ---------- Prueba de movimiento ----------
+  // ---------- Prueba de movimiento (joints, sensores y zonas) ----------
   startTest() {
     this._buildTest();
-    if (!this.testJoints.length) {
+    if (!this.testJoints.length && !this.testProbes.length) {
       this.testing = false;
-      this.onToast('No hay joints activos que probar: dibuja un joint entre dos cuerpos.');
+      this.onToast('No hay joints, sensores ni zonas activos que probar: dibuja uno en el mapa.');
       this.onUI?.();
       return false;
     }
@@ -500,7 +534,10 @@ export class MapPhysics {
     this.testTime = 0;
     this.testAuto = true;
     this.testMotor = 0;
-    this.onToast(`Probando movimiento de ${this.testJoints.length} joint${this.testJoints.length === 1 ? '' : 's'} en el viewport.`);
+    const parts = [];
+    if (this.testJoints.length) parts.push(`${this.testJoints.length} joint${this.testJoints.length === 1 ? '' : 's'}`);
+    if (this.testProbes.length) parts.push(`${this.testProbes.length} sonda${this.testProbes.length === 1 ? '' : 's'}`);
+    this.onToast(`Probando ${parts.join(' y ')} en el viewport.`);
     this.onUI?.();
     return true;
   }
@@ -508,6 +545,8 @@ export class MapPhysics {
   _stopTest() {
     this.testing = false;
     this.testJoints = [];
+    this.testProbes = [];
+    this.testEvents = [];
     this.testPoses.clear();
     this.testAcc = 0;
     this.testAuto = true;
@@ -525,7 +564,27 @@ export class MapPhysics {
 
   _buildTest() {
     this.testJoints = [];
+    this.testProbes = [];
+    this.testEvents = [];
     this.testPoses.clear();
+    for (const col of this.colliders) {
+      if (col.enabled === false) continue;
+      const use = col.use || 'solid';
+      if (use !== 'sensor' && use !== 'zone') continue;
+      const shape = this._colliderShape(col);
+      if (!shape) continue;
+      const center = this._shapeCenter(shape);
+      let reach = 0.5;
+      if (shape.shape === 'circle') reach = shape.r;
+      else for (const p of shape.points) reach = Math.max(reach, Math.hypot(p.x - center.x, p.y - center.y));
+      const span = reach + 0.75;
+      const heal = use === 'zone' && col.effect === 'heal';
+      this.testProbes.push({
+        col, use, from: { x: center.x - span, y: center.y }, to: { x: center.x + span, y: center.y },
+        x: center.x - span, y: center.y, dir: 1, speed: 4, hp: heal ? 50 : 100, acc: 0,
+        inside: false, flash: null, events: [],
+      });
+    }
     for (const joint of this.joints) {
       if (joint.enabled === false) continue;
       const keyB = targetKey(joint.b);
@@ -642,7 +701,88 @@ export class MapPhysics {
           this.testPoses.set(t.keyB, { x: t.bBody.x, y: t.bBody.y, delta: 0 });
         }
       }
+      for (const p of this.testProbes) this._updateProbe(p, LAB_DT);
     }
+  }
+
+  // Centro para la sonda de prueba: centro del círculo/caja o media de los vértices.
+  _shapeCenter(shape) {
+    if (shape.shape === 'circle') return { x: shape.cx, y: shape.cy };
+    const pts = shape.points || [];
+    if (!pts.length) return { x: shape.cx || 0, y: shape.cy || 0 };
+    let x = 0, y = 0;
+    for (const p of pts) { x += p.x; y += p.y; }
+    return { x: x / pts.length, y: y / pts.length };
+  }
+
+  _testEvent(probe, text, name) {
+    const ev = {
+      time: this.testTime, text, name,
+      collider: probe.col.id, label: probe.col.name,
+      sensor: probe.col.event || '', effect: probe.col.effect || '', kind: probe.col.use || 'collider',
+    };
+    probe.flash = { text, until: this.testTime + 0.9 };
+    probe.events.push(ev);
+    if (probe.events.length > 8) probe.events.shift();
+    this.testEvents.push(ev);
+    if (this.testEvents.length > 24) this.testEvents.shift();
+  }
+
+  // Recorre la forma de la sonda (ida y vuelta) y registra sus eventos: en un
+  // sensor «entra»/«sale» y en una zona el efecto mientras está dentro.
+  _updateProbe(p, dt) {
+    const col = p.col;
+    const target = p.dir > 0 ? p.to : p.from;
+    const dx = target.x - p.x, dy = target.y - p.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.05) { p.dir = -p.dir; return; }
+    const shape = this._colliderShape(col);
+    if (!shape) return;
+    const inside = !!resolveCircleShape(p.x, p.y, 0.16, shape);
+    if (inside !== p.inside) {
+      p.inside = inside;
+      if (p.use === 'sensor') {
+        this._testEvent(p, inside ? 'entra · sonda' : 'sale · sonda', `${col.event}:${inside ? 'enter' : 'exit'}`);
+      } else if (inside) {
+        const eff = col.effect || 'impulse';
+        const label = eff === 'damage' ? 'daño' : eff === 'heal' ? 'curación' : MAP_ZONE_EFFECT_LABELS[eff] ? MAP_ZONE_EFFECT_LABELS[eff].toLowerCase() : eff;
+        this._testEvent(p, label, `zone:${eff}`);
+      }
+    }
+    let speed = p.speed;
+    if (inside && p.use === 'zone') {
+      const eff = col.effect || 'impulse';
+      if (eff === 'brake') {
+        speed *= Math.max(0.05, 1 - Math.max(0.1, Math.min(0.95, Number(col.power) || 0.5)));
+      } else if (eff === 'impulse') {
+        const center = this._shapeCenter(shape);
+        let nx = p.x - center.x, ny = p.y - center.y;
+        const nl = Math.hypot(nx, ny) || 1;
+        nx /= nl; ny /= nl;
+        p.x += nx * Math.max(0.5, Number(col.power) || 3) * dt;
+        p.y += ny * Math.max(0.5, Number(col.power) || 3) * dt;
+      } else {
+        p.acc += Math.round(Math.max(0.05, Number(col.power) || 1) * FP * dt);
+        while (p.acc >= FP) {
+          p.acc -= FP;
+          if (eff === 'damage') {
+            if (p.hp > 0) {
+              p.hp--;
+              this._testEvent(p, `daño −1 · vida ${p.hp}`, 'zone:damage');
+            }
+          } else if (p.hp < 100) {
+            p.hp++;
+            this._testEvent(p, `curación +1 · vida ${p.hp}`, 'zone:heal');
+          }
+        }
+      }
+    }
+    const step = speed * dt;
+    p.x += (dx / dist) * step;
+    p.y += (dy / dist) * step;
+    // Si el impulso la saca del recorrido, la sonda se reencauza en su franja.
+    if (p.y < p.from.y - 2.5) p.y = p.from.y - 2.5;
+    else if (p.y > p.from.y + 2.5) p.y = p.from.y + 2.5;
   }
 
   // ---------- Edición fina: gizmos y panel de propiedades ----------
@@ -993,14 +1133,27 @@ export class MapPhysics {
     const sel = this.selected;
     if (!item || !sel) return [];
     const out = [];
-    const add = (prop, label, min, max, step, kind = 'num') => out.push({ prop, label, min, max, step, kind });
+    const add = (prop, label, min, max, step, kind = 'num', extra = null) => out.push({ prop, label, min, max, step, kind, ...(extra || {}) });
     if (sel.kind === 'collider') {
+      const use = item.use || 'solid';
+      add('use', 'Uso', 0, 0, 0, 'select', {
+        options: MAP_COLLIDER_USES.map((u) => [u, MAP_COLLIDER_USE_LABELS[u] || u]),
+      });
       if (item.shape === 'circle') add('radius', 'Radio', 0.1, 8, 0.05);
       else if (item.shape === 'box') {
         add('w', 'Ancho', 0.1, 16, 0.05);
         add('h', 'Alto', 0.1, 16, 0.05);
         add('angle', 'Ángulo (°)', -360, 360, 5, 'deg');
       } else add('angle', 'Ángulo (°)', -360, 360, 5, 'deg');
+      if (use === 'sensor') {
+        add('event', 'Evento', 0, 0, 0, 'text', { maxLength: 24 });
+      } else if (use === 'zone') {
+        add('effect', 'Efecto', 0, 0, 0, 'select', {
+          options: MAP_ZONE_EFFECTS.map((e) => [e, MAP_ZONE_EFFECT_LABELS[e] || e]),
+        });
+        const range = MAP_ZONE_POWER_RANGES[item.effect] || [0.5, 50];
+        add('power', 'Potencia', range[0], range[1], item.effect === 'brake' ? 0.05 : 0.5);
+      }
       add('enabled', 'Activado', 0, 1, 1, 'check');
       return out;
     }
@@ -1031,11 +1184,20 @@ export class MapPhysics {
     const item = this.selectedItem();
     if (!item) return null;
     if (prop === 'enabled') return item.enabled !== false;
+    if (prop === 'use') return item.use || 'solid';
+    if (prop === 'effect') return item.effect || 'impulse';
+    if (prop === 'event') return item.event || '';
     const spec = this.propSpecs().find((s) => s.prop === prop);
     const v = Number(item[prop]);
     if (!Number.isFinite(v)) return null;
     if (spec && spec.kind === 'deg') return Math.round((v * 180) / Math.PI);
     return Number(v.toFixed(3));
+  }
+
+  _nextSensorEvent() {
+    let n = 1;
+    while (this.colliders.some((c) => c.event === `sensor${n}`)) n++;
+    return `sensor${n}`;
   }
 
   // Cambia una propiedad del elemento seleccionado con los mismos límites que
@@ -1051,6 +1213,49 @@ export class MapPhysics {
       if ((item.enabled !== false) === v) return false;
       item.enabled = v;
       this._changed(`Editar ${sel.kind === 'collider' ? 'collider' : 'joint'}: activado`, key);
+      return true;
+    }
+    if (sel.kind === 'collider' && prop === 'use') {
+      const col = item;
+      const v = MAP_COLLIDER_USES.includes(value) ? value : 'solid';
+      if ((col.use || 'solid') === v) return false;
+      col.use = v;
+      if (v === 'sensor') {
+        col.event = normalizeEventName(col.event || this._nextSensorEvent(), this.colliders.indexOf(col));
+      } else if (v === 'zone') {
+        if (!MAP_ZONE_EFFECTS.includes(col.effect)) col.effect = 'impulse';
+        const range = MAP_ZONE_POWER_RANGES[col.effect] || [0.5, 50];
+        col.power = round3(Math.max(range[0], Math.min(range[1], num(col.power, range[0], range[1], MAP_ZONE_EFFECT_DEFAULTS[col.effect] || 3))));
+      }
+      this._changed('Editar collider: uso', key);
+      return true;
+    }
+    if (sel.kind === 'collider' && prop === 'event') {
+      const col = item;
+      const v = normalizeEventName(value, this.colliders.indexOf(col));
+      if (!String(value == null ? '' : value).replace(/[^a-zA-Z0-9_:-]/g, '')) return false;
+      if ((col.event || '') === v) return false;
+      col.event = v;
+      this._changed('Editar collider: evento', key);
+      return true;
+    }
+    if (sel.kind === 'collider' && prop === 'effect') {
+      const col = item;
+      const v = MAP_ZONE_EFFECTS.includes(value) ? value : 'impulse';
+      if ((col.effect || 'impulse') === v) return false;
+      col.effect = v;
+      const range = MAP_ZONE_POWER_RANGES[v] || [0.5, 50];
+      col.power = round3(Math.max(range[0], Math.min(range[1], num(col.power, range[0], range[1], MAP_ZONE_EFFECT_DEFAULTS[v] || 3))));
+      this._changed('Editar collider: efecto', key);
+      return true;
+    }
+    if (sel.kind === 'collider' && prop === 'power') {
+      const col = item;
+      const range = MAP_ZONE_POWER_RANGES[col.effect] || [0.5, 50];
+      const v = round3(num(value, range[0], range[1], Number(col.power) || range[0]));
+      if (Number(col.power) === v) return false;
+      col.power = v;
+      this._changed('Editar collider: potencia', key);
       return true;
     }
     const spec = this.propSpecs().find((s) => s.prop === prop);
@@ -1362,14 +1567,22 @@ export class MapPhysics {
     const selectedId = this.selected ? this.selected.id : '';
     const selectedKind = this.selected ? this.selected.kind : '';
 
-    // Colliders
+    // Colliders (sólidos, sensores y zonas de efecto)
     for (const col of this.colliders) {
       const pose = this._colliderPose(col);
       const geom = this._colliderWorld(col, pose);
       const isSel = selectedKind === 'collider' && selectedId === col.id;
       const active = col.enabled !== false;
-      const stroke = isSel ? '#ffd27d' : active ? '#8fe5bf' : 'rgba(160,184,172,.55)';
-      const fill = isSel ? 'rgba(242,183,88,.18)' : active ? 'rgba(143,229,191,.12)' : 'rgba(160,184,172,.08)';
+      const use = col.use || 'solid';
+      const baseStroke = use === 'zone' ? (ZONE_COLORS[col.effect] || USE_COLORS.zone) : (USE_COLORS[use] || USE_COLORS.solid);
+      const stroke = isSel ? '#ffd27d' : active ? baseStroke : 'rgba(160,184,172,.55)';
+      let fill = isSel ? 'rgba(242,183,88,.18)' : active ? 'rgba(143,229,191,.12)' : 'rgba(160,184,172,.08)';
+      if (!isSel && active) {
+        if (use === 'sensor') fill = 'rgba(127,200,248,.10)';
+        else if (use === 'zone') fill = col.effect === 'damage' ? 'rgba(255,154,138,.12)' : col.effect === 'heal' ? 'rgba(159,232,176,.12)' : 'rgba(230,184,106,.10)';
+      }
+      ctx.save();
+      ctx.setLineDash(use === 'solid' ? [] : use === 'sensor' ? [5, 4] : [2, 3]);
       ctx.lineWidth = isSel ? 2.4 : 1.8;
       if (col.shape === 'circle') {
         const c = toS(geom.cx, geom.cy);
@@ -1388,9 +1601,15 @@ export class MapPhysics {
         ctx.fillStyle = fill; ctx.fill();
         ctx.strokeStyle = stroke; ctx.stroke();
       }
+      ctx.restore();
       const lp = toS(geom.cx, geom.cy);
       ctx.fillStyle = isSel ? '#ffe0a6' : 'rgba(220,244,232,.78)';
-      ctx.fillText(col.name, lp.x + 7, lp.y - 7);
+      const tag = use === 'sensor'
+        ? `${col.name} · sensor ${col.event}`
+        : use === 'zone'
+          ? `${col.name} · ${(MAP_ZONE_EFFECT_LABELS[col.effect] || col.effect).toLowerCase()} ${col.power}`
+          : col.name;
+      ctx.fillText(tag, lp.x + 7, lp.y - 7);
     }
 
     // Joints
@@ -1485,6 +1704,9 @@ export class MapPhysics {
     // Tiradores del elemento seleccionado (edición fina con gizmos).
     this._renderGizmos(ctx, toS);
 
+    // Sondas de la prueba de sensores y zonas con su último evento.
+    this._renderProbes(ctx, toS);
+
     // Borrador en curso
     if (this.draft) {
       const target = this.draft.target;
@@ -1557,6 +1779,44 @@ export class MapPhysics {
         ctx.restore();
       }
     }
+  }
+
+  // Sondas de prueba: recorren sensores y zonas y muestran su evento actual.
+  _renderProbes(ctx, toS) {
+    if (!this.testing || !this.testProbes.length) return;
+    ctx.save();
+    ctx.setLineDash([]);
+    ctx.lineJoin = 'round';
+    for (const p of this.testProbes) {
+      const col = p.col;
+      const shape = this._colliderShape(col);
+      if (!shape) continue;
+      const center = this._shapeCenter(shape);
+      const c = toS(center.x, center.y);
+      const s = toS(p.x, p.y);
+      const eff = col.effect || 'impulse';
+      const color = p.use === 'sensor' ? USE_COLORS.sensor : (ZONE_COLORS[eff] || USE_COLORS.zone);
+      ctx.strokeStyle = 'rgba(255,210,125,.55)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([2, 4]);
+      ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(s.x, s.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#ffd27d';
+      ctx.fillStyle = p.inside ? color : 'rgba(8, 26, 21, .92)';
+      ctx.beginPath(); ctx.arc(s.x, s.y, 7, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      const vital = p.use === 'zone' && (eff === 'damage' || eff === 'heal');
+      const tag = p.use === 'sensor'
+        ? `sonda · ${p.inside ? 'dentro' : 'fuera'}`
+        : vital ? `vida ${p.hp}` : 'sonda';
+      ctx.fillStyle = 'rgba(220,236,250,.82)';
+      ctx.fillText(tag, s.x - 14, s.y + 24);
+      if (p.flash && p.flash.until >= this.testTime) {
+        ctx.fillStyle = '#ffe0a6';
+        ctx.fillText(p.flash.text, c.x + 8, c.y - 34);
+      }
+    }
+    ctx.restore();
   }
 
   _drawBodyMarker(ctx, p, color) {

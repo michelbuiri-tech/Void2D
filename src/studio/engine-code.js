@@ -215,9 +215,14 @@ export class EngineCode {
   }
 
   tick(dt = 0) {
+    return this.emit('tick', { dt, engine: this.engine, game: this.game });
+  }
+
+  // Reparte un evento del motor a los on(evento, fn) de ProbonScript.
+  emit(event, payload = null) {
     const runtime = this.runtime;
     if (!runtime || !runtime.hooks.length) return 0;
-    return runtime.emit('tick', { dt, engine: this.engine, game: this.game }).length;
+    return runtime.emit(event, payload).length;
   }
 
   stop() {

@@ -550,6 +550,7 @@ export class Editor {
           <span class="muted" id="phyStatus"></span>
         </div>
         <p class="muted" id="phyInfo"></p>
+        <div class="log-list hidden" id="phyTestLog" aria-live="polite"></div>
         <div class="editor-section phy-props hidden" id="phyProps">
           <h3>Propiedades</h3>
           <p class="muted" id="phyPropsHead"></p>
@@ -905,7 +906,27 @@ export class Editor {
     const polyClose = this.bodyEl.querySelector('#phyPolyClose');
     if (polyClose) polyClose.disabled = !(mp.draft && mp.draft.shape === 'polygon' && mp.draft.points.length >= 3);
     for (const b of this.bodyEl.querySelectorAll('[data-phymotor]')) b.disabled = !mp.testing;
+    this._refreshMapPhysicsTestLog(mp);
     this._refreshMapPhysicsProps(mp);
+  }
+
+  // Eventos de la prueba en el viewport: entradas y salidas de sensores,
+  // impulso, freno, daño y curación de las zonas.
+  _refreshMapPhysicsTestLog(mp) {
+    const log = this.bodyEl.querySelector('#phyTestLog');
+    if (!log) return;
+    const show = !!mp.testing && mp.testEvents.length > 0;
+    log.classList.toggle('hidden', !show);
+    if (!show) return;
+    log.innerHTML = '';
+    for (const ev of mp.testEvents.slice(-8)) {
+      const d = document.createElement('div');
+      const name = String(ev.name || '');
+      d.className = name.endsWith(':enter') || name === 'zone:heal' ? 'ok'
+        : (name.endsWith(':exit') || name === 'zone:damage' || name === 'zone:brake' ? 'warn' : '');
+      d.textContent = `[${Number(ev.time || 0).toFixed(1)} s] ${ev.label || ''} · ${name} · ${ev.text || ''}`;
+      log.appendChild(d);
+    }
   }
 
   // Panel de propiedades del collider o joint seleccionado: muestra y cambia
@@ -924,7 +945,7 @@ export class Editor {
     }
     panel.classList.remove('hidden');
     const sel = mp.selected;
-    const key = `${sel.kind}:${sel.id}:${item.shape || item.type}`;
+    const key = `${sel.kind}:${sel.id}:${item.shape || item.type}:${item.use || 'solid'}`;
     if (this._propsKey !== key) {
       this._propsKey = key;
       body.innerHTML = this._mapPhysicsPropsHtml(mp, item, sel);
@@ -946,6 +967,13 @@ export class Editor {
       if (spec.kind === 'check') {
         return `<div class="field-row"><label for="${id}">${spec.label}</label><input type="checkbox" id="${id}" data-phyprop="${spec.prop}"></div>`;
       }
+      if (spec.kind === 'select') {
+        const opts = (spec.options || []).map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
+        return `<div class="field-row"><label for="${id}">${spec.label}</label><select id="${id}" data-phyprop="${spec.prop}">${opts}</select></div>`;
+      }
+      if (spec.kind === 'text') {
+        return `<div class="field-row"><label for="${id}">${spec.label}</label><input type="text" id="${id}" data-phyprop="${spec.prop}" maxlength="${spec.maxLength || 24}" autocomplete="off" spellcheck="false"></div>`;
+      }
       return `<div class="field-row"><label for="${id}">${spec.label}</label><input type="number" id="${id}" data-phyprop="${spec.prop}" inputmode="decimal" min="${spec.min}" max="${spec.max}" step="${spec.step}"></div>`;
     }).join('');
     const extra = sel.kind === 'collider' && item.shape === 'polygon'
@@ -965,6 +993,26 @@ export class Editor {
             this.audio?.ui('click');
             this._refreshMapPhysicsUi();
           }
+        });
+        continue;
+      }
+      if (el.tagName === 'SELECT') {
+        el.addEventListener('change', () => {
+          if (mp.applyProp(prop, el.value)) {
+            this.audio?.ui('click');
+            this._refreshMapPhysicsUi();
+          }
+        });
+        continue;
+      }
+      if (el.type === 'text') {
+        el.addEventListener('input', () => {
+          if (mp.applyProp(prop, el.value)) this._refreshMapPhysicsUi();
+        });
+        el.addEventListener('change', () => {
+          const v = mp.propDisplay(prop);
+          if (v !== null) el.value = String(v);
+          this._refreshMapPhysicsUi();
         });
         continue;
       }
@@ -991,10 +1039,14 @@ export class Editor {
     if (!body) return;
     for (const el of body.querySelectorAll('[data-phyprop]')) {
       const prop = el.dataset.phyprop;
+      const v = mp.propDisplay(prop);
       if (el.type === 'checkbox') {
-        el.checked = !!mp.propDisplay(prop);
+        el.checked = !!v;
+      } else if (el.tagName === 'SELECT') {
+        if (v !== null && el.value !== String(v)) el.value = String(v);
+      } else if (el.type === 'text') {
+        if (document.activeElement !== el && v !== null && el.value !== String(v)) el.value = String(v);
       } else if (document.activeElement !== el) {
-        const v = mp.propDisplay(prop);
         if (v !== null) el.value = String(v);
       }
     }

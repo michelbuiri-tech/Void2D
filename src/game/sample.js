@@ -86,7 +86,8 @@ export class SampleGame {
     this.hudTimer = 0;
     this.shake = 0;
     this.cameraZoom = 1.55;
-    this.mapPhysics = new MapPhysicsRuntime({ game: this });
+    this.mapPhysics = new MapPhysicsRuntime({ game: this, onEvent: (ev) => this._onMapEvent(ev) });
+    this.sensorCounts = new Map();
     this.engine = null;
     this.world = null;
     this.ecs = null;
@@ -214,12 +215,17 @@ export class SampleGame {
     return this.kills[kind] || 0;
   }
 
+  countSensor(name) {
+    return this.sensorCounts.get(String(name)) || 0;
+  }
+
   updateQuests() {
     if (!this.ready) return [];
     return this.questManager.evaluate({
       itemCount: (id) => this.countItem(id),
       buildingCount: (id) => this.countBuilding(id),
       killCount: (id) => this.countKill(id),
+      sensorCount: (id) => this.countSensor(id),
     });
   }
 
@@ -311,10 +317,12 @@ export class SampleGame {
     this.mapPhysics.setGame(this);
     this.mapPhysics.setDefinitions(this._projectMapPhysics());
     const ecs = this.ecs;
+    this.sensorCounts = new Map();
     this.questManager.setContext({
       itemCount: (id) => this.countItem(id),
       buildingCount: (id) => this.countBuilding(id),
       killCount: (id) => this.countKill(id),
+      sensorCount: (id) => this.countSensor(id),
     });
 
     for (const id of Object.keys(this.data.items)) this._registerItemId(id);
@@ -782,6 +790,21 @@ export class SampleGame {
   _systemMapPhysics(engine, dt) {
     void engine; void dt;
     this.mapPhysics.frame();
+  }
+
+  // Eventos de los sensores del mapa: se reparten a misiones, mods y scripts,
+  // y cuentan para los objetivos de tipo «sensor».
+  _onMapEvent(ev) {
+    if (!ev) return;
+    if (this.hooks.mapEvent) {
+      try { this.hooks.mapEvent(ev); } catch (err) { /* ignorar */ }
+    }
+    if (ev.type === 'enter' && ev.sensor) {
+      const name = String(ev.sensor);
+      this.sensorCounts.set(name, (this.sensorCounts.get(name) || 0) + 1);
+      this.updateQuests();
+    }
+    this._hudDirty = true;
   }
 
   // ---------- acciones del jugador ----------
@@ -1843,6 +1866,7 @@ export class SampleGame {
       itemCount: (id) => this.countItem(id),
       buildingCount: (id) => this.countBuilding(id),
       killCount: (id) => this.countKill(id),
+      sensorCount: (id) => this.countSensor(id),
     };
     return this.questManager.list().map((q) => {
       let objectives = [];
@@ -1853,10 +1877,12 @@ export class SampleGame {
           if (o.type === 'item') have = ctx.itemCount(o.id);
           else if (o.type === 'place') have = ctx.buildingCount(o.id);
           else if (o.type === 'kill') have = ctx.killCount(o.id);
+          else if (o.type === 'sensor') have = ctx.sensorCount(o.id);
           const name = o.type === 'item' ? (this.data.items[o.id]?.name || o.id)
             : o.type === 'place' ? (this.data.buildings[o.id]?.name || o.id)
             : o.id;
-          const verb = o.type === 'item' ? 'Consigue' : o.type === 'place' ? 'Coloca' : 'Derrota';
+          const verb = o.type === 'item' ? 'Consigue' : o.type === 'place' ? 'Coloca'
+            : o.type === 'sensor' ? 'Activa' : 'Derrota';
           return { label: `${verb} ${name}`, have: Math.min(have, count), count };
         });
       }

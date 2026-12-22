@@ -5,76 +5,32 @@
 // el paso fijo determinista de 60 Hz del motor (LAB_DT), sin tocar el guardado.
 import { FP, TURNS, TAU, normTurn } from './fixed.js';
 import { LAB_DT, Body, RevoluteJoint, PrismaticJoint, DistanceJoint } from './joints.js';
-import { normalizeMapPhysics, rotate, pointInPolygon, targetKey } from './map-defs.js';
+import { normalizeMapPhysics, rotate, targetKey, resolveCircleShape } from './map-defs.js';
 
 export const MAP_RUNTIME_STEP = LAB_DT;
-
-// Empuja un círculo (en tiles) fuera de una forma del mapa. Devuelve la nueva
-// posición del centro o null si no la toca.
-function resolveCircleShape(cx, cy, r, shape) {
-  if (shape.shape === 'circle') {
-    const dx = cx - shape.cx, dy = cy - shape.cy;
-    const minD = r + shape.r;
-    const d2 = dx * dx + dy * dy;
-    if (d2 >= minD * minD) return null;
-    let d = Math.sqrt(d2);
-    let nx = dx, ny = dy;
-    if (d < 1e-9) { nx = 1; ny = 0; d = 1; }
-    const push = minD - d;
-    return { x: cx + (nx / d) * push, y: cy + (ny / d) * push };
-  }
-  const pts = shape.points;
-  if (!pts || pts.length < 3) return null;
-  const inside = pointInPolygon(cx, cy, pts);
-  // Punto y borde más cercanos del polígono.
-  let qx = 0, qy = 0, qd2 = Infinity, ex = 0, ey = 0;
-  for (let i = 0; i < pts.length; i++) {
-    const a = pts[i], b = pts[(i + 1) % pts.length];
-    const ex0 = b.x - a.x, ey0 = b.y - a.y;
-    const len2 = ex0 * ex0 + ey0 * ey0;
-    let t = len2 > 0 ? ((cx - a.x) * ex0 + (cy - a.y) * ey0) / len2 : 0;
-    t = t < 0 ? 0 : t > 1 ? 1 : t;
-    const px0 = a.x + ex0 * t, py0 = a.y + ey0 * t;
-    const dx0 = cx - px0, dy0 = cy - py0;
-    const d2 = dx0 * dx0 + dy0 * dy0;
-    if (d2 < qd2) { qd2 = d2; qx = px0; qy = py0; ex = ex0; ey = ey0; }
-  }
-  if (inside) {
-    // El centro está dentro: sale por el borde más cercano y queda a un radio.
-    let nx = qx - cx, ny = qy - cy;
-    const d = Math.hypot(nx, ny);
-    if (d > 1e-9) { nx /= d; ny /= d; }
-    else {
-      const len = Math.hypot(ex, ey) || 1;
-      nx = ey / len; ny = -ex / len;
-      if (pointInPolygon(qx + nx * 0.01, qy + ny * 0.01, pts)) { nx = -nx; ny = -ny; }
-    }
-    return { x: qx + nx * r, y: qy + ny * r };
-  }
-  if (qd2 >= r * r) return null;
-  const d = Math.sqrt(qd2);
-  let nx = cx - qx, ny = cy - qy;
-  if (d < 1e-9) {
-    const len = Math.hypot(ex, ey) || 1;
-    nx = ey / len; ny = -ex / len;
-    if (pointInPolygon(cx + nx * 0.01, cy + ny * 0.01, pts)) { nx = -nx; ny = -ny; }
-    return { x: qx + nx * r, y: qy + ny * r };
-  }
-  return { x: qx + (nx / d) * r, y: qy + (ny / d) * r };
-}
 
 export class MapPhysicsRuntime {
   constructor(options = {}) {
     this.game = options.game || null;
+    this.onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
     this.state = normalizeMapPhysics(null);
     this.colliders = [];
+    this.solidColliders = [];
+    this.sensors = [];
+    this.zones = [];
     this.joints = [];
     this.bindings = new Map();
+    this.sensorInside = new Map();
+    this.zoneAcc = new Map();
+    this.lastPos = new Map();
   }
 
   setGame(game) {
     this.game = game || null;
     this.bindings.clear();
+    this.sensorInside.clear();
+    this.zoneAcc.clear();
+    this.lastPos.clear();
   }
 
   getState() {
@@ -88,7 +44,14 @@ export class MapPhysicsRuntime {
     const prev = this.bindings;
     this.state = state;
     this.colliders = state.colliders.filter((c) => c.enabled !== false);
+    this.solidColliders = this.colliders.filter((c) => (c.use || 'solid') === 'solid');
+    this.sensors = this.colliders.filter((c) => c.use === 'sensor');
+    this.zones = this.colliders.filter((c) => c.use === 'zone');
     this.joints = state.joints.filter((j) => j.enabled !== false);
+    const sensorIds = new Set(this.sensors.map((c) => c.id));
+    for (const id of [...this.sensorInside.keys()]) if (!sensorIds.has(id)) this.sensorInside.delete(id);
+    const zoneIds = new Set(this.zones.map((c) => c.id));
+    for (const key of [...this.zoneAcc.keys()]) if (!zoneIds.has(key.split(':')[0])) this.zoneAcc.delete(key);
     const next = new Map();
     for (const def of this.joints) {
       const old = prev.get(def.id);
@@ -198,13 +161,13 @@ export class MapPhysicsRuntime {
   // Resuelve un cuerpo circular (posición y radio en Q10) contra los colliders
   // activos. `moverId` no choca con los colliders adjuntos a sí mismo.
   collideCircle(moverId, x, y, radius) {
-    if (!this.colliders.length) return null;
+    if (!this.solidColliders.length) return null;
     const r = radius / FP;
     let px = x | 0, py = y | 0;
     let moved = false;
     for (let iter = 0; iter < 2; iter++) {
       let touched = false;
-      for (const def of this.colliders) {
+      for (const def of this.solidColliders) {
         const shape = this._colliderShape(def);
         if (!shape || shape.entityId === moverId) continue;
         const res = resolveCircleShape(px / FP, py / FP, r, shape);
@@ -222,7 +185,7 @@ export class MapPhysicsRuntime {
   // ¿Un círculo en tiles toca algún collider activo? Se usa al aparecer los
   // recursos de un chunk: también chocan con los colliders del mapa.
   blocksPoint(x, y, radius, tx = 0, ty = 0) {
-    for (const def of this.colliders) {
+    for (const def of this.solidColliders) {
       const t = def.target;
       // Un collider dibujado sobre un recurso no impide que el recurso exista.
       if (t.type === 'entity' && t.kind === 'resource' && t.tx === tx && t.ty === ty) continue;
@@ -311,13 +274,230 @@ export class MapPhysicsRuntime {
     }
   }
 
-  // Un paso fijo de 60 Hz: mueve los joints activos y aplica su pose a las
-  // entidades y edificios reales del juego.
+  // ---------- sensores y zonas de efecto ----------
+  _bodyKind(id) {
+    const ecs = this.game?.ecs;
+    if (!ecs || !ecs.alive[id]) return '';
+    if (ecs.has(id, 'actor')) {
+      const k = ecs.component('actor').kind[id];
+      return k === 0 ? 'player' : k === 1 ? 'colonist' : k === 2 ? 'enemy' : 'elder';
+    }
+    if (ecs.has(id, 'resource')) return 'resource';
+    return 'entity';
+  }
+
+  // Cuerpos que detectan los sensores y que sufren las zonas: jugador,
+  // colonos, limos (y el anciano) y recursos.
+  _bodies() {
+    const ecs = this.game?.ecs;
+    if (!ecs) return [];
+    const out = [];
+    let actors = [];
+    try { actors = ecs.query(['actor', 'transform']); } catch (err) { actors = []; }
+    for (let i = 0; i < actors.length; i++) {
+      const id = actors[i];
+      if (ecs.alive[id] && ecs.has(id, 'transform')) out.push({ id, kind: this._bodyKind(id) });
+    }
+    let resources = [];
+    try { resources = ecs.query(['resource', 'transform']); } catch (err) { resources = []; }
+    for (let i = 0; i < resources.length; i++) {
+      const id = resources[i];
+      if (ecs.alive[id] && ecs.has(id, 'transform')) out.push({ id, kind: 'resource' });
+    }
+    return out;
+  }
+
+  _bodyRadius(id) {
+    const ecs = this.game?.ecs;
+    if (ecs && ecs.has(id, 'collider')) {
+      const r = ecs.component('collider').r[id] || 0;
+      if (r > 0) return Math.min(2, r / FP);
+    }
+    return 0.3;
+  }
+
+  _moveBody(id, vx, vy, radius) {
+    if (!vx && !vy) return;
+    const g = this.game;
+    const ecs = g?.ecs;
+    if (!ecs || !ecs.alive[id] || !ecs.has(id, 'transform')) return;
+    if (typeof g._moveEntity === 'function') {
+      try { g._moveEntity(id, vx | 0, vy | 0, radius); return; } catch (err) { /* sigue abajo */ }
+    }
+    const t = ecs.component('transform');
+    t.x[id] = (t.x[id] | 0) + (vx | 0);
+    t.y[id] = (t.y[id] | 0) + (vy | 0);
+  }
+
+  _dispatch(ev) {
+    if (!this.onEvent) return;
+    try { this.onEvent(ev); } catch (err) { /* un script roto no rompe la simulación */ }
+  }
+
+  _emitSensor(def, entityId, kind, pos, type) {
+    const name = def.event || 'sensor';
+    this._dispatch({
+      type,
+      sensor: name,
+      event: `${name}:${type}`,
+      collider: def.id,
+      label: def.name,
+      entity: entityId,
+      kind,
+      tx: Math.floor(pos.x),
+      ty: Math.floor(pos.y),
+    });
+  }
+
+  _shapeBounds(shape) {
+    if (shape.shape === 'circle') {
+      return { x0: shape.cx - shape.r, y0: shape.cy - shape.r, x1: shape.cx + shape.r, y1: shape.cy + shape.r };
+    }
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const p of shape.points || []) {
+      if (p.x < x0) x0 = p.x;
+      if (p.x > x1) x1 = p.x;
+      if (p.y < y0) y0 = p.y;
+      if (p.y > y1) y1 = p.y;
+    }
+    return { x0, y0, x1, y1 };
+  }
+
+  _inBounds(shape, pos, radius) {
+    const b = this._shapeBounds(shape);
+    return !(pos.x < b.x0 - radius || pos.x > b.x1 + radius || pos.y < b.y0 - radius || pos.y > b.y1 + radius);
+  }
+
+  _stepSensors(bodies) {
+    if (!this.sensors.length) return;
+    for (const def of this.sensors) {
+      const shape = this._colliderShape(def);
+      let inside = this.sensorInside.get(def.id);
+      if (!inside) { inside = new Set(); this.sensorInside.set(def.id, inside); }
+      if (!shape) { inside.clear(); continue; }
+      const now = new Set();
+      for (const b of bodies) {
+        const pos = this._pos(b.id);
+        if (!pos) continue;
+        const r = this._bodyRadius(b.id);
+        if (!this._inBounds(shape, pos, r)) continue;
+        if (!resolveCircleShape(pos.x, pos.y, r, shape)) continue;
+        now.add(b.id);
+        if (!inside.has(b.id)) this._emitSensor(def, b.id, b.kind, pos, 'enter');
+      }
+      for (const id of inside) {
+        if (now.has(id)) continue;
+        const pos = this._pos(id) || { x: def.target.tx + 0.5, y: def.target.ty + 0.5 };
+        this._emitSensor(def, id, this._bodyKind(id) || 'entity', pos, 'exit');
+      }
+      this.sensorInside.set(def.id, now);
+    }
+  }
+
+  _stepZones(bodies) {
+    if (!this.zones.length) return;
+    for (const def of this.zones) {
+      const shape = this._colliderShape(def);
+      if (!shape) continue;
+      for (const b of bodies) {
+        const pos = this._pos(b.id);
+        if (!pos) continue;
+        const r = this._bodyRadius(b.id);
+        if (!this._inBounds(shape, pos, r)) continue;
+        if (!resolveCircleShape(pos.x, pos.y, r, shape)) continue;
+        if (def.effect === 'impulse') this._zoneImpulse(def, b, pos, shape);
+        else if (def.effect === 'brake') this._zoneBrake(def, b);
+        else this._zoneVital(def, b);
+      }
+    }
+  }
+
+  _zoneImpulse(def, b, pos, shape) {
+    if (b.kind === 'resource') return;
+    const step = Math.max(1, Math.round(Math.max(0.05, Number(def.power) || 3) * FP * LAB_DT));
+    let dx = pos.x - shape.cx, dy = pos.y - shape.cy;
+    const d = Math.hypot(dx, dy);
+    if (d < 1e-6) { dx = 1; dy = 0; } else { dx /= d; dy /= d; }
+    this._moveBody(b.id, Math.round(dx * step), Math.round(dy * step), this._bodyRadius(b.id));
+  }
+
+  _zoneBrake(def, b) {
+    if (b.kind === 'resource') return;
+    const ecs = this.game.ecs;
+    const prev = this.lastPos.get(b.id);
+    if (!prev) return;
+    const t = ecs.component('transform');
+    const mvx = (t.x[b.id] | 0) - prev.x, mvy = (t.y[b.id] | 0) - prev.y;
+    if (!mvx && !mvy) return;
+    const f = Math.max(0.1, Math.min(0.95, Number(def.power) || 0.5));
+    const bx = Math.round(mvx * f), by = Math.round(mvy * f);
+    if (bx || by) this._moveBody(b.id, -bx, -by, this._bodyRadius(b.id));
+  }
+
+  _zoneVital(def, b) {
+    const ecs = this.game.ecs;
+    const key = `${def.id}:${b.id}`;
+    let acc = this.zoneAcc.get(key) || 0;
+    acc += Math.round(Math.max(0.05, Number(def.power) || 1) * FP * LAB_DT);
+    let n = 0;
+    while (acc >= FP) { acc -= FP; n++; }
+    this.zoneAcc.set(key, acc);
+    if (!n || !ecs.alive[b.id]) return;
+    const amount = Math.min(n, 10);
+    if (def.effect === 'damage') this._applyDamage(b, amount);
+    else this._applyHeal(b, amount);
+  }
+
+  _applyDamage(b, amount) {
+    const g = this.game;
+    const ecs = g.ecs;
+    const id = b.id;
+    if (ecs.has(id, 'health')) {
+      const hp = ecs.component('health');
+      const cur = hp.hp[id] | 0;
+      if (cur <= 0) return;
+      const n = Math.min(amount, cur);
+      if (b.kind === 'player' && typeof g._damagePlayer === 'function') { g._damagePlayer(n, 0); return; }
+      if (b.kind === 'enemy' && typeof g._damageEnemy === 'function') { g._damageEnemy(id, n, 'zona'); return; }
+      hp.hp[id] = Math.max(0, cur - n);
+      if (ecs.has(id, 'sprite')) ecs.component('sprite').flash[id] = 180;
+      return;
+    }
+    if (ecs.has(id, 'resource')) {
+      if (typeof g._harvestResource === 'function') {
+        const r = ecs.component('resource');
+        const n = Math.min(amount, Math.max(1, r.hp[id] | 0));
+        for (let i = 0; i < n; i++) {
+          if (!ecs.alive[id] || !ecs.has(id, 'resource')) break;
+          g._harvestResource(id, 1, false, 0);
+        }
+      } else {
+        const r = ecs.component('resource');
+        r.hp[id] = Math.max(0, (r.hp[id] | 0) - amount);
+      }
+    }
+  }
+
+  _applyHeal(b, amount) {
+    const ecs = this.game.ecs;
+    const id = b.id;
+    if (ecs.has(id, 'health')) {
+      const hp = ecs.component('health');
+      hp.hp[id] = Math.min(hp.maxHp[id], (hp.hp[id] | 0) + amount);
+      return;
+    }
+    if (ecs.has(id, 'resource')) {
+      const r = ecs.component('resource');
+      r.hp[id] = Math.min(r.maxHp[id], (r.hp[id] | 0) + amount);
+    }
+  }
+
+  // Un paso fijo de 60 Hz: mueve los joints activos, detecta la entrada y
+  // salida en los sensores y aplica las zonas de efecto a los cuerpos dentro.
   frame() {
     const ecs = this.game?.ecs;
     if (!ecs) return;
     this._ensureBindings();
-    if (!this.bindings.size) return;
     const dt = LAB_DT;
     const t = ecs.component('transform');
     for (const b of this.bindings.values()) {
@@ -361,6 +541,15 @@ export class MapPhysicsRuntime {
         b.bBody.integrate(dt, 0);
         this._applyPose(b, b.bBody.x, b.bBody.y, null);
       }
+    }
+    if (!this.sensors.length && !this.zones.length) return;
+    const bodies = this._bodies();
+    this._stepSensors(bodies);
+    this._stepZones(bodies);
+    // Guarda la posición de cada cuerpo para medir su movimiento (freno).
+    for (const b of bodies) {
+      if (!ecs.alive[b.id] || !ecs.has(b.id, 'transform')) { this.lastPos.delete(b.id); continue; }
+      this.lastPos.set(b.id, { x: t.x[b.id] | 0, y: t.y[b.id] | 0 });
     }
   }
 }

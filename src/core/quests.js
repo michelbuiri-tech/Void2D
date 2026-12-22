@@ -84,6 +84,7 @@ export class QuestManager {
         if (obj.type === 'item' && context.itemCount) have = context.itemCount(obj.id);
         else if (obj.type === 'place' && context.buildingCount) have = context.buildingCount(obj.id);
         else if (obj.type === 'kill' && context.killCount) have = context.killCount(obj.id);
+        else if (obj.type === 'sensor' && context.sensorCount) have = context.sensorCount(obj.id);
         q.progress[`${obj.type}:${obj.id}`] = Math.min(count, have);
         if (have < count) all = false;
       }
