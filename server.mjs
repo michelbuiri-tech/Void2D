@@ -10,7 +10,7 @@ import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
 import { normalizeMapPhysics } from './src/core/map-defs.js';
 import {
   PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS, cleanChatText,
-  cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
+  cleanRoomName, cleanRoomPassword, cleanMaxPlayers, cleanVoiceData,
 } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 
@@ -314,6 +314,28 @@ function handleMessage(client, text) {
     // interés espacial del remitente, con su nombre y la hora del servidor.
     const out = { t: 'chat', v: PROTOCOL, id: p.id, name: p.name, text, time: Date.now() };
     for (const c of room.clients) {
+      const o = c.player;
+      if (!o) continue;
+      if (Math.hypot(o.x - p.x, o.y - p.y) > INTEREST_RADIUS) continue;
+      sendJson(c, out);
+    }
+    return;
+  }
+  if (msg.t === 'voice' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    const data = cleanVoiceData(msg.data);
+    if (!data) return;
+    // La voz sólo llega a los demás jugadores de la sala dentro del interés
+    // espacial del que habla, con su nombre.
+    const out = { t: 'voice', v: PROTOCOL, id: p.id, name: p.name, data };
+    for (const c of room.clients) {
+      if (c === client) continue;
       const o = c.player;
       if (!o) continue;
       if (Math.hypot(o.x - p.x, o.y - p.y) > INTEREST_RADIUS) continue;

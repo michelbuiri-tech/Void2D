@@ -269,6 +269,7 @@ function updatePlayerLabels() {
   if (!layer) return;
   const active = new Set();
   if (net && engine && gameReady) {
+    const speaking = new Set((net.getSpeaking ? net.getSpeaking() : []).map((s) => s.id));
     const peers = net.lastPeers || [];
     if (peers.length) {
       const zoom = engine.renderer?.camera?.zoom || 1;
@@ -284,6 +285,7 @@ function updatePlayerLabels() {
           playerLabelEls.set(p.id, el);
         }
         if (el.textContent !== name) el.textContent = name;
+        el.classList.toggle('speaking', speaking.has(p.id));
         el.style.left = `${s.x.toFixed(1)}px`;
         el.style.top = `${(s.y - lift).toFixed(1)}px`;
         active.add(p.id);
@@ -816,6 +818,49 @@ function renderBindings() {
   }
 }
 
+// ---------- Multijugador: chat de voz ----------
+// Estado del micrófono, del botón de pulsar para hablar y de la lista para
+// silenciar a cada jugador en el panel.
+function syncVoiceUi() {
+  if (!net) return;
+  const s = $('netVoiceStatus');
+  if (s) {
+    s.textContent = net.voiceAvailable === null
+      ? 'Micrófono: sin comprobar (mantén pulsado Hablar).'
+      : net.voiceAvailable ? 'Micrófono disponible.' : 'Micrófono no disponible.';
+  }
+  const list = $('netVoiceList');
+  if (list) {
+    list.innerHTML = '';
+    const peers = net.lastPeers || [];
+    if (!peers.length) list.textContent = 'Sin jugadores remotos.';
+    for (const p of peers) {
+      const row = document.createElement('div');
+      row.className = 'colonist-row';
+      const name = document.createElement('span');
+      name.textContent = p.name || `Jugador ${p.id}`;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn ghost small';
+      btn.dataset.voice = String(p.id);
+      btn.dataset.focusable = '';
+      btn.textContent = net.voiceMuted.has(p.id) ? 'Quitar silencio' : 'Silenciar';
+      btn.setAttribute('aria-pressed', net.voiceMuted.has(p.id) ? 'true' : 'false');
+      row.append(name, btn);
+      list.appendChild(row);
+    }
+  }
+  const vb = $('btnVoice');
+  if (vb) {
+    const busy = !!net.talking;
+    vb.classList.toggle('talking', busy);
+    vb.disabled = net.voiceAvailable === false && !busy;
+    const ind = $('voiceIndicator');
+    if (ind) ind.textContent = busy ? '●' : '';
+    vb.setAttribute('aria-label', busy ? 'Grabando, suelta para enviar' : 'Mantén pulsado para hablar');
+  }
+}
+
 // ---------- Multijugador: salas ----------
 function renderRoomList() {
   const list = $('netRoomList');
@@ -913,12 +958,14 @@ function buildMultiplayer() {
           d.textContent = `Jugador ${p.id} · (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) · ${p.name || 'colono'}`;
           list.appendChild(d);
         }
+        if (activeModal?.id === 'multiplayerPanel') syncVoiceUi();
       },
       onRooms: () => { syncRoomUi(); },
       onRoom: () => { syncRoomUi(); },
       onReconnect: () => { syncRoomUi(); },
       onLog: (m) => { toast(m); },
       onChat: () => { if (chatOpen) renderChatHistory(); },
+      onVoice: () => { if (activeModal?.id === 'multiplayerPanel') syncVoiceUi(); },
       onPhysics: (defs) => {
         const s = $('netPhysics');
         if (!s) return;
@@ -971,6 +1018,9 @@ function buildMultiplayer() {
       </div>
       <div class="net-section-title">Jugadores remotos</div>
       <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
+      <div class="net-section-title">Voz</div>
+      <div id="netVoiceStatus" class="net-room-info">Micrófono: sin comprobar (mantén pulsado Hablar).</div>
+      <div id="netVoiceList" class="log-list">Sin jugadores remotos.</div>
     </div>
     <p class="muted" id="netPhysics">Física del mapa: sin definiciones recibidas.</p>
     <p class="muted">En Preview el servidor Node sirve esta misma app y el WebSocket en /ws. Si abres los archivos sin servidor, el juego sigue funcionando en local.</p>
@@ -1015,7 +1065,40 @@ function buildMultiplayer() {
     const s = $('netPhysics');
     if (s) s.textContent = `Mapa sincronizado: ${net.physics.colliders.length} colliders y ${net.physics.joints.length} joints.`;
   }
+  const vb = $('btnVoice');
+  if (vb) {
+    let voiceStart = 0;
+    const start = async (e) => {
+      if (!net) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      if (voiceStart) return;
+      voiceStart = Date.now();
+      try { vb.setPointerCapture(e.pointerId); } catch (err) { /* ignorar */ }
+      await net.startTalking();
+      syncVoiceUi();
+    };
+    const stop = () => {
+      if (!voiceStart || !net) return;
+      voiceStart = 0;
+      net.stopTalking();
+      syncVoiceUi();
+    };
+    vb.addEventListener('pointerdown', (e) => { start(e); });
+    vb.addEventListener('pointerup', stop);
+    vb.addEventListener('pointercancel', stop);
+    vb.addEventListener('lostpointercapture', stop);
+    vb.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+  $('netVoiceList')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-voice]');
+    if (!btn || !net) return;
+    net.toggleMute(Number(btn.dataset.voice));
+    syncVoiceUi();
+    audio.ui('click');
+  });
   syncRoomUi();
+  syncVoiceUi();
   if (net.connected) net.requestRooms();
 }
 
