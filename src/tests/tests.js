@@ -107,6 +107,32 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('ECS: query con arreglo compartido y actualización incremental', () => {
+    const ecs = new ECS(32);
+    ecs.defineComponent('pos', { x: ['i32', 0] });
+    ecs.defineComponent('tag', { v: ['u8', 0] });
+    const a = ecs.create({ pos: { x: 1 }, tag: { v: 1 } });
+    const b = ecs.create({ pos: { x: 2 }, tag: { v: 1 } });
+    const ids = ecs.query(['pos', 'tag']);
+    if (ids.length !== 2) return 'la query inicial no contó las entidades';
+    if (ids.buffer !== ecs.query(['pos', 'tag']).buffer) return 'la query no reutiliza el arreglo compartido';
+    const c = ecs.create({ pos: { x: 3 } });
+    if (ecs.query(['pos', 'tag']).length !== 2) return 'la query contó una entidad sin el componente';
+    ecs.add(c, 'tag', { v: 1 });
+    const ids2 = ecs.query(['pos', 'tag']);
+    if (ids2.length !== 3 || !ids2.includes(c)) return 'la entidad nueva no entró en la query';
+    if (ids2.buffer !== ids.buffer) return 'la query creció fuera del arreglo compartido';
+    ecs.remove(a, 'tag');
+    const ids3 = ecs.query(['pos', 'tag']);
+    if (ids3.length !== 2 || ids3.includes(a) || ids3.buffer !== ids.buffer) return 'la query no quitó la entidad al componente';
+    ecs.destroy(b);
+    const ids4 = ecs.query(['pos', 'tag']);
+    if (ids4.length !== 1 || ids4[0] !== c || ids4.buffer !== ids.buffer) return 'la query no actualizó al destruir';
+    ecs.clear();
+    if (ecs.query(['pos', 'tag']).length !== 0) return 'la query no se vació con clear';
+    return true;
+  });
+
   test('simulación de mundo: pathfinding con presupuesto', () => {
     const seed = 1337;
     const w = new World(seed);
@@ -146,6 +172,17 @@ export function runTests(engine = null, game = null) {
       x;
     `);
     return out === 9 ? true : `resultado ${String(out)}`;
+  });
+
+  test('lenguaje ProbonScript: constructor y __proto__ no escapan del script', () => {
+    const rt = new ScriptRuntime({ game: { timeOfDay: 0.5 } });
+    let blocked = 0;
+    for (const code of ['let a = game.constructor;', 'let b = game["__proto__"];', 'game.constructor = 1;']) {
+      try { rt.run(code); } catch (err) { if (/no permitida/.test(err.message)) blocked++; }
+    }
+    if (blocked !== 3) return `propiedades peligrosas permitidas (${blocked}/3)`;
+    if (rt.run('game.timeOfDay;') !== 0.5) return 'el script normal dejó de funcionar';
+    return true;
   });
 
   test('malla de esqueleto: pesos y deformación', () => {
@@ -395,6 +432,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('fuentes SDF: tipografía, escalado nítido y glifos ausentes', () => {
+    if (typeof document === 'undefined') return true;
     const font = SDFFont.fromTypeface({ id: 'test_mono', family: 'monospace', baseSize: 24, charset: 'AB 1ñ' });
     if (!font.hasGlyph('A') || !font.hasGlyph('ñ') || !font.hasGlyph(' ')) return 'faltan glifos en la fuente SDF';
     if (!(font.atlasWidth > 0 && font.atlasHeight > 0)) return 'atlas SDF vacío';
@@ -422,6 +460,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('fuentes SDF: PNG de glifos, nodos label/button y estado del proyecto', () => {
+    if (typeof document === 'undefined') return true;
     const sheet = document.createElement('canvas');
     sheet.width = 64; sheet.height = 32;
     const sctx = sheet.getContext('2d');
@@ -473,6 +512,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('galería pixel: capas con visibilidad y opacidad', () => {
+    if (typeof document === 'undefined') return true;
     const g = new PixelGallery({});
     if (g.layers.length !== 1 || g.frames.length !== 4 || g.frames[0].cels.length !== 1) return 'estado inicial de galería inesperado';
     g.addLayer();
@@ -508,6 +548,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('galería pixel: huesos con pesos, timelines, animación y proyecto', () => {
+    if (typeof document === 'undefined') return true;
     const g = new PixelGallery({});
     const bone = g.addBone();
     if (g.bones.length !== 1 || g.currentBone !== 0 || g.tool !== 'weight') return 'el hueso no se añadió con la herramienta Peso';
@@ -2671,7 +2712,6 @@ export function runTests(engine = null, game = null) {
     game.hooks = { spectateEnd: () => { ended++; } };
     game._respawnPlayer = () => { respawned++; };
     if (SampleGame.prototype.respawnSpectator.call(game) !== true) return 'reaparecer no salió del modo espectador';
-    if (SampleGame.prototype.respawnSpectator.call(game) !== true) return 'reaparecer no salió del modo espectador';
     if (game.spectating || ended !== 1 || respawned !== 1) return 'reaparecer no avisó o no devolvió el cuerpo';
     return true;
   });
@@ -2987,6 +3027,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('proyectos: pantalla de elegir, crear, abrir, borrar e importar', () => {
+    if (typeof document === 'undefined') return true;
     const lib = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
     lib.create({ name: 'Casa' }, { name: 'Casa' });
     lib.create({ name: 'Proyecto 2' }, { name: 'Proyecto 2' });
@@ -3143,6 +3184,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('inicio: pantalla amigable con botones grandes para todo el motor', () => {
+    if (typeof document === 'undefined') return true;
     const calls = [];
     const hub = new HomeHub({
       onPlay: () => calls.push('play'),

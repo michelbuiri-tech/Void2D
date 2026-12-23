@@ -753,6 +753,7 @@ export class ScriptRuntime {
         if (node.target.type === 'Member') {
           const obj = this.evalExpr(node.target.object, env);
           if (obj == null) throw new ScriptRuntimeError('asignación sobre null/undefined', node.line || 1, this.file);
+          this.safeKey(node.target.property, node.line);
           const cur = obj[node.target.property];
           if (node.op === '=') result = v;
           else if (node.op === '+=') result = cur + v;
@@ -766,6 +767,7 @@ export class ScriptRuntime {
           const obj = this.evalExpr(node.target.object, env);
           const idx = this.evalExpr(node.target.index, env);
           if (obj == null) throw new ScriptRuntimeError('asignación sobre null/undefined', node.line || 1, this.file);
+          this.safeKey(idx, node.line);
           const cur = obj[idx];
           if (node.op === '=') result = v;
           else if (node.op === '+=') result = cur + v;
@@ -808,8 +810,18 @@ export class ScriptRuntime {
     }
   }
 
+  // Evita escapar del mundo del script por constructor, prototype o __proto__.
+  safeKey(key, line = 0) {
+    const k = typeof key === 'string' ? key : String(key);
+    if (k === 'constructor' || k === '__proto__' || k === 'prototype') {
+      throw new ScriptRuntimeError(`propiedad no permitida: ${k}`, line || this.currentLine || 1, this.file);
+    }
+    return key;
+  }
+
   getProperty(obj, key, line = 0) {
     if (obj == null) throw new ScriptRuntimeError(`no se puede leer '${String(key)}' de null/undefined`, line || this.currentLine || 1, this.file);
+    this.safeKey(key, line);
     if (typeof obj === 'string' && key === 'length') return obj.length;
     if (Array.isArray(obj) && key === 'length') return obj.length;
     const v = obj[key];

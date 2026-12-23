@@ -4,7 +4,7 @@ import { FP, TURNS, normTurn, lerpTurn } from '../core/fixed.js';
 import {
   PROTOCOL_VERSION, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
-  RECONNECT_BASE_MS, RECONNECT_MAX_MS,
+  RECONNECT_BASE_MS, RECONNECT_MAX_MS, RECONNECT_MAX_ATTEMPTS,
   INTEREST_RADIUS, VOICE_CHUNK_MS, VOICE_SAMPLE_RATE, VOICE_ACTIVITY_MS, VOICE_MAX_BASE64,
   cleanVoiceData, NET_SIM_MAX_LAG_MS, NET_SIM_MAX_LOSS, parseNetLag, parseNetLoss,
 } from './protocol.js';
@@ -311,6 +311,12 @@ export class NetClient {
 
   _scheduleReconnect() {
     clearTimeout(this.reconnectTimer);
+    if (this.reconnectAttempt >= RECONNECT_MAX_ATTEMPTS) {
+      // Tope de intentos: deja de reintentar y pide al usuario que pulse Conectar.
+      this._stopReconnect();
+      this.onStatus(`No se pudo reconectar tras ${RECONNECT_MAX_ATTEMPTS} intentos. Pulsa Conectar para volver a intentarlo.`, 'err');
+      return;
+    }
     const delay = this.reconnectDelayFor(this.reconnectAttempt);
     this.reconnectAttempt++;
     this.reconnectDelay = delay;
@@ -405,10 +411,14 @@ export class NetClient {
 
   _sendCreate(r) {
     if (!r || !r.roomName) return false;
+    const game = this.game;
+    const timeOfDay = game && Number.isFinite(game.timeOfDay) ? game.timeOfDay : undefined;
+    const weather = game && game.weather && typeof game.weather.kind === 'string' ? game.weather.kind : undefined;
     this._send({
       t: 'createRoom', v: PROTOCOL_VERSION, name: r.name || this.name,
       roomName: r.roomName, maxPlayers: r.maxPlayers, password: r.password || '',
       session: this.session, mapPhysics: this._localDefs(), world: this._localWorld(),
+      timeOfDay, weather,
     });
     return true;
   }
@@ -936,7 +946,10 @@ export class NetClient {
         'ok'
       );
       if (this.game && Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
-      if (this.game && msg.weather) this.game.weather.kind = msg.weather;
+      if (this.game && msg.weather) {
+        if (this.game.weather && typeof this.game.weather === 'object') this.game.weather.kind = msg.weather;
+        else this.game.weather = { kind: msg.weather, timer: 50 };
+      }
       // El servidor siempre manda las definiciones activas del proyecto y el
       // mundo de la sala (recursos retirados y edificaciones), más la hora de
       // su último guardado en disco.
@@ -1034,6 +1047,7 @@ export class NetClient {
     const players = Array.isArray(msg.players) ? msg.players : [];
     if (Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
     if (msg.weather && typeof msg.weather === 'string') {
+      if (!this.game.weather || typeof this.game.weather !== 'object') this.game.weather = { kind: 'clear', timer: 50 };
       if (this.game.weather.kind !== msg.weather) {
         this.game.weather.kind = msg.weather;
         this.game.weather.timer = 40;

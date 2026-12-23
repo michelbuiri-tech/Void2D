@@ -7,13 +7,18 @@ export const PROJECT_VERSION = 1;
 export class ProjectStore {
   constructor(options = {}) {
     this.key = options.key || PROJECT_KEY;
+    this.storage = options.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
     this.lastError = null;
   }
 
   save(project) {
+    if (!this.storage) {
+      this.lastError = 'Almacenamiento no disponible.';
+      return null;
+    }
     try {
       const payload = { ...project, format: PROJECT_FORMAT, version: PROJECT_VERSION, savedAt: Date.now() };
-      localStorage.setItem(this.key, JSON.stringify(payload));
+      this.storage.setItem(this.key, JSON.stringify(payload));
       this.lastError = null;
       return payload;
     } catch (err) {
@@ -23,8 +28,12 @@ export class ProjectStore {
   }
 
   load() {
+    if (!this.storage) {
+      this.lastError = 'Almacenamiento no disponible.';
+      return null;
+    }
     try {
-      const raw = localStorage.getItem(this.key);
+      const raw = this.storage.getItem(this.key);
       if (!raw) return null;
       const data = JSON.parse(raw);
       if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Probon.');
@@ -37,7 +46,8 @@ export class ProjectStore {
   }
 
   clear() {
-    try { localStorage.removeItem(this.key); } catch (err) { /* ignorar */ }
+    if (!this.storage) return;
+    try { this.storage.removeItem(this.key); } catch (err) { /* ignorar */ }
   }
 
   download(project, filename = 'probon-project.probon') {

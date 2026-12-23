@@ -52,8 +52,50 @@ const ROOM_LIMIT = 32;
 const rooms = new Map();
 let nextRoomId = 1;
 
+const PASSWORD_ITERATIONS = 100000;
+
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a ?? ''), 'utf8');
+  const y = Buffer.from(String(b ?? ''), 'utf8');
+  if (!x.length || x.length !== y.length) return false;
+  try { return crypto.timingSafeEqual(x, y); } catch (err) { return false; }
+}
+
+// Contraseñas de salas nuevas con sal (PBKDF2-SHA256); las guardadas antes
+// con sha256 sin sal se siguen aceptando al entrar.
 function hashPassword(password) {
-  return crypto.createHash('sha256').update(String(password ?? '')).digest('hex');
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.pbkdf2Sync(String(password ?? ''), salt, PASSWORD_ITERATIONS, 32, 'sha256').toString('hex');
+  return `pbkdf2$${PASSWORD_ITERATIONS}$${salt}$${hash}`;
+}
+
+function verifyPassword(password, stored) {
+  const value = String(stored || '');
+  if (!value) return true;
+  if (value.startsWith('pbkdf2$')) {
+    const parts = value.split('$');
+    if (parts.length !== 4) return false;
+    const iterations = Math.max(1000, Math.min(600000, parseInt(parts[1], 10) || PASSWORD_ITERATIONS));
+    try {
+      const got = crypto.pbkdf2Sync(String(password ?? ''), parts[2], iterations, 32, 'sha256').toString('hex');
+      return safeEqual(got, parts[3]);
+    } catch (err) { return false; }
+  }
+  const legacy = crypto.createHash('sha256').update(String(password ?? '')).digest('hex');
+  return safeEqual(legacy, value);
+}
+
+// Límite de ritmo por cliente: evita spam de chat, voz, watch y cambios.
+const RATE_LIMITS_MS = { chat: 250, voice: 40, watch: 180, world: 80, physics: 80, died: 800, respawn: 800 };
+function allowRate(client, key) {
+  const limit = RATE_LIMITS_MS[key] || 0;
+  if (!limit) return true;
+  const now = Date.now();
+  if (!client.rates) client.rates = new Map();
+  const last = client.rates.get(key) || 0;
+  if (now - last < limit) return false;
+  client.rates.set(key, now);
+  return true;
 }
 
 // Guardado en disco del mundo de cada sala: se identifica por el nombre y la
@@ -82,6 +124,16 @@ function normalizeSavedRoom(rec, name, passwordHash) {
   const weatherKind = WEATHERS.includes(rec?.weather?.kind) ? rec.weather.kind : 'clear';
   const weatherTimer = Number(rec?.weather?.timer);
   const savedAt = Number(rec?.savedAt);
+  const joints = [];
+  for (const j of Array.isArray(rec?.joints) ? rec.joints : []) {
+    if (!j || typeof j !== 'object') continue;
+    const id = j.id;
+    if (id === undefined || id === null || id === '') continue;
+    const x = Number(j.x), y = Number(j.y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    joints.push({ id, x, y, rot: Number(j.rot) || 0 });
+    if (joints.length >= 256) break;
+  }
   return {
     name, passwordHash,
     savedAt: Number.isFinite(savedAt) && savedAt > 0 ? savedAt : Date.now(),
@@ -90,6 +142,7 @@ function normalizeSavedRoom(rec, name, passwordHash) {
     removedResources: world.removedResources,
     buildings: world.buildings,
     mapPhysics: physics,
+    joints,
   };
 }
 
@@ -109,7 +162,10 @@ function loadRoomSaves() {
       const name = cleanRoomName(rec.name);
       if (!name) continue;
       const passwordHash = typeof rec.passwordHash === 'string' ? rec.passwordHash : '';
-      const key = roomWorldKey(name, passwordHash);
+      // La clave del mundo se calcula con la huella estable de la contraseña
+      // (sha256); los guardados antiguos no tienen passwordKey y usan su hash.
+      const passwordKey = typeof rec.passwordKey === 'string' ? rec.passwordKey : passwordHash;
+      const key = roomWorldKey(name, passwordKey);
       if (roomSaveFile(key) !== full) continue;
       roomSaves.set(key, normalizeSavedRoom(rec, name, passwordHash));
     } catch (err) {
@@ -147,12 +203,14 @@ function saveRoomWorld(room) {
     version: 1,
     name: room.name,
     passwordHash: room.passwordHash || '',
+    passwordKey: room.passwordKey || '',
     savedAt: Date.now(),
     timeOfDay: Math.round(room.timeOfDay * 10000) / 10000,
     weather: { kind: room.weather, timer: Math.round(room.weatherTimer * 1000) / 1000 },
     removedResources: world.removedResources,
     buildings: world.buildings,
     mapPhysics: room.activePhysics,
+    joints: readJointStates(room.mapSim),
   };
   try {
     fs.mkdirSync(ROOM_SAVE_DIR, { recursive: true });
@@ -192,13 +250,18 @@ function deleteRoomWorld(room) {
 function createRoomState(name, maxPlayers, password) {
   const id = nextRoomId++;
   const passwordHash = password ? hashPassword(password) : null;
-  const worldKey = roomWorldKey(name, passwordHash || '');
+  // Huella estable de la contraseña (sin sal) solo para nombrar el guardado
+  // de la sala: la misma contraseña recupera el mismo mundo; la contraseña
+  // guardada usa PBKDF2 con sal y nunca se guarda en claro.
+  const passwordKey = password ? crypto.createHash('sha256').update(String(password)).digest('hex') : '';
+  const worldKey = roomWorldKey(name, passwordKey);
   const stored = roomSaves.get(worldKey) || null;
   const world = stored ? normalizeRoomWorld(stored) : normalizeRoomWorld(null);
   const physics = stored ? normalizeMapPhysics(stored.mapPhysics) : normalizeMapPhysics(null);
   const room = {
     id, name, maxPlayers,
     passwordHash,
+    passwordKey,
     worldKey,
     restored: !!stored,
     seed: SEED,
@@ -217,6 +280,10 @@ function createRoomState(name, maxPlayers, password) {
     clients: new Set(),
     createdAt: Date.now(),
   };
+  // Los joints restaurados vuelven a su última posición y giro guardados.
+  if (stored && Array.isArray(stored.joints) && stored.joints.length) {
+    try { room.mapSim.runtime.restoreJointStates(stored.joints); } catch (err) { /* sin estado de joints guardado */ }
+  }
   rooms.set(id, room);
   return room;
 }
@@ -413,7 +480,7 @@ function createPlayer(room, id, name) {
     id, room, name: String(name || `Colono ${id}`).slice(0, 16),
     x: x + offset * 0.1, y, dir: 0, dx: 0, dy: 0, seq: 0,
     spectating: false, watchId: 0,
-    lastInput: Date.now(), joined: Date.now(),
+    lastInput: Date.now(), joined: Date.now(), aliveSince: Date.now(), diedAt: 0,
   };
 }
 
@@ -461,8 +528,10 @@ function handleMessage(client, text) {
     }
     const room = createRoomState(roomName, cleanMaxPlayers(msg.maxPlayers), cleanRoomPassword(msg.password));
     // Si la sala se restauró de disco, su mundo guardado manda; si es nueva,
-    // el primer cliente siembra sus definiciones y su mundo.
+    // el primer cliente siembra su hora, clima, definiciones y mundo.
     if (!room.restored) {
+      if (Number.isFinite(Number(msg.timeOfDay))) room.timeOfDay = Math.max(0, Math.min(1, Number(msg.timeOfDay)));
+      if (WEATHERS.includes(msg.weather)) { room.weather = msg.weather; room.weatherTimer = 50; }
       const incoming = normalizeMapPhysics(msg.mapPhysics);
       if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: false });
       const incomingWorld = normalizeRoomWorld(msg.world);
@@ -488,7 +557,7 @@ function handleMessage(client, text) {
       return;
     }
     const password = cleanRoomPassword(msg.password);
-    if (room.passwordHash && hashPassword(password) !== room.passwordHash) {
+    if (room.passwordHash && !verifyPassword(password, room.passwordHash)) {
       sendRoomError(client, 'room-password', `Contraseña incorrecta para la sala «${room.name}».`);
       return;
     }
@@ -524,6 +593,7 @@ function handleMessage(client, text) {
       p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
+    if (!allowRate(client, 'physics')) return;
     applyPhysics(room, msg.definitions, { broadcast: true, except: client });
     return;
   }
@@ -535,6 +605,7 @@ function handleMessage(client, text) {
       p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
+    if (!allowRate(client, 'world')) return;
     applyWorld(room, msg.world, { broadcast: true });
     return;
   }
@@ -558,6 +629,7 @@ function handleMessage(client, text) {
       p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
+    if (!allowRate(client, 'chat')) return;
     const text = cleanChatText(msg.text);
     if (!text) return;
     // El mensaje sólo llega a los jugadores de la misma sala dentro del
@@ -580,8 +652,13 @@ function handleMessage(client, text) {
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
     if (p.spectating) return;
+    // El servidor acepta la muerte pedida por el cliente solo tras un tiempo
+    // vivo y como mucho una vez por segundo; reaparecer espera lo mismo.
+    const diedNow = Date.now();
+    if (diedNow - (p.aliveSince || 0) < 800 || !allowRate(client, 'died')) return;
     p.spectating = true;
     p.watchId = 0;
+    p.diedAt = diedNow;
     p.dx = 0;
     p.dy = 0;
     for (const c of room.clients) {
@@ -596,6 +673,7 @@ function handleMessage(client, text) {
     const p = client.player;
     const room = client.room || p.room;
     if (!room || !p.spectating) return;
+    if (!allowRate(client, 'watch')) return;
     const id = Number(msg.id) || 0;
     const target = id && id !== p.id ? roomPlayer(room, id) : null;
     if (target && !target.spectating) p.watchId = id;
@@ -606,14 +684,18 @@ function handleMessage(client, text) {
     const p = client.player;
     const room = client.room || p.room;
     if (!room || !p.spectating) return;
+    const respawnNow = Date.now();
+    if (respawnNow - (p.diedAt || 0) < 800 || !allowRate(client, 'respawn')) return;
     p.spectating = false;
     p.watchId = 0;
+    p.aliveSince = respawnNow;
+    p.diedAt = 0;
     const spot = freeSpawn(room);
     p.x = spot.x;
     p.y = spot.y;
     p.dx = 0;
     p.dy = 0;
-    p.lastInput = Date.now();
+    p.lastInput = respawnNow;
     console.log(`[probon] jugador ${p.id} (${p.name}) reaparece en la sala ${room.id}`);
     broadcastSpectate(room, p);
     return;
@@ -628,6 +710,7 @@ function handleMessage(client, text) {
     }
     const data = cleanVoiceData(msg.data);
     if (!data) return;
+    if (!allowRate(client, 'voice')) return;
     // La voz sólo llega a los demás jugadores de la sala dentro del interés
     // espacial del que habla, con su nombre.
     const out = { t: 'voice', v: PROTOCOL, id: p.id, name: p.name, data };
@@ -799,7 +882,9 @@ async function handleAiApi(req, res, pathname, url) {
     return;
   }
   const cfg = aiEnv(provider);
-  const endpoint = String(body?.endpoint || cfg.url || '').trim();
+  // La dirección del modelo solo sale de la configuración del servidor: el
+  // cuerpo de la petición no puede mandar la clave a otra URL.
+  const endpoint = String(cfg.url || '').trim();
   const model = String(body?.model || cfg.model || '').trim();
   const messages = cleanMessages(body?.messages);
   if (!endpoint || !model) {

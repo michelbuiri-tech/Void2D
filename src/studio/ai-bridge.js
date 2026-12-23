@@ -608,7 +608,6 @@ export class AIBridge {
           provider: provider.id,
           role: rid,
           messages,
-          endpoint: text(options.endpoint, 300),
           model: text(options.model, 120),
         }),
       });

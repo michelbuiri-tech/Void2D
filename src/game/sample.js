@@ -41,6 +41,15 @@ const BUILDING_COLORS = {
 
 const nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
+// Empieza el deslizamiento de la cámara del espectador desde donde está. Se
+// usa como función para que también valga con objetos de prueba sin el método.
+function beginSpectateBlend(game) {
+  const cam = game.engine?.camera;
+  const ok = !!cam && Number.isFinite(cam.x) && Number.isFinite(cam.y);
+  game.spectateFrom = ok ? { x: cam.x, y: cam.y } : null;
+  game.spectateBlend = SPECTATE_BLEND_S;
+}
+
 export class SampleGame {
   constructor(options = {}) {
     this.hooks = options.hooks || {};
@@ -1338,7 +1347,7 @@ export class SampleGame {
       this.spectateIndex = idx;
       this.spectateTargetId = out[idx].id;
       // Si el objetivo cambió solo (p. ej. el observado salió), también desliza.
-      if (this.spectating && prevId && prevId !== this.spectateTargetId) this._beginSpectateBlend();
+      if (this.spectating && prevId && prevId !== this.spectateTargetId) beginSpectateBlend(this);
     }
     this._hudDirty = true;
     return out;
@@ -1359,7 +1368,7 @@ export class SampleGame {
     let idx = this.spectateIndex < 0 ? 0 : (this.spectateIndex + step + n) % n;
     this.spectateIndex = idx;
     this.spectateTargetId = list[idx].id;
-    this._beginSpectateBlend();
+    beginSpectateBlend(this);
     this._subtitle(`Observando a ${list[idx].name}.`, 1.5);
     this._hudDirty = true;
     return list[idx];
@@ -1367,10 +1376,7 @@ export class SampleGame {
 
   // Empieza el deslizamiento de medio segundo desde donde está la cámara.
   _beginSpectateBlend() {
-    const cam = this.engine?.camera;
-    const ok = !!cam && Number.isFinite(cam.x) && Number.isFinite(cam.y);
-    this.spectateFrom = ok ? { x: cam.x, y: cam.y } : null;
-    this.spectateBlend = SPECTATE_BLEND_S;
+    beginSpectateBlend(this);
   }
 
   // Botones del espectador: -1 aleja la vista (ve más de la sala) y +1 acerca.

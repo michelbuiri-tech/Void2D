@@ -2,9 +2,10 @@
 export const PROTOCOL_VERSION = 8;
 export const INTEREST_RADIUS = 24;
 export const SNAPSHOT_MS = 66;
-// Reconexión automática tras caer la conexión: espera inicial y tope (1, 2, 4… s).
+// Reconexión automática tras caer la conexión: espera inicial, tope e intentos (1, 2, 4… s).
 export const RECONNECT_BASE_MS = 1000;
 export const RECONNECT_MAX_MS = 30000;
+export const RECONNECT_MAX_ATTEMPTS = 8;
 // Chat de voz: fragmentos PCM de 16 bits (mono) cada ~100 ms, en base64.
 export const VOICE_CHUNK_MS = 100;
 export const VOICE_SAMPLE_RATE = 16000;

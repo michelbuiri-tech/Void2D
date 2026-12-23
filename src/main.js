@@ -20,7 +20,7 @@ import { WEATHER_NAMES } from './game/data.js';
 import { ACTION_LABELS } from './core/input.js';
 import { NetClient } from './net/client.js';
 import { netSimText } from './net/protocol.js';
-import { syncForcedLandscape, initForcedLandscape, localPointer, localBottom } from './ui/orientation.js';
+import { syncForcedLandscape, initForcedLandscape, localPointer, localBottom, isForcedLandscape } from './ui/orientation.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('game');
@@ -132,36 +132,57 @@ function toast(message) {
 }
 
 // Aviso visible de lo que se aplicó en vivo (mapa, datos, UI, shader, galería,
-// texto o estilo): se coloca bajo la barra visible y se va solo.
+// texto o estilo): se coloca en el borde de la consola del Studio o del panel
+// del editor (no sobre el mundo), se funde si el cambio se repite y se va solo.
+let lastAppliedText = '';
+let lastAppliedAt = 0;
 function appliedNotice(label) {
   const el = $('liveApplied'), txt = $('liveAppliedText');
   if (!el || !txt) return;
   const text = String(label || 'Cambio aplicado').trim();
   if (!text) return;
+  const now = Date.now();
+  const same = text === lastAppliedText && now - lastAppliedAt < 900;
+  lastAppliedText = text;
+  lastAppliedAt = now;
   txt.textContent = text;
-  // En el Studio se muestra sobre el borde inferior del viewport (sin tapar la
-  // barra ni el dock); en el juego, bajo la barra superior; en el editor, arriba.
   let top = 12;
   const studioEl = $('studio');
+  const editorEl = $('editorDrawer');
   if (studioEl && !studioEl.classList.contains('hidden')) {
-    const vp = studioEl.querySelector('.studio-viewport');
-    const vr = vp ? vp.getBoundingClientRect() : null;
-    if (vr && vr.height > 0 && vr.width > 0) top = Math.max(12, Math.round(localBottom(vp) - 42));
+    const consoleEl = studioEl.querySelector('.studio-bottom');
+    const cr = consoleEl ? consoleEl.getBoundingClientRect() : null;
+    if (consoleEl && cr && cr.height > 0 && cr.width > 0) {
+      // Sobre la cabecera de la consola del Studio: fuera del viewport del mundo.
+      const hLocal = isForcedLandscape(consoleEl) ? cr.width : cr.height;
+      top = Math.max(8, Math.round(localBottom(consoleEl) - hLocal + 4));
+    } else {
+      const vp = studioEl.querySelector('.studio-viewport');
+      const vr = vp ? vp.getBoundingClientRect() : null;
+      if (vr && vr.height > 0 && vr.width > 0) top = Math.max(12, Math.round(localBottom(vp) - 34));
+    }
+  } else if (editorEl && !editorEl.classList.contains('hidden')) {
+    // Dentro del panel del editor, en su borde inferior, sin tapar el mundo.
+    top = Math.max(8, Math.round(localBottom(editorEl) - 34));
   } else {
     const topbar = $('topbar');
     if (topbar) {
       const r = topbar.getBoundingClientRect();
-      if (r.height > 0 && r.width > 0) top = Math.round(localBottom(topbar) + 8);
+      if (r.height > 0 && r.width > 0) top = Math.round(localBottom(topbar) + 6);
     }
   }
   el.style.top = `${top}px`;
   el.classList.remove('hidden');
-  el.classList.remove('show');
-  void el.offsetWidth;
-  el.classList.add('show');
-  el.dataset.at = String(Date.now());
+  if (!same) {
+    el.classList.remove('show');
+    void el.offsetWidth;
+    el.classList.add('show');
+  } else {
+    el.classList.add('show');
+  }
+  el.dataset.at = String(now);
   clearTimeout(liveAppliedTimer);
-  liveAppliedTimer = setTimeout(() => { el.classList.remove('show'); }, 2200);
+  liveAppliedTimer = setTimeout(() => { el.classList.remove('show'); }, 1500);
 }
 
 function subtitle(text, seconds = 2.5) {
@@ -353,28 +374,40 @@ function updatePlayerLabels() {
 }
 
 // Rastro de puntos detrás de cada jugador remoto, en su posición interpolada:
-// se dibuja en un lienzo encima del mundo cada cuadro y se apaga desde
-// Ajustes. Los puntos viejos se desvanecen y el que tapa al sprite no se pinta.
-function updatePlayerTrails() {
+// se dibuja en un lienzo encima del mundo a unos 25 Hz (no en cada cuadro) y
+// solo cuando hay rastro que pintar; se apaga desde Ajustes. Los puntos viejos
+// se desvanecen y el que tapa al sprite no se pinta.
+let lastTrailDraw = 0;
+let trailDrawn = false;
+function updatePlayerTrails(force = false) {
   const c = $('playerTrails');
   if (!c) return;
+  const now = performance.now();
+  if (!force && now - lastTrailDraw < 40) return;
+  lastTrailDraw = now;
   const w = Math.max(1, Math.round(c.clientWidth || window.innerWidth || 1));
   const h = Math.max(1, Math.round(c.clientHeight || window.innerHeight || 1));
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const bw = Math.max(1, Math.round(w * dpr));
   const bh = Math.max(1, Math.round(h * dpr));
-  if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
+  const resized = c.width !== bw || c.height !== bh;
+  if (resized) { c.width = bw; c.height = bh; trailDrawn = false; }
+  const active = !!settings.trails && !!net && !!engine && gameReady && !!engine.renderer;
+  let trails = [];
+  if (active) {
+    try {
+      trails = typeof net.getTrails === 'function' ? net.getTrails() : [];
+    } catch (err) { trails = []; }
+  }
+  // Sin rastro y con el lienzo ya limpio no se repinta la pantalla completa.
+  if (!trails.length && !trailDrawn && !resized) return;
   const ctx = c.getContext('2d');
   if (!ctx) return;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, w, h);
-  if (!settings.trails || !net || !engine || !gameReady || !engine.renderer) return;
-  let trails = [];
-  try {
-    trails = typeof net.getTrails === 'function' ? net.getTrails() : [];
-  } catch (err) { trails = []; }
-  if (!trails.length) return;
+  if (!trails.length) { trailDrawn = false; return; }
   drawWorldTrails(ctx, w, h, trails, (wx, wy) => engine.renderer.worldToScreen(wx, wy));
+  trailDrawn = true;
 }
 
 function loadSettings() {
@@ -772,7 +805,15 @@ function renderQuests(quests) {
     if (q.reward) {
       const r = document.createElement('div');
       r.className = 'quest-reward';
-      r.textContent = `Recompensa: ${q.reward}`;
+      // La etiqueta y los ítems van aparte para que el nombre de la
+      // recompensa no se parta a mitad de línea en el diario estrecho.
+      const lab = document.createElement('span');
+      lab.className = 'quest-reward-label';
+      lab.textContent = 'Recompensa';
+      const val = document.createElement('span');
+      val.className = 'quest-reward-items';
+      val.textContent = q.reward;
+      r.append(lab, val);
       wrap.appendChild(r);
     }
     body.appendChild(wrap);
@@ -1039,7 +1080,7 @@ function buildSettings() {
   bindChange('setSubtitles', 'change', (e) => { settings.subtitles = e.target.checked; if (!settings.subtitles) $('subtitles')?.classList.remove('show'); saveSettings(); });
   bindChange('setUiScale', 'input', (e) => { settings.uiScale = Number(e.target.value); applySettings(); saveSettings(); });
   bindChange('setColorblind', 'change', (e) => { settings.colorblind = e.target.value; applySettings(); saveSettings(); });
-  bindChange('setTrails', 'change', (e) => { settings.trails = e.target.checked; saveSettings(); if (!settings.trails) updatePlayerTrails(); });
+  bindChange('setTrails', 'change', (e) => { settings.trails = e.target.checked; saveSettings(); updatePlayerTrails(true); });
   bindChange('setQuality', 'change', (e) => { settings.quality = e.target.value; engine.renderer.setQuality(settings.quality); saveSettings(); });
   renderBindings();
 }

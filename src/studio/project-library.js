@@ -201,7 +201,7 @@ export class ProjectLibrary {
     const name = cleanName(options.name) || cleanName(project && project.name) || 'Proyecto';
     const id = this._newId();
     const key = PROJECT_KEY_PREFIX + id;
-    const store = new ProjectStore({ key });
+    const store = new ProjectStore({ key, storage: this.storage });
     const saved = store.save({ ...(project || {}), name });
     if (!saved) {
       this.lastError = store.lastError || 'No se pudo guardar el proyecto.';
@@ -232,7 +232,7 @@ export class ProjectLibrary {
     }
     const name = cleanName(project && project.name) || entry.name;
     const key = entry.legacy ? PROJECT_KEY : PROJECT_KEY_PREFIX + id;
-    const store = new ProjectStore({ key });
+    const store = new ProjectStore({ key, storage: this.storage });
     const saved = store.save({ ...(project || {}), name });
     if (!saved) {
       this.lastError = store.lastError || 'No se pudo guardar el proyecto.';
@@ -253,7 +253,7 @@ export class ProjectLibrary {
       return null;
     }
     const key = entry.legacy ? PROJECT_KEY : PROJECT_KEY_PREFIX + id;
-    const store = new ProjectStore({ key });
+    const store = new ProjectStore({ key, storage: this.storage });
     const project = store.load();
     if (!project) {
       this.lastError = store.lastError || 'No se pudo cargar el proyecto.';

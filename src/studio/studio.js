@@ -64,7 +64,7 @@ export class Studio {
     this.library = options.library || new ProjectLibrary();
     this.projects = this.library.list();
     this.projectId = this.library.activeId() || '';
-    this.store = new ProjectStore({ key: this.library.projectKey(this.projectId) });
+    this.store = new ProjectStore({ key: this.library.projectKey(this.projectId), storage: this.library.storage });
     this.openState = false;
     this.rightTab = 'ia';
     this.mobileGraph = false;
@@ -137,7 +137,7 @@ export class Studio {
   // recargar; se usa si el primer proyecto se crea desde el propio Studio.
   _bindProject(id) {
     this.projectId = id || '';
-    this.store = new ProjectStore({ key: this.library.projectKey(this.projectId) });
+    this.store = new ProjectStore({ key: this.library.projectKey(this.projectId), storage: this.library.storage });
     this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId) });
     this.projectVersions = this.versionStore.list();
     this.projects = this.library.list();
