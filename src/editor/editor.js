@@ -19,6 +19,10 @@ import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '
 import { icon } from '../ui/icons.js';
 import { localPointer, localDelta } from '../ui/orientation.js';
 import { runNetSimCommand } from '../net/client.js';
+import {
+  commandUsage, completeConsoleInput, consoleSuggestions, helpLines,
+  loadConsoleHistory, pushConsoleHistory, saveConsoleHistory, splitConsoleArgs,
+} from './console-commands.js';
 
 const EDITOR_TABS = [
   ['mapa', 'Mapa', 'map'],
@@ -118,6 +122,10 @@ export class Editor {
     this.onHome = options.onHome || null;
     // Cliente multijugador para los comandos de red simulada de la consola.
     this.getNet = typeof options.getNet === 'function' ? options.getNet : null;
+    // Resultados de la consola que se muestran también en el panel Multijugador.
+    this.onConsoleResult = typeof options.onConsoleResult === 'function' ? options.onConsoleResult : null;
+    // Ejecutor de pruebas de la consola; se puede sustituir en las pruebas.
+    this.testRunner = typeof options.testRunner === 'function' ? options.testRunner : runTests;
     this.root = document.getElementById('editorDrawer');
     this.tabsEl = document.getElementById('editorTabs');
     this.bodyEl = document.getElementById('editorBody');
@@ -146,7 +154,9 @@ export class Editor {
     });
     this.peek = false;
     this.consoleLog = [];
-    this.consoleHistory = [];
+    this.consoleHistory = loadConsoleHistory(this._consoleStorage());
+    this.consoleIndex = null;
+    this.fpsMeasure = null;
     this.currentModId = BUILTIN_MOD_ID;
     this.stressIds = [];
     this.inspectedId = this.game.playerId;
@@ -2106,18 +2116,25 @@ export class Editor {
   }
 
   // ---------- Consola ----------
+  _consoleStorage() {
+    try { if (typeof localStorage !== 'undefined') return localStorage; } catch (err) { /* sin almacenamiento */ }
+    return null;
+  }
+
   _buildConsoleTab() {
     this.bodyEl.innerHTML = `
       <div class="editor-section">
         <h3>Consola en runtime</h3>
         <div class="log-list" id="consoleLog" role="log" aria-live="polite"></div>
         <div class="tool-row" style="margin-top:7px">
-          <input type="text" id="consoleInput" placeholder="help · give wood 5 · weather storm · eval = 1+2" autocomplete="off" spellcheck="false" style="flex:1">
+          <input type="text" id="consoleInput" list="consoleSuggest" placeholder="help · give wood 5 · weather storm · room create Sala 4" autocomplete="off" spellcheck="false" style="flex:1">
           <button type="button" class="btn accent small" id="consoleRun" data-focusable>Ejecutar</button>
+          <datalist id="consoleSuggest"></datalist>
         </div>
-        <p class="muted">REPL: escribe <b>=</b> seguido de una expresión o usa <b>eval</b>. Ejemplos: <b>stress sprites 10000</b>, <b>tp 8 4</b>, <b>time 0.85</b>.</p>
+        <p class="muted">Ayuda con <b>help [búsqueda]</b>, autocompletado con <b>Tab</b> e historial con <b>↑</b>/<b>↓</b> (se guarda en este dispositivo). REPL: escribe <b>=</b> o usa <b>eval</b>. Ejemplos: <b>room create Sala 4</b>, <b>kick Beto</b>, <b>fps 3</b>, <b>physics test</b>.</p>
       </div>
     `;
+    this.consoleIndex = null;
     this._renderConsoleLog();
     const input = this.bodyEl.querySelector('#consoleInput');
     const run = () => {
@@ -2125,26 +2142,90 @@ export class Editor {
       const line = input.value.trim();
       if (!line) return;
       input.value = '';
-      this.consoleHistory.push(line);
+      pushConsoleHistory(this.consoleHistory, line);
+      this.consoleIndex = null;
+      saveConsoleHistory(this._consoleStorage(), this.consoleHistory);
       this.executeCommand(line);
+      this._updateConsoleSuggest();
       input.focus();
     };
     this.bodyEl.querySelector('#consoleRun')?.addEventListener('click', run);
+    input?.addEventListener('input', () => this._updateConsoleSuggest());
+    input?.addEventListener('focus', () => this._updateConsoleSuggest());
     input?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); run(); }
-      else if (e.key === 'ArrowUp') {
+      if (e.key === 'Enter') { e.preventDefault(); run(); return; }
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        this.completeConsole();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
         if (!this.consoleHistory.length) return;
         e.preventDefault();
-        this.consoleIndex = Math.max(-this.consoleHistory.length, (this.consoleIndex ?? -this.consoleHistory.length) - 1);
-        input.value = this.consoleHistory[(this.consoleHistory.length + this.consoleIndex) % this.consoleHistory.length] || '';
+        if (this.consoleIndex === null || this.consoleIndex === undefined) this.consoleIndex = this.consoleHistory.length;
+        this.consoleIndex = Math.max(0, this.consoleIndex - 1);
+        input.value = this.consoleHistory[this.consoleIndex] || '';
+        this._updateConsoleSuggest();
+        return;
+      }
+      if (e.key === 'ArrowDown') {
+        if (!this.consoleHistory.length || this.consoleIndex === null || this.consoleIndex === undefined) return;
+        e.preventDefault();
+        this.consoleIndex++;
+        if (this.consoleIndex >= this.consoleHistory.length) {
+          this.consoleIndex = null;
+          input.value = '';
+        } else {
+          input.value = this.consoleHistory[this.consoleIndex] || '';
+        }
+        this._updateConsoleSuggest();
       }
     });
+    this._updateConsoleSuggest();
+  }
+
+  // Datos para el autocompletado: ítems, salas, jugadores, sensores y pruebas.
+  _consoleContext() {
+    const net = this.getNet ? this.getNet() : null;
+    return {
+      items: Object.keys(this.game?.data?.items || {}),
+      rooms: (net?.rooms || []).map((r) => String(r.id)),
+      players: (net?.roster?.players || []).map((p) => p.name),
+      sensors: ((this.mapPhysics?.colliders) || []).filter((c) => c.use === 'sensor').map((c) => c.event),
+      tests: [],
+    };
+  }
+
+  _updateConsoleSuggest() {
+    const list = this.bodyEl?.querySelector('#consoleSuggest');
+    const input = this.bodyEl?.querySelector('#consoleInput');
+    if (!list || !input) return;
+    list.innerHTML = '';
+    for (const s of consoleSuggestions(input.value, this._consoleContext())) {
+      const opt = document.createElement('option');
+      opt.value = s;
+      list.appendChild(opt);
+    }
+  }
+
+  completeConsole() {
+    const input = this.bodyEl?.querySelector('#consoleInput');
+    if (!input) return '';
+    const next = completeConsoleInput(input.value, this._consoleContext());
+    if (next !== input.value) input.value = next;
+    this._updateConsoleSuggest();
+    return input.value;
   }
 
   _log(text, type = '') {
     const time = new Date().toLocaleTimeString('es-ES', { hour12: false });
-    this.consoleLog.push({ text: String(text), type, time });
+    const line = String(text);
+    this.consoleLog.push({ text: line, type, time });
     if (this.consoleLog.length > 240) this.consoleLog.shift();
+    // Los resultados (ok y err) salen también en el panel Multijugador.
+    if (this.onConsoleResult && (type === 'ok' || type === 'err')) {
+      try { this.onConsoleResult(line, type); } catch (err) { /* un panel roto no rompe la consola */ }
+    }
     this._renderConsoleLog();
   }
 
@@ -2161,9 +2242,223 @@ export class Editor {
     el.scrollTop = el.scrollHeight;
   }
 
+  // Resultado de red u orden al panel Multijugador (estado y último aviso).
+  _notifyNet(text, kind = 'ok') {
+    const net = this.getNet ? this.getNet() : null;
+    if (net && typeof net.onStatus === 'function') {
+      try { net.onStatus(String(text), kind); } catch (err) { /* ignorar */ }
+    }
+  }
+
+  // Medición de FPS: muestrea los FPS del motor durante unos segundos y al
+  // terminar muestra medio, mínimo, máximo y frame p95 en la consola.
+  _startFpsMeasure(seconds) {
+    if (this.fpsMeasure?.timer) clearInterval(this.fpsMeasure.timer);
+    const samples = [];
+    const end = Date.now() + seconds * 1000;
+    const push = () => {
+      const fps = Number(this.engine?.fps);
+      if (Number.isFinite(fps) && fps > 0) samples.push(fps);
+    };
+    push();
+    const timer = setInterval(() => {
+      push();
+      if (Date.now() < end) return;
+      this._finishFpsMeasure(samples);
+    }, 200);
+    this.fpsMeasure = { end, samples, timer };
+    return true;
+  }
+
+  _finishFpsMeasure(samples = null) {
+    const m = this.fpsMeasure;
+    this.fpsMeasure = null;
+    if (m && m.timer) clearInterval(m.timer);
+    const list = Array.isArray(samples) ? samples : ((m && m.samples) || []);
+    const fpsList = list.filter((v) => Number.isFinite(v) && v > 0);
+    if (!fpsList.length) {
+      const cur = Number(this.engine?.fps) || 0;
+      this._log(`FPS: sin muestras; FPS actuales ${cur.toFixed(1)}.`, 'ok');
+      return null;
+    }
+    const avg = fpsList.reduce((a, b) => a + b, 0) / fpsList.length;
+    const min = Math.min(...fpsList);
+    const max = Math.max(...fpsList);
+    const p = this.engine?.profiler?.report
+      ? this.engine.profiler.report({ fps: avg, drawCalls: this.engine.renderer?.drawCalls || 0 })
+      : null;
+    const frame = p ? ` · frame p95 ${Number(p.frameP95).toFixed(2)} ms` : '';
+    const dc = p ? ` · drawCalls ${p.drawCalls || 0}` : '';
+    this._log(`FPS medidos (${fpsList.length} muestras): medio ${avg.toFixed(1)} · mínimo ${min.toFixed(1)} · máximo ${max.toFixed(1)}${frame}${dc}.`, 'ok');
+    return { avg, min, max, samples: fpsList.length };
+  }
+
+  // Comandos de sala, expulsión y bloqueo: hablan con el cliente multijugador
+  // y muestran el resultado en la consola y en el panel Multijugador.
+  _consoleRoom(words, ok, err) {
+    const net = this.getNet ? this.getNet() : null;
+    if (!net) { err('No hay cliente multijugador: abre Amigos (panel Multijugador) e inténtalo de nuevo.'); return; }
+    const sub = String(words[1] || '').toLowerCase();
+    if (!sub || sub === 'list') {
+      if (!net.connected) { err('Conéctate primero: connect [url] [nombre].'); return; }
+      net.requestRooms();
+      const rooms = Array.isArray(net.rooms) ? net.rooms : [];
+      const text = rooms.length
+        ? `Salas (${rooms.length}): ${rooms.map((r) => `${r.id} ${r.name} ${r.players}/${r.maxPlayers}${r.locked ? ' con contraseña' : ''}`).join(' · ')}`
+        : 'Lista de salas pedida al servidor.';
+      ok(text);
+      this._notifyNet(text, 'ok');
+      return;
+    }
+    if (sub === 'create') {
+      const roomName = String(words[2] || '').trim().slice(0, 24);
+      if (!roomName) { err('Uso: room create <nombre> [máx] [contraseña]'); return; }
+      if (!net.connected) { err('Conéctate primero: connect [url] [nombre].'); return; }
+      const maxPlayers = words[3] !== undefined ? words[3] : '';
+      const password = words.slice(4).join(' ') || '';
+      if (typeof net.createRoom !== 'function' || !net.createRoom({ roomName, maxPlayers, password })) {
+        err('No se pudo crear la sala.');
+        this._notifyNet('No se pudo crear la sala.', 'err');
+        return;
+      }
+      const text = `Sala «${roomName}» creada; esperando la bienvenida…`;
+      ok(text);
+      this._notifyNet(text, 'ok');
+      return;
+    }
+    if (sub === 'join') {
+      const id = parseInt(String(words[2] || ''), 10);
+      if (!Number.isFinite(id) || id <= 0) { err('Uso: room join <id> [contraseña]'); return; }
+      if (!net.connected) { err('Conéctate primero: connect [url] [nombre].'); return; }
+      const password = words.slice(3).join(' ') || '';
+      if (typeof net.joinRoom !== 'function' || !net.joinRoom(id, password)) {
+        err('No se pudo entrar en la sala.');
+        this._notifyNet('No se pudo entrar en la sala.', 'err');
+        return;
+      }
+      const text = `Entrando en la sala ${id}…`;
+      ok(text);
+      this._notifyNet(text, 'ok');
+      return;
+    }
+    if (sub === 'leave') {
+      if (!net.room) { err('No estás en una sala.'); return; }
+      if (typeof net.leaveRoom !== 'function' || !net.leaveRoom()) { err('No se pudo salir de la sala.'); return; }
+      ok('Has salido de la sala.');
+      this._notifyNet('Has salido de la sala.', 'warn');
+      return;
+    }
+    err(`Uso: ${commandUsage('room')}`);
+  }
+
+  _consoleKickBan(cmd, words, ok, err) {
+    const usage = commandUsage(cmd);
+    const net = this.getNet ? this.getNet() : null;
+    if (!net) { err('No hay cliente multijugador: abre Amigos (panel Multijugador).'); return; }
+    if (!net.connected || !net.room) {
+      err(`Entra en una sala para ${cmd === 'kick' ? 'expulsar' : 'bloquear'}. Uso: ${usage}`);
+      return;
+    }
+    const targetArg = String(words[1] || '').trim();
+    if (!targetArg) { err(`Falta el jugador. Uso: ${usage}`); return; }
+    const players = net.roster && Array.isArray(net.roster.players) ? net.roster.players : [];
+    if (!players.length) { err('La lista de jugadores aún no ha llegado; espera un momento o abre Amigos.'); return; }
+    const key = targetArg.replace(/^@/, '').toLowerCase();
+    const target = players.find((p) => String(p.id) === key)
+      || players.find((p) => String(p.name || '').toLowerCase() === key);
+    if (!target) { err(`Jugador no encontrado: ${targetArg}. En la sala: ${players.map((p) => `${p.id} ${p.name}`).join(', ')}.`); return; }
+    if (target.id === net.id) { err(`No puedes ${cmd === 'kick' ? 'expulsarte' : 'bloquearte'} a ti mismo.`); return; }
+    const sent = cmd === 'kick' ? net.kickPlayer(target.id) : net.banPlayer(target.id);
+    if (!sent) {
+      const text = 'Solo el creador de la sala puede expulsar o bloquear.';
+      err(text);
+      this._notifyNet(text, 'err');
+      return;
+    }
+    const text = `${cmd === 'kick' ? 'Expulsando' : 'Bloqueando'} a ${target.name} (${target.id})…`;
+    ok(text);
+    this._notifyNet(text, 'ok');
+  }
+
+  _consoleSensor(arg, ok, err) {
+    const mp = this.mapPhysics;
+    if (!mp || !Array.isArray(mp.colliders)) { err('El editor Mapa no está listo para sensores.'); return; }
+    const sensors = mp.colliders.filter((c) => c.use === 'sensor');
+    const sub = arg(1).toLowerCase();
+    if (!sub || sub === 'list') {
+      if (!sensors.length) ok('No hay sensores en el mapa: crea un collider con uso sensor en Mapa.');
+      else for (const c of sensors) ok(`${c.id} · «${c.event}» · ${c.enabled === false ? 'desactivado' : 'activado'} · ${c.name} (${c.target?.tx ?? 0},${c.target?.ty ?? 0})`);
+      return;
+    }
+    if (sub !== 'on' && sub !== 'off') { err(`Uso: ${commandUsage('sensor')}`); return; }
+    const want = sub === 'on';
+    const target = arg(2).toLowerCase();
+    if (!target) { err(`Falta el sensor. Uso: sensor ${sub} <id|evento|all>`); return; }
+    const chosen = target === 'all' || target === 'todos'
+      ? sensors
+      : sensors.filter((c) => String(c.id).toLowerCase() === target || String(c.event || '').toLowerCase() === target);
+    if (!chosen.length) { err(`No hay sensores con «${arg(2)}». Usa: sensor list`); return; }
+    let changed = 0;
+    for (const col of chosen) {
+      if ((col.enabled !== false) === want) continue;
+      if (typeof mp.applyProp === 'function') {
+        const prev = mp.selected;
+        mp.selected = { kind: 'collider', id: col.id };
+        if (mp.applyProp('enabled', want)) changed++;
+        mp.selected = prev;
+      } else {
+        col.enabled = want;
+        changed++;
+      }
+    }
+    this._refreshMapPhysicsUi?.();
+    const names = chosen.map((c) => `«${c.event}»`).join(', ');
+    ok(changed ? `Sensores ${want ? 'activados' : 'desactivados'}: ${names}.` : `Los sensores ya estaban ${want ? 'activados' : 'desactivados'}: ${names}.`);
+  }
+
+  _consolePhysics(arg, ok, err) {
+    const mp = this.mapPhysics;
+    if (!mp) { err('El editor Mapa no está listo para probar física.'); return; }
+    const sub = arg(1).toLowerCase() || 'status';
+    const colliders = Array.isArray(mp.colliders) ? mp.colliders : [];
+    const joints = Array.isArray(mp.joints) ? mp.joints : [];
+    if (sub === 'status') {
+      const sensors = colliders.filter((c) => c.use === 'sensor').length;
+      const zones = colliders.filter((c) => c.use === 'zone').length;
+      ok(`Física del mapa: ${colliders.length} colliders y ${joints.length} joints · ${sensors} sensores · ${zones} zonas · prueba ${mp.testing ? 'en marcha' : 'detenida'}.`);
+      return;
+    }
+    if (sub === 'stop') {
+      if (!mp.testing) { ok('La prueba de física ya estaba detenida.'); return; }
+      if (typeof mp.toggleTest === 'function') mp.toggleTest();
+      else if (typeof mp._stopTest === 'function') mp._stopTest();
+      this._refreshMapPhysicsUi?.();
+      ok('Prueba de física detenida.');
+      return;
+    }
+    if (sub !== 'test') { err(`Uso: ${commandUsage('physics')}`); return; }
+    const raw = arg(2);
+    const secs = raw === '' ? 1 : Number(String(raw).replace(',', '.'));
+    if (!Number.isFinite(secs) || secs <= 0 || secs > 10) { err('Uso: physics test [segundos 0.1..10]'); return; }
+    const started = mp.testing || (typeof mp.startTest === 'function' && mp.startTest());
+    if (!started) { err('No hay joints, sensores ni zonas activos que probar: dibuja uno en el mapa.'); return; }
+    const steps = Math.max(1, Math.round(secs * 60));
+    for (let i = 0; i < steps; i++) {
+      if (typeof mp.frame === 'function') mp.frame(1 / 60, true);
+    }
+    const nj = Array.isArray(mp.testJoints) ? mp.testJoints.length : 0;
+    const np = Array.isArray(mp.testProbes) ? mp.testProbes.length : 0;
+    const evs = Array.isArray(mp.testEvents) ? mp.testEvents : [];
+    const lastEv = evs.length ? evs[evs.length - 1] : null;
+    const last = lastEv ? ` · último: ${String(lastEv.text || lastEv.name || 'evento')}` : ' · sin eventos';
+    ok(`Física probada ${secs} s: ${nj} joint${nj === 1 ? '' : 's'} y ${np} sonda${np === 1 ? '' : 's'} · ${evs.length} evento${evs.length === 1 ? '' : 's'}${last}.`);
+    this._refreshMapPhysicsUi?.();
+  }
+
   executeCommand(line) {
     this._log(`> ${line}`, '');
-    const trimmed = line.trim();
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return;
     if (trimmed.startsWith('=')) {
       try {
         const v = this.mods.runREPL(trimmed.slice(1));
@@ -2172,43 +2467,67 @@ export class Editor {
       return;
     }
     const parts = trimmed.split(/\s+/);
+    const words = splitConsoleArgs(trimmed);
     const cmd = (parts[0] || '').toLowerCase();
     const arg = (i, def = '') => parts[i] ?? def;
     const rest = (start) => parts.slice(start).join(' ');
     const player = () => this.game._entityTile(this.game.playerId);
     const ok = (t) => this._log(t, 'ok');
     const err = (t) => this._log(t, 'err');
+    const usage = (name) => commandUsage(name) || `Uso de ${name}`;
     switch (cmd) {
-      case 'help':
-        ok('give <item> [n] · weather <clear|cloudy|rain|storm|snow> · time <0..1|day|night> · tp <x> <y>');
-        ok('spawn colonist|enemy · stress sprites [n] · stress clear · mods · reload_script [id] · eval <código>');
-        ok('save · seed · profile · inspect [id] · test · clear · pause · resume');
-        ok('netlag <ms> · netloss <porcentaje> · netclear — red simulada (off o 0 la quita)');
+      case 'help': {
+        const q = rest(1).trim();
+        for (const l of helpLines(q)) ok(l);
         break;
+      }
+      case 'history': {
+        const sub = arg(1).toLowerCase();
+        if (sub === 'clear') {
+          this.consoleHistory = [];
+          this.consoleIndex = null;
+          saveConsoleHistory(this._consoleStorage(), this.consoleHistory);
+          ok('Historial de la consola borrado.');
+          break;
+        }
+        const n = Math.max(1, Math.min(30, parseInt(arg(1, '10'), 10) || 10));
+        const list = this.consoleHistory.slice(-n);
+        if (!list.length) ok('Historial vacío.');
+        else for (const l of list) ok(`  ${l}`);
+        break;
+      }
       case 'give': {
-        const id = arg(1), n = Math.max(1, parseInt(arg(2, '1'), 10) || 1);
-        if (!this.game.data.items[id]) { err(`Ítem desconocido: ${id}`); break; }
+        const id = arg(1);
+        if (!id) { err(`Falta el ítem. Uso: ${usage('give')}`); break; }
+        if (!this.game?.data?.items || !this.game.data.items[id]) { err(`Ítem desconocido: ${id}. Uso: give <item> [n]`); break; }
+        const n = Math.max(1, parseInt(arg(2, '1'), 10) || 1);
         this.game.addItem(id, n); this.game._ensureHotbar(); this.game.updateQuests();
         ok(`+${n} ${this.game.data.items[id].name} (tienes ${this.game.countItem(id)}).`);
         break;
       }
       case 'weather': {
         const k = arg(1).toLowerCase();
-        if (!WEATHER_NAMES[k]) { err('Clima desconocido. Usa: clear, cloudy, rain, storm, snow.'); break; }
+        if (!k) { err(`Falta el clima. Uso: ${usage('weather')}`); break; }
+        if (!WEATHER_NAMES[k]) { err(`Clima desconocido: ${k}. Uso: ${usage('weather')}`); break; }
         this.game.setWeather(k); ok(`Clima: ${WEATHER_NAMES[k]}.`); break;
       }
       case 'time': {
         const v = arg(1).toLowerCase();
-        if (v === 'day') this.game.setTimeOfDay(0.45);
-        else if (v === 'night') this.game.setTimeOfDay(0.9);
-        else if (v === 'dawn') this.game.setTimeOfDay(0.28);
-        else if (v === 'sunset') this.game.setTimeOfDay(0.74);
-        else this.game.setTimeOfDay(parseFloat(v));
+        if (!v) { err(`Falta la hora. Uso: ${usage('time')}`); break; }
+        let t = NaN;
+        if (v === 'day') t = 0.45;
+        else if (v === 'night') t = 0.9;
+        else if (v === 'dawn') t = 0.28;
+        else if (v === 'sunset') t = 0.74;
+        else t = Number(v);
+        if (!Number.isFinite(t) || t < 0 || t > 1) { err(`Hora inválida: ${v}. Uso: ${usage('time')}`); break; }
+        this.game.setTimeOfDay(t);
         ok(`Hora del mundo: ${this.game.getHudState().timeText}.`); break;
       }
       case 'tp': {
-        const tx = Math.round(parseFloat(arg(1, '0'))), ty = Math.round(parseFloat(arg(2, '0')));
-        if (!Number.isFinite(tx) || !Number.isFinite(ty)) { err('Uso: tp <x> <y>'); break; }
+        if (arg(1) === '' || arg(2) === '') { err(`Uso: ${usage('tp')}`); break; }
+        const tx = Math.round(parseFloat(arg(1))), ty = Math.round(parseFloat(arg(2)));
+        if (!Number.isFinite(tx) || !Number.isFinite(ty)) { err(`Uso: ${usage('tp')}`); break; }
         const t = this.game.ecs.component('transform');
         t.x[this.game.playerId] = Math.round((tx + 0.5) * FP);
         t.y[this.game.playerId] = Math.round((ty + 0.5) * FP);
@@ -2220,6 +2539,7 @@ export class Editor {
       }
       case 'spawn': {
         const what = arg(1).toLowerCase();
+        if (!what) { err(`Uso: ${usage('spawn')}`); break; }
         const p = player();
         if (what === 'colonist') {
           const spot = this.game._findFreeTileNear(p.tx, p.ty, 1, 3);
@@ -2229,14 +2549,15 @@ export class Editor {
         } else if (what === 'enemy') {
           const id = this.game._spawnEnemyNearPlayer();
           ok(id ? `Limo creado: ${id}.` : 'No se pudo crear el limo.');
-        } else err('Uso: spawn colonist|enemy');
+        } else err(`Uso: ${usage('spawn')}`);
         break;
       }
       case 'stress': {
         const what = arg(1).toLowerCase();
+        if (!what) { err(`Uso: ${usage('stress')}`); break; }
         if (what === 'clear') { this.clearStress(); ok('Estrés eliminado.'); break; }
         if (what === 'sprites') { const n = parseInt(arg(2, '10000'), 10) || 10000; this.runSpriteStress(n); ok(`Stress de ${n} sprites creado.`); break; }
-        err('Uso: stress sprites [n] | stress clear');
+        err(`Uso: ${usage('stress')}`);
         break;
       }
       case 'mods': {
@@ -2264,6 +2585,25 @@ export class Editor {
         for (const s of r.systems.slice(0, 6)) ok(`  ${s.name}: avg ${s.avg.toFixed(3)} ms · p95 ${s.p95.toFixed(3)} · max ${s.max.toFixed(3)}`);
         break;
       }
+      case 'fps': {
+        const rawSecs = arg(1);
+        if (!rawSecs) {
+          const fps = Number(this.engine?.fps);
+          const cur = Number.isFinite(fps) ? fps : 0;
+          const r = this.engine?.profiler?.report
+            ? this.engine.profiler.report({ fps: cur, drawCalls: this.engine.renderer?.drawCalls || 0 })
+            : null;
+          if (r) ok(`FPS actuales: ${cur.toFixed(1)} · frame ${Number(r.frameAvg).toFixed(2)} ms (p95 ${Number(r.frameP95).toFixed(2)}) · drawCalls ${r.drawCalls || 0}`);
+          else ok(`FPS actuales: ${cur.toFixed(1)}`);
+          break;
+        }
+        const secs = Number(String(rawSecs).replace(',', '.'));
+        if (!Number.isFinite(secs) || secs <= 0 || secs > 30) { err(`Uso: ${usage('fps')}`); break; }
+        const span = Math.min(30, Math.max(0.2, secs));
+        this._startFpsMeasure(span);
+        ok(`Midiendo FPS durante ${span} s…`);
+        break;
+      }
       case 'inspect': {
         const id = parseInt(arg(1, String(this.game.playerId)), 10);
         if (!this.engine.ecs.alive[id]) { err(`Entidad ${id} no está viva.`); break; }
@@ -2272,14 +2612,57 @@ export class Editor {
         break;
       }
       case 'test': {
+        const filter = rest(1).trim();
         try {
-          const results = runTests(this.engine, this.game);
+          const results = this.testRunner(this.engine, this.game);
+          const list = filter ? results.filter((r) => String(r.name).toLowerCase().includes(filter.toLowerCase())) : results;
+          if (!list.length) { err(`Ninguna prueba coincide con «${filter}».`); break; }
           let pass = 0;
-          for (const r of results) { this._log(`${r.ok ? 'OK' : 'FALLO'} · ${r.name}${r.ok ? '' : ' · ' + r.message}`, r.ok ? 'ok' : 'err'); if (r.ok) pass++; }
-          ok(`Pruebas: ${pass}/${results.length} correctas.`);
+          for (const r of list) { this._log(`${r.ok ? 'OK' : 'FALLO'} · ${r.name}${r.ok ? '' : ' · ' + r.message}`, r.ok ? 'ok' : 'err'); if (r.ok) pass++; }
+          ok(`Pruebas${filter ? ` «${filter}»` : ''}: ${pass}/${list.length} correctas.`);
         } catch (e) { err(`Pruebas fallaron al ejecutarse: ${e.message}`); }
         break;
       }
+      case 'room':
+      case 'rooms':
+        this._consoleRoom(words, ok, err);
+        break;
+      case 'kick':
+      case 'ban':
+        this._consoleKickBan(cmd, words, ok, err);
+        break;
+      case 'connect': {
+        const n = this.getNet ? this.getNet() : null;
+        if (!n) { err('No hay cliente multijugador: abre Amigos (panel Multijugador).'); break; }
+        const defUrl = (typeof location !== 'undefined' && location.host)
+          ? `${location.protocol === 'https:' ? 'wss://' : 'ws://'}${location.host}/ws`
+          : '';
+        const url = String(words[1] || '').trim() || n.url || defUrl;
+        if (!url) { err(`Falta el servidor. Uso: ${usage('connect')}`); break; }
+        const name = words.slice(2).join(' ').trim().slice(0, 16);
+        if (name) n.name = name;
+        if (typeof n.connect !== 'function') { err('El cliente multijugador no puede conectar.'); break; }
+        n.connect(url);
+        const text = `Conectando con ${url} como ${n.name || 'Explorador'}…`;
+        ok(text);
+        this._notifyNet(text, 'warn');
+        break;
+      }
+      case 'disconnect': {
+        const n = this.getNet ? this.getNet() : null;
+        if (!n) { err('No hay cliente multijugador: abre Amigos (panel Multijugador).'); break; }
+        if (typeof n.disconnect !== 'function') { err('El cliente multijugador no puede desconectar.'); break; }
+        n.disconnect();
+        ok('Desconectado del servidor.');
+        this._notifyNet('Desconectado del servidor.', 'warn');
+        break;
+      }
+      case 'sensor':
+        this._consoleSensor(arg, ok, err);
+        break;
+      case 'physics':
+        this._consolePhysics(arg, ok, err);
+        break;
       case 'clear': this.consoleLog = []; this._renderConsoleLog(); break;
       case 'netlag':
       case 'netloss':
@@ -2291,11 +2674,13 @@ export class Editor {
       case 'pause': this.engine.setPaused(true); ok('Simulación pausada.'); break;
       case 'resume': this.engine.setPaused(false); ok('Simulación reanudada.'); break;
       case 'eval': {
-        try { ok(fmt(this.mods.runREPL(rest(1)))); } catch (e) { err(e.message); }
+        const code = rest(1);
+        if (!code) { err(`Uso: ${usage('eval')}`); break; }
+        try { ok(fmt(this.mods.runREPL(code))); } catch (e) { err(e.message); }
         break;
       }
       default:
-        err(`Comando desconocido: ${cmd}. Escribe 'help'.`);
+        err(`Comando desconocido: ${cmd}. Escribe 'help' para buscar comandos.`);
     }
     this.game._hudDirty = true;
   }

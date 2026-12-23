@@ -1328,6 +1328,31 @@ function toggleMultiplayer() {
   buildMultiplayer();
 }
 
+// Resultados de la consola del editor que también se ven en el panel
+// Multijugador (se guardan los últimos 30 para cuando se abra el panel).
+const netConsoleLines = [];
+function pushNetConsole(text, kind = '') {
+  const line = String(text ?? '').slice(0, 240);
+  if (!line) return;
+  netConsoleLines.push({ text: line, kind: kind === 'err' ? 'err' : kind === 'echo' ? '' : 'ok' });
+  if (netConsoleLines.length > 30) netConsoleLines.shift();
+  renderNetConsole();
+}
+
+function renderNetConsole() {
+  const el = $('netConsoleLog');
+  if (!el) return;
+  el.innerHTML = '';
+  if (!netConsoleLines.length) { el.textContent = 'Sin comandos todavía.'; return; }
+  for (const l of netConsoleLines) {
+    const d = document.createElement('div');
+    d.className = l.kind;
+    d.textContent = l.text;
+    el.appendChild(d);
+  }
+  el.scrollTop = el.scrollHeight;
+}
+
 // Crea el cliente multijugador la primera vez que hace falta (panel o consola)
 // con los avisos del panel; la consola puede así configurar la red simulada
 // antes de abrir Amigos.
@@ -1444,6 +1469,8 @@ function buildMultiplayer() {
       <div id="netVoiceStatus" class="net-room-info">Micrófono: sin comprobar (mantén pulsado Hablar).</div>
       <div id="netVoiceList" class="log-list">Sin jugadores remotos.</div>
     </div>
+    <div class="net-section-title">Consola</div>
+    <div id="netConsoleLog" class="log-list" style="max-height:90px">Sin comandos todavía.</div>
     <p class="muted" id="netPhysics">Física del mapa: sin definiciones recibidas.</p>
     <p class="muted">En Preview el servidor Node sirve esta misma app y el WebSocket en /ws. Si abres los archivos sin servidor, el juego sigue funcionando en local.</p>
   `;
@@ -1537,6 +1564,7 @@ function buildMultiplayer() {
   syncRoomUi();
   syncVoiceUi();
   syncNetSimUi();
+  renderNetConsole();
   if (net.connected) net.requestRooms();
 }
 
@@ -1920,6 +1948,7 @@ async function boot() {
     onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
     getNet: () => ensureNet(),
+    onConsoleResult: (text, kind) => pushNetConsole(text, kind),
   });
   studio = new Studio({
     engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,

@@ -1,0 +1,210 @@
+// Consola del editor de Probon: catálogo de comandos, ayuda con búsqueda,
+// autocompletado e historial persistente. Las acciones las ejecuta el editor;
+// aquí van los nombres, usos, ejemplos, sugerencias y el guardado del historial.
+export const CONSOLE_HISTORY_KEY = 'probon.console.history';
+export const CONSOLE_HISTORY_LIMIT = 60;
+export const CONSOLE_LINE_MAX = 300;
+
+export const CONSOLE_COMMANDS = [
+  { name: 'help', args: '[búsqueda]', desc: 'Lista los comandos o busca por nombre, uso o tema.', topics: ['ayuda', 'comandos'] },
+  { name: 'history', args: '[n|clear]', desc: 'Muestra los últimos comandos guardados o borra el historial.', topics: ['historial', 'consola'] },
+  { name: 'clear', args: '', desc: 'Limpia la salida de la consola.', topics: ['consola', 'limpiar'] },
+  { name: 'give', args: '<item> [n]', desc: 'Da objetos al jugador (ej.: give wood 5).', topics: ['objetos', 'inventario', 'dar'] },
+  { name: 'weather', args: '<clima>', desc: 'Cambia el clima: clear, cloudy, rain, storm, snow.', topics: ['clima', 'tiempo'] },
+  { name: 'time', args: '<0..1|day|night|dawn|sunset>', desc: 'Cambia la hora del mundo.', topics: ['hora', 'tiempo', 'noche', 'día'] },
+  { name: 'tp', args: '<x> <y>', desc: 'Teletransporta al jugador a la casilla (x, y).', topics: ['mover', 'posición'] },
+  { name: 'spawn', args: '<colonist|enemy>', desc: 'Crea un colono o un limo cerca del jugador.', topics: ['colono', 'limo', 'enemigo'] },
+  { name: 'stress', args: '<sprites [n]|clear>', desc: 'Crea hasta 14000 sprites de estrés o los quita.', topics: ['rendimiento', 'sprites'] },
+  { name: 'mods', args: '', desc: 'Lista los mods cargados y su estado.', topics: ['mods', 'scripts'] },
+  { name: 'reload_script', args: '[id]', desc: 'Recarga el script de un mod (por defecto el integrado).', topics: ['mods', 'recargar'] },
+  { name: 'reload_data', args: '', desc: 'Refresca el catálogo, la hotbar y los datos en runtime.', topics: ['datos', 'catálogo'] },
+  { name: 'save', args: '', desc: 'Guarda la partida.', topics: ['guardar'] },
+  { name: 'seed', args: '', desc: 'Muestra la semilla y los chunks cargados.', topics: ['mundo', 'semilla'] },
+  { name: 'profile', args: '', desc: 'Muestra FPS, frame medio/p95, memoria, drawCalls y sistemas.', topics: ['perfil', 'rendimiento'] },
+  { name: 'fps', args: '[segundos]', desc: 'Mide FPS durante N segundos (1..30) o muestra los actuales.', topics: ['rendimiento', 'medir'] },
+  { name: 'inspect', args: '[id]', desc: 'Muestra los componentes ECS de una entidad.', topics: ['entidad', 'ecs', 'inspector'] },
+  { name: 'test', args: '[filtro]', desc: 'Ejecuta las pruebas del motor, todas o las que coincidan.', topics: ['pruebas', 'tests'] },
+  { name: 'eval', args: '<código>', desc: 'Ejecuta código ProbonScript o una expresión REPL (= ...).', topics: ['script', 'repl'] },
+  { name: 'pause', args: '', desc: 'Pausa la simulación.', topics: ['pausa'] },
+  { name: 'resume', args: '', desc: 'Reanuda la simulación.', topics: ['pausa', 'seguir'] },
+  { name: 'room', args: '<list|create <nombre> [máx] [contraseña]|join <id> [contraseña]|leave>', desc: 'Lista, crea, abre o deja una sala del servidor.', topics: ['salas', 'multijugador', 'crear'], aliases: ['rooms'] },
+  { name: 'kick', args: '<jugador>', desc: 'El creador de la sala expulsa a un jugador (id o nombre).', topics: ['salas', 'expulsar', 'multijugador'] },
+  { name: 'ban', args: '<jugador>', desc: 'El creador bloquea a un jugador (id o nombre) en la sala.', topics: ['salas', 'bloquear', 'multijugador'] },
+  { name: 'connect', args: '[url] [nombre]', desc: 'Conecta al servidor multijugador (por defecto el de esta página).', topics: ['multijugador', 'conectar'] },
+  { name: 'disconnect', args: '', desc: 'Desconecta del servidor multijugador.', topics: ['multijugador', 'desconectar'] },
+  { name: 'sensor', args: '<list|on|off> [id|evento|all]', desc: 'Lista, activa o desactiva los sensores del mapa.', topics: ['sensores', 'mapa', 'física'] },
+  { name: 'physics', args: '[status|test|stop] [segundos]', desc: 'Muestra, prueba o detiene la física del mapa (joints, sensores y zonas).', topics: ['física', 'joints', 'probar'] },
+  { name: 'netlag', args: '<ms>', desc: 'Simula latencia en la red (off o 0 la quita).', topics: ['red', 'latencia'] },
+  { name: 'netloss', args: '<porcentaje>', desc: 'Simula pérdida de mensajes (%) (off o 0 la quita).', topics: ['red', 'pérdida'] },
+  { name: 'netclear', args: '', desc: 'Quita la latencia y la pérdida simuladas.', topics: ['red', 'limpiar'] },
+];
+
+export function findCommand(name) {
+  const key = String(name || '').toLowerCase();
+  return CONSOLE_COMMANDS.find((c) => c.name === key || (c.aliases || []).includes(key)) || null;
+}
+
+export function commandUsage(name) {
+  const c = findCommand(name);
+  if (!c) return '';
+  return `${c.name}${c.args ? ' ' + c.args : ''} — ${c.desc}`;
+}
+
+// Búsqueda de ayuda por nombre, uso, descripción o tema.
+export function searchConsoleCommands(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return CONSOLE_COMMANDS.slice();
+  return CONSOLE_COMMANDS.filter((c) => {
+    const text = `${c.name} ${(c.aliases || []).join(' ')} ${c.args || ''} ${c.desc} ${(c.topics || []).join(' ')}`.toLowerCase();
+    return text.includes(q);
+  });
+}
+
+export function helpLines(query = '') {
+  const list = searchConsoleCommands(query);
+  if (!list.length) return [`Sin resultados para «${String(query || '').trim()}». Escribe help para ver todos los comandos.`];
+  return list.map((c) => `${c.name}${c.args ? ' ' + c.args : ''} — ${c.desc}`);
+}
+
+// Separa argumentos respetando comillas simples o dobles (nombres con espacios).
+export function splitConsoleArgs(text) {
+  const raw = String(text || '');
+  const out = [];
+  let cur = '';
+  let quote = '';
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      if (ch === quote) quote = '';
+      else cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+function completionOptions(tokens, context = {}) {
+  const count = tokens.length;
+  const cmd = String(tokens[0] || '').toLowerCase();
+  const ctx = context || {};
+  if (count <= 1) return CONSOLE_COMMANDS.map((c) => c.name);
+  if (cmd === 'help') return CONSOLE_COMMANDS.map((c) => c.name);
+  if (cmd === 'give') return Object.keys(ctx.items || {});
+  if (cmd === 'weather') return ['clear', 'cloudy', 'rain', 'storm', 'snow'];
+  if (cmd === 'time') return ['day', 'night', 'dawn', 'sunset'];
+  if (cmd === 'spawn') return count <= 2 ? ['colonist', 'enemy'] : [];
+  if (cmd === 'stress') return count <= 2 ? ['sprites', 'clear'] : [];
+  if (cmd === 'sensor') {
+    if (count === 2) return ['list', 'on', 'off', 'all'];
+    if (tokens[1] === 'on' || tokens[1] === 'off') return ['all'].concat(ctx.sensors || []);
+    return [];
+  }
+  if (cmd === 'physics') return count <= 2 ? ['status', 'test', 'stop'] : [];
+  if (cmd === 'room' || cmd === 'rooms') {
+    if (count === 2) return ['list', 'create', 'join', 'leave'];
+    if (tokens[1] === 'join') return ctx.rooms || [];
+    return [];
+  }
+  if (cmd === 'kick' || cmd === 'ban') return ctx.players || [];
+  if (cmd === 'test') return ctx.tests || [];
+  if (cmd === 'history') return ['clear'];
+  return [];
+}
+
+export function consoleSuggestions(text, context = {}) {
+  const raw = String(text || '').trimStart();
+  if (!raw) return CONSOLE_COMMANDS.map((c) => c.name);
+  const tokens = raw.split(/\s+/);
+  const query = String(tokens[tokens.length - 1] || '').toLowerCase();
+  const options = completionOptions(tokens, context);
+  const seen = new Set();
+  const out = [];
+  for (const opt of options) {
+    const s = String(opt || '');
+    if (!s) continue;
+    const key = s.toLowerCase();
+    if (seen.has(key)) continue;
+    if (query && !key.startsWith(query)) continue;
+    seen.add(key);
+    out.push(s);
+    if (out.length >= 16) break;
+  }
+  return out;
+}
+
+// Completa con Tab: el prefijo común si hay varias opciones o la primera si
+// solo queda una. Devuelve el texto tal cual si no hay sugerencias.
+export function completeConsoleInput(text, context = {}) {
+  const raw = String(text || '');
+  const trimmed = raw.trimStart();
+  if (!trimmed) return raw;
+  const tokens = trimmed.split(/\s+/);
+  const query = String(tokens[tokens.length - 1] || '');
+  const options = completionOptions(tokens, context);
+  const q = query.toLowerCase();
+  const matches = [];
+  const seen = new Set();
+  for (const opt of options) {
+    const s = String(opt || '');
+    const key = s.toLowerCase();
+    if (!s || seen.has(key) || (q && !key.startsWith(q))) continue;
+    seen.add(key);
+    matches.push(s);
+  }
+  if (!matches.length) return raw;
+  let common = matches[0];
+  for (const m of matches) {
+    let i = 0;
+    while (i < common.length && i < m.length && common[i].toLowerCase() === m[i].toLowerCase()) i++;
+    common = common.slice(0, i);
+  }
+  const pick = common.length > query.length ? common : matches[0];
+  if (!pick) return raw;
+  const start = raw.length - query.length;
+  return raw.slice(0, start) + pick;
+}
+
+export function loadConsoleHistory(storage = null, limit = CONSOLE_HISTORY_LIMIT) {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(CONSOLE_HISTORY_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter((x) => typeof x === 'string' && x.trim())
+      .map((x) => x.trim().slice(0, CONSOLE_LINE_MAX))
+      .slice(-Math.max(1, limit));
+  } catch (err) {
+    return [];
+  }
+}
+
+export function saveConsoleHistory(storage = null, history = [], limit = CONSOLE_HISTORY_LIMIT) {
+  if (!storage) return false;
+  try {
+    const list = (Array.isArray(history) ? history : [])
+      .filter((x) => typeof x === 'string' && x.trim())
+      .map((x) => x.trim().slice(0, CONSOLE_LINE_MAX))
+      .slice(-Math.max(1, limit));
+    storage.setItem(CONSOLE_HISTORY_KEY, JSON.stringify(list));
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
+export function pushConsoleHistory(history, line, limit = CONSOLE_HISTORY_LIMIT) {
+  const text = String(line || '').trim().slice(0, CONSOLE_LINE_MAX);
+  if (!text) return history;
+  if (history[history.length - 1] !== text) history.push(text);
+  while (history.length > Math.max(1, limit)) history.shift();
+  return history;
+}

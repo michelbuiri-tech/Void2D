@@ -56,6 +56,10 @@ import {
 } from '../ui/trail.js';
 import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
 import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
+import {
+  CONSOLE_COMMANDS, CONSOLE_HISTORY_LIMIT, commandUsage, completeConsoleInput, consoleSuggestions,
+  helpLines, loadConsoleHistory, pushConsoleHistory, saveConsoleHistory, searchConsoleCommands, splitConsoleArgs,
+} from '../editor/console-commands.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -3258,6 +3262,185 @@ export function runTests(engine = null, game = null) {
         else localStorage.setItem('probon.mod.custom', prevCustom);
       } catch (err) { /* sin almacenamiento */ }
     }
+  });
+
+  test('consola: ayuda con búsqueda, autocompletado e historial persistente', () => {
+    // Búsqueda de ayuda por nombre, uso o tema.
+    const salas = searchConsoleCommands('salas').map((c) => c.name);
+    if (!salas.includes('room') || !salas.includes('kick') || !salas.includes('ban')) return `la búsqueda de salas no encontró sus comandos: ${salas.join(',')}`;
+    if (!searchConsoleCommands('fps').some((c) => c.name === 'fps')) return 'la búsqueda no encontró fps';
+    if (!searchConsoleCommands('expulsar').some((c) => c.name === 'kick')) return 'la búsqueda por tema no encontró expulsar';
+    if (helpLines('').length !== CONSOLE_COMMANDS.length) return 'help sin búsqueda no lista todos los comandos';
+    if (!helpLines('zzzz').some((l) => l.includes('Sin resultados'))) return 'help sin coincidencias no avisa';
+    if (!commandUsage('room').includes('room create') || !commandUsage('kick').includes('kick <jugador>')) return 'el uso de los comandos no se explica';
+    // Argumentos con comillas para nombres con espacios.
+    const args = splitConsoleArgs('room create "Sala A" 4 "clave secreta"');
+    if (args.length !== 5 || args[2] !== 'Sala A' || args[4] !== 'clave secreta') return `los argumentos con comillas no se separaron: ${args.join('|')}`;
+    // Autocompletado de comandos y de sus argumentos.
+    const ctx = { items: ['wood', 'stone'], rooms: ['4', '9'], players: ['Ana', 'Beto'], sensors: ['presionar'], tests: [] };
+    if (consoleSuggestions('gi', ctx)[0] !== 'give') return 'el autocompletado no sugiere give';
+    if (completeConsoleInput('gi', ctx) !== 'give') return 'Tab no completó give';
+    if (completeConsoleInput('give wo', ctx) !== 'give wood') return 'Tab no completó el ítem';
+    if (completeConsoleInput('weather r', ctx) !== 'weather rain') return 'Tab no completó el clima';
+    if (completeConsoleInput('kick B', ctx) !== 'kick Beto') return 'Tab no completó el jugador';
+    if (completeConsoleInput('help sa', ctx) !== 'help save') return 'Tab no completó la búsqueda de ayuda';
+    if (completeConsoleInput('', ctx) !== '') return 'Tab sobre vacío no debe cambiar el texto';
+    if (consoleSuggestions('zzz', ctx).length !== 0) return 'el autocompletado inventó sugerencias';
+    // Historial persistente en el almacén, con tope y sin repetir seguidos.
+    const storage = memoryStorage();
+    const h = [];
+    pushConsoleHistory(h, 'help'); pushConsoleHistory(h, 'help'); pushConsoleHistory(h, 'give wood 2');
+    if (h.length !== 2) return `el historial no evitó repetir seguidos: ${h.length}`;
+    if (!saveConsoleHistory(storage, h)) return 'no se guardó el historial persistente';
+    const back = loadConsoleHistory(storage);
+    if (back.length !== 2 || back[0] !== 'help' || back[1] !== 'give wood 2') return `el historial no se recuperó al volver: ${back.join('|')}`;
+    for (let i = 0; i < CONSOLE_HISTORY_LIMIT + 5; i++) pushConsoleHistory(h, `cmd ${i}`);
+    if (h.length !== CONSOLE_HISTORY_LIMIT) return `el historial no se limitó: ${h.length}`;
+    saveConsoleHistory(storage, h);
+    if (loadConsoleHistory(storage, 5).length !== 5) return 'el historial no respetó el tope al leer';
+    if (loadConsoleHistory(null).length !== 0) return 'sin almacén el historial debe quedar vacío';
+    return true;
+  });
+
+  test('consola: salas, expulsión, sensores, física, FPS y pruebas', () => {
+    const logs = [];
+    const netCalls = [];
+    const netStub = {
+      connected: true, url: 'wss://probon.test/ws', name: 'Ana', id: 7,
+      rooms: [{ id: 4, name: 'Sala A', players: 2, maxPlayers: 4, locked: false }],
+      roster: { ownerId: 7, players: [{ id: 7, name: 'Ana', owner: true }, { id: 3, name: 'Beto' }], blocked: [] },
+      room: { id: 4, name: 'Sala A' },
+      onStatus: (text, kind) => netCalls.push(`status:${kind}`),
+      requestRooms() { netCalls.push('rooms'); return true; },
+      createRoom(opts) { netCalls.push(`create:${opts.roomName}:${opts.maxPlayers}:${opts.password}`); return true; },
+      joinRoom(id, pass) { netCalls.push(`join:${id}:${pass}`); return true; },
+      leaveRoom() { netCalls.push('leave'); this.room = null; return true; },
+      kickPlayer(id) { if (!this.roster || this.roster.ownerId !== this.id) return false; netCalls.push(`kick:${id}`); return true; },
+      banPlayer(id) { if (!this.roster || this.roster.ownerId !== this.id) return false; netCalls.push(`ban:${id}`); return true; },
+      connect(url) { this.url = url; netCalls.push(`connect:${url}`); return true; },
+      disconnect() { netCalls.push('disconnect'); return true; },
+    };
+    const items = { wood: { name: 'Madera' }, stone: { name: 'Piedra' } };
+    const inventory = { wood: 0, stone: 0 };
+    const mapPhysics = {
+      colliders: [
+        { id: 'col1', name: 'Sensor 1', use: 'sensor', event: 'presionar', enabled: true, target: { tx: 2, ty: 3 } },
+        { id: 'col2', name: 'Sensor 2', use: 'sensor', event: 'apagado', enabled: false, target: { tx: 4, ty: 5 } },
+        { id: 'c1', name: 'Círculo 1', use: 'solid', enabled: true },
+      ],
+      joints: [{ id: 'j1' }],
+      testing: false, frames: 0, selected: null,
+      testJoints: [{}], testProbes: [{}],
+      testEvents: [{ name: 'presionar:enter', text: 'Jugador entra en presionar' }],
+      applyProp(prop, value) {
+        const col = this.colliders.find((c) => c.id === this.selected?.id);
+        if (!col || prop !== 'enabled') return false;
+        const v = value !== false && value !== 'false' && value !== 0;
+        if ((col.enabled !== false) === v) return false;
+        col.enabled = v;
+        return true;
+      },
+      startTest() { this.testing = true; return true; },
+      toggleTest() { this.testing = !this.testing; return this.testing; },
+      frame() { this.frames++; },
+      statusText() { return 'Probando 1 joint y 1 sonda'; },
+    };
+    const fake = {
+      engine: { fps: 59.5, profiler: { report: () => ({ frameAvg: 16.7, frameP95: 19.2, drawCalls: 8 }) } },
+      game: {
+        data: { items }, _hudDirty: false, playerId: 5,
+        addItem(id, n) { inventory[id] = (inventory[id] || 0) + n; },
+        countItem(id) { return inventory[id] || 0; },
+        _ensureHotbar() {}, updateQuests() {},
+        setWeather(k) { this.weather = k; }, setTimeOfDay(t) { this.time = t; },
+        getHudState: () => ({ timeText: 'Día 1 · 10:00' }),
+      },
+      mods: {}, mapPhysics,
+      consoleLog: [], consoleHistory: ['help', 'give wood 2'], consoleIndex: null, fpsMeasure: null,
+      _consoleStorage: () => null,
+      _log(text, type) { logs.push({ text, type }); },
+      _renderConsoleLog() {},
+      _refreshMapPhysicsUi() {},
+      _syncMapPhysicsRuntime() {},
+      getNet: () => netStub,
+    };
+    const run = (line) => Editor.prototype.executeCommand.call(fake, line);
+    const last = () => logs[logs.length - 1] || { text: '', type: '' };
+    const ran = (line, needle) => {
+      const from = logs.length;
+      run(line);
+      return logs.slice(from).some((l) => l.text.includes(needle));
+    };
+    // Ayuda con búsqueda y uso si falta un argumento.
+    if (!ran('help salas', 'room ') || !ran('help expulsar', 'kick ')) return 'help no busca por tema';
+    if (!ran('give', 'Uso: give ') || !ran('weather', 'Uso: weather ') || !ran('time', 'Uso: time ') || !ran('tp', 'Uso: tp ')) return 'los comandos no explican su uso al faltar un argumento';
+    if (!ran('room create', 'Uso: room create') || !ran('room join', 'Uso: room join')) return 'room no explica su uso';
+    if (!ran('kick', 'Uso: kick') || !ran('sensor on', 'Falta el sensor') || !ran('fps 0', 'Uso: fps')) return 'kick, sensor o fps no explican su uso';
+    // Dar objetos, clima y hora.
+    if (!ran('give wood 2', '+2 Madera') || inventory.wood !== 2) return 'give no dio el objeto';
+    if (!ran('give crystal 1', 'Ítem desconocido')) return 'give no avisó del ítem desconocido';
+    if (!ran('weather storm', 'Clima: Tormenta') || fake.game.weather !== 'storm') return 'weather no cambió el clima';
+    if (!ran('weather lava', 'Uso: weather')) return 'weather no avisó del clima desconocido';
+    if (!ran('time 0.9', 'Hora del mundo') || fake.game.time !== 0.9) return 'time no cambió la hora';
+    if (!ran('time 4', 'Uso: time')) return 'time no validó la hora';
+    // Salas: listar, crear con nombre entre comillas, entrar, salir y conectar.
+    if (!ran('room list', 'Salas (1)')) return 'room list no mostró las salas';
+    if (!ran('room create "Sala A" 4 clave', 'Sala «Sala A» creada')) return 'room create no creó la sala';
+    if (!netCalls.includes('create:Sala A:4:clave')) return `room create no mandó sus datos: ${netCalls.join('|')}`;
+    if (!ran('room join 4 clave', 'Entrando en la sala 4')) return 'room join no entró';
+    if (!netCalls.includes('join:4:clave')) return 'room join no mandó id y contraseña';
+    if (!ran('room leave', 'Has salido de la sala')) return 'room leave no salió';
+    if (!netCalls.includes('leave') || !netCalls.includes('status:ok')) return 'room leave no avisó al panel';
+    if (!ran('connect', 'Conectando con')) return 'connect no conectó con el servidor';
+    if (!ran('disconnect', 'Desconectado del servidor')) return 'disconnect no desconectó';
+    // Expulsar y bloquear por nombre o id; solo el creador; no a sí mismo.
+    netStub.room = { id: 4, name: 'Sala A' };
+    netStub.roster.players.push({ id: 9, name: 'Carla' });
+    if (!ran('kick Beto', 'Expulsando a Beto')) return 'kick no expulsó por nombre';
+    if (!netCalls.includes('kick:3')) return 'kick no mandó el jugador';
+    if (!ran('ban 9', 'Bloqueando a Carla')) return 'ban no bloqueó por id';
+    if (!netCalls.includes('ban:9')) return 'ban no mandó el jugador';
+    if (!ran('kick Ana', 'a ti mismo')) return 'kick no avisó de expulsarse a sí mismo';
+    if (!ran('kick Nadie', 'Jugador no encontrado')) return 'kick no avisó del jugador que falta';
+    netStub.roster.ownerId = 99;
+    if (!ran('kick Beto', 'Solo el creador') || last().type !== 'err') return 'kick no comprobó que sea el creador';
+    netStub.roster.ownerId = 7;
+    // Sensores: listar, activar y desactivar por evento o id.
+    if (!ran('sensor list', '«presionar»')) return 'sensor list no mostró los sensores';
+    if (!ran('sensor on apagado', 'Sensores activados')) return 'sensor on no activó el sensor';
+    if (mapPhysics.colliders[1].enabled !== true) return 'sensor on no cambió el sensor';
+    if (!ran('sensor off col1', 'Sensores desactivados')) return 'sensor off no desactivó el sensor';
+    if (mapPhysics.colliders[0].enabled !== false) return 'sensor off no cambió el sensor';
+    if (!ran('sensor off nadie', 'No hay sensores')) return 'sensor off no avisó si no existe';
+    if (!ran('physics status', '3 colliders y 1 joints')) return 'physics status no describió la física';
+    // Probar física: arranca la prueba, avanza los pasos y muestra eventos.
+    const framesBefore = mapPhysics.frames;
+    if (!ran('physics test 1', 'Física probada 1 s')) return 'physics test no probó la física';
+    if (!mapPhysics.testing || mapPhysics.frames - framesBefore !== 60) return `physics test no avanzó 60 pasos: ${mapPhysics.frames - framesBefore}`;
+    if (!ran('physics stop', 'Prueba de física detenida') || mapPhysics.testing) return 'physics stop no detuvo la prueba';
+    // FPS: medición inmediata y por tiempo.
+    if (!ran('fps', 'FPS actuales: 59.5')) return 'fps no mostró los FPS actuales';
+    if (!ran('fps 1', 'Midiendo FPS durante 1 s')) return 'fps no empezó a medir';
+    if (!fake.fpsMeasure) return 'fps no guardó la medición';
+    clearInterval(fake.fpsMeasure.timer);
+    Editor.prototype._finishFpsMeasure.call(fake, [58, 60, 62]);
+    if (!last().text.includes('medio 60.0') || last().type !== 'ok') return `fps no mostró el resultado medido: ${last().text}`;
+    // Tests filtrados por nombre.
+    fake.testRunner = () => [{ name: 'chunk determinista', ok: true }, { name: 'guardado', ok: false, message: 'mal' }];
+    if (!ran('test', 'Pruebas: 1/2 correctas')) return 'test no ejecutó todas las pruebas';
+    if (!ran('test guardado', 'Pruebas «guardado»: 0/1 correctas')) return 'test no filtró por nombre';
+    if (!ran('test zzz', 'Ninguna prueba coincide')) return 'test no avisó si el filtro no coincide';
+    // Historial y resultados también en el panel Multijugador.
+    if (!ran('history 5', 'give wood 2')) return 'history no mostró los comandos guardados';
+    if (!ran('history clear', 'Historial de la consola borrado')) return 'history clear no limpió el historial';
+    const panel = [];
+    const fakeLog = {
+      consoleLog: [], onConsoleResult: (text, kind) => panel.push({ text, kind }), _renderConsoleLog() {},
+    };
+    Editor.prototype._log.call(fakeLog, '> give wood 2', '');
+    Editor.prototype._log.call(fakeLog, 'Dados 5 Madera.', 'ok');
+    if (panel.length !== 1 || panel[0].kind !== 'ok' || !panel[0].text.includes('Dados 5 Madera')) return 'el resultado no llegó al panel Multijugador';
+    return true;
   });
 
   test('inicio: pantalla amigable con botones grandes para todo el motor', () => {

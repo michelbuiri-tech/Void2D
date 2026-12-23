@@ -158,6 +158,7 @@ Abre **Editor → Consola**. Ejemplos:
 
 ```text
 help
+help salas
 give workbench 1
 weather storm
 time 0.9
@@ -166,15 +167,30 @@ spawn colonist
 stress sprites 10000
 stress clear
 profile
+fps 3
 inspect 3
+connect
+room list
+room create "Sala A" 4 clave
+room join 4 clave
+kick Beto
+ban 9
+sensor list
+sensor off presionar
+physics test 2
 netlag 250
 netloss 20
 netclear
 test
+test guardado
 eval = 2 + 3 * 4
+history 10
+history clear
 ```
 
-`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, biblioteca de proyectos con límite, migración y lanzamiento tras recargar, pantalla de Proyectos, proyecto nuevo y aplicar proyecto, pantalla de Inicio y catálogo).
+La consola tiene **ayuda con búsqueda** (`help [búsqueda]` filtra por nombre, uso o tema), **autocompletado** con `Tab` y lista de sugerencias para comandos y argumentos (ítems, climas, salas, jugadores y sensores), e **historial persistente** con `↑`/`↓` que se guarda en el dispositivo (`probon.console.history`, últimos 60). Cada comando muestra su resultado en la consola y en el panel **Multijugador** (sección Consola), y si falta un argumento explica su uso. Los comandos de salas hablan con el cliente (`connect`, `disconnect`, `room list|create|join|leave`, `kick`, `ban`); `sensor list|on|off` activa o desactiva sensores del mapa; `physics status|test|stop` prueba joints, sensores y zonas; `fps [segundos]` mide los FPS; `test [filtro]` ejecuta todas las pruebas o las que coincidan.
+
+`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, biblioteca de proyectos con límite, migración y lanzamiento tras recargar, pantalla de Proyectos, proyecto nuevo y aplicar proyecto, consola con ayuda, autocompletado, historial persistente y comandos de salas, sensores, física, FPS y pruebas, pantalla de Inicio y catálogo).
 
 ## Ajustes y accesibilidad
 - Volúmenes de maestro, música y efectos; activar/desactivar capas.
@@ -195,7 +211,7 @@ src/core/                    ECS, chunks, física, colliders, sensores, zonas y 
 src/render/                  atlas procedural y reimportable, renderizador WebGL2, partículas
 src/game/                    juego de ejemplo y datos
 src/animation/               Skeleton2D con FK/IK/skinning/clips
-src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores
+src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores y consola de comandos (catálogo, ayuda, autocompletado e historial)
 src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones, biblioteca de proyectos y proyecto .probon
 src/ui/                       Proyectos (ProjectChooser), Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF, marcadores del minimapa, rastro de jugadores remotos y orientación horizontal
 src/mods/                    gestor de mods por capas
