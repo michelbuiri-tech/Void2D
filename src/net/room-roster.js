@@ -1,6 +1,7 @@
 // Lista de jugadores de la sala, creador y bloqueados: funciones compartidas
 // por el servidor y las pruebas. Las sesiones bloqueadas se guardan solo en el
-// servidor; a los clientes les llega el nombre de cada bloqueado.
+// servidor (Map sesión → clave de nombre); a los clientes les llega el nombre
+// de cada bloqueado.
 export const ROOM_PLAYER_NAME_MAX = 16;
 export const ROOM_BLOCKED_MAX = 64;
 
@@ -19,6 +20,33 @@ export function isPlayerBanned(bannedNames, bannedSessions, name, session) {
   const key = playerNameKey(name);
   if (key && bannedNames && typeof bannedNames.has === 'function' && bannedNames.has(key)) return true;
   return false;
+}
+
+// Quita el bloqueo de un nombre en la sala y sus sesiones bloqueadas asociadas.
+// Devuelve el nombre tal como estaba guardado, o '' si no estaba bloqueado.
+export function removePlayerBan(bannedNames, bannedSessions, name) {
+  const key = playerNameKey(name);
+  if (!key) return '';
+  let removed = '';
+  if (bannedNames && typeof bannedNames.get === 'function' && typeof bannedNames.delete === 'function') {
+    const stored = bannedNames.get(key);
+    if (stored !== undefined && stored !== null) {
+      removed = cleanPlayerName(stored) || key;
+      bannedNames.delete(key);
+    }
+  }
+  if (!removed) return '';
+  if (bannedSessions && typeof bannedSessions.forEach === 'function'
+    && typeof bannedSessions.delete === 'function' && typeof bannedSessions.get === 'function') {
+    for (const [sid, value] of [...bannedSessions.entries()]) {
+      const valueKey = typeof value === 'string' ? value : playerNameKey(value?.name || value?.key || '');
+      if (valueKey === key) bannedSessions.delete(sid);
+    }
+  } else if (bannedSessions && typeof bannedSessions.delete === 'function' && bannedSessions.size === 1) {
+    // Compatibilidad con un Set antiguo de una sola sesión bloqueada.
+    for (const sid of [...bannedSessions]) bannedSessions.delete(sid);
+  }
+  return removed;
 }
 
 // Siguiente creador si el actual se va: el primer jugador que entró (menor id).

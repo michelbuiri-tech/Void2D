@@ -10,6 +10,7 @@ import {
 } from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
 import { normalizeRoomWorld } from './room-world.js';
+import { cleanPlayerName, playerNameKey } from './room-roster.js';
 import { createTrail, addTrailPoint, pruneTrail, trailAlpha } from '../ui/trail.js';
 
 export { PROTOCOL_VERSION };
@@ -527,6 +528,20 @@ export class NetClient {
 
   banPlayer(id) {
     return this._orderPlayer('ban', id);
+  }
+
+  // El creador desbloquea por nombre a un jugador bloqueado de la sala: el
+  // servidor quita su nombre y sus sesiones y actualiza la lista para todos.
+  unblockPlayer(name) {
+    if (!this.connected || !this.room || !this.id) return false;
+    if (!this.isRoomOwner()) return false;
+    const clean = cleanPlayerName(name);
+    if (!clean) return false;
+    const blocked = this.roster && Array.isArray(this.roster.blocked) ? this.roster.blocked : [];
+    const key = playerNameKey(clean);
+    if (blocked.length && !blocked.some((n) => playerNameKey(n) === key)) return false;
+    this._send({ t: 'unblock', v: PROTOCOL_VERSION, name: clean });
+    return true;
   }
 
   // Chat de voz: manda un fragmento PCM (base64) al servidor para que lo

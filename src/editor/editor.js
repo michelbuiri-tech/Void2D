@@ -2495,6 +2495,7 @@ export class Editor {
       items: Object.keys(this.game?.data?.items || {}),
       rooms: (net?.rooms || []).map((r) => String(r.id)),
       players: (net?.roster?.players || []).map((p) => p.name),
+      blocked: (net?.roster?.blocked || []).map((b) => (typeof b === 'string' ? b : b?.name || '')).filter(Boolean),
       sensors: ((this.mapPhysics?.colliders) || []).filter((c) => c.use === 'sensor').map((c) => c.event),
       tests: [],
       projects,
@@ -2652,6 +2653,27 @@ export class Editor {
       if (typeof net.leaveRoom !== 'function' || !net.leaveRoom()) { err('No se pudo salir de la sala.'); return; }
       ok('Has salido de la sala.');
       this._notifyNet('Has salido de la sala.', 'warn');
+      return;
+    }
+    if (sub === 'unblock') {
+      const name = words.slice(2).join(' ').trim();
+      if (!name) { err('Uso: room unblock <nombre>'); return; }
+      if (!net.connected || !net.room) { err('Conéctate y entra en una sala para desbloquear.'); return; }
+      if (typeof net.isRoomOwner === 'function' && !net.isRoomOwner()) {
+        const text = 'Solo el creador de la sala puede desbloquear.';
+        err(text);
+        this._notifyNet(text, 'err');
+        return;
+      }
+      if (typeof net.unblockPlayer !== 'function' || !net.unblockPlayer(name)) {
+        const text = `No se pudo desbloquear a ${name}: no está en la lista de bloqueados.`;
+        err(text);
+        this._notifyNet(text, 'err');
+        return;
+      }
+      const text = `Desbloqueando a ${name}…`;
+      ok(text);
+      this._notifyNet(text, 'ok');
       return;
     }
     err(`Uso: ${commandUsage('room')}`);

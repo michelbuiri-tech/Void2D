@@ -130,10 +130,10 @@ export const CONSOLE_COMMANDS = [
   { name: 'resume', args: '', desc: 'Reanuda la simulación.', topics: ['pausa', 'seguir'] },
   {
     name: 'room',
-    args: '<list|create <nombre> [máx] [contraseña]|join <id> [contraseña]|leave>',
-    usages: ['room list', 'room create <nombre> [máx] [contraseña]', 'room join <id> [contraseña]', 'room leave'],
-    desc: 'Lista, crea, abre o deja una sala del servidor.',
-    topics: ['salas', 'multijugador', 'crear'],
+    args: '<list|create <nombre> [máx] [contraseña]|join <id> [contraseña]|leave|unblock <nombre>>',
+    usages: ['room list', 'room create <nombre> [máx] [contraseña]', 'room join <id> [contraseña]', 'room leave', 'room unblock <nombre>'],
+    desc: 'Lista, crea, abre, deja o desbloquea jugadores en una sala del servidor.',
+    topics: ['salas', 'multijugador', 'crear', 'desbloquear'],
     aliases: ['rooms'],
   },
   { name: 'kick', args: '<jugador>', desc: 'El creador de la sala expulsa a un jugador (id o nombre).', topics: ['salas', 'expulsar', 'multijugador'] },
@@ -259,8 +259,9 @@ function completionOptions(tokens, context = {}) {
   if (cmd === 'player') return count <= 2 ? ['get', 'hp', 'exp'] : [];
   if (cmd === 'volume') return count <= 2 ? ['master', 'musica', 'sfx', 'ui', 'ambiente'] : [];
   if (cmd === 'room' || cmd === 'rooms') {
-    if (count === 2) return ['list', 'create', 'join', 'leave'];
+    if (count === 2) return ['list', 'create', 'join', 'leave', 'unblock'];
     if (tokens[1] === 'join') return ctx.rooms || [];
+    if (tokens[1] === 'unblock') return ctx.blocked || [];
     return [];
   }
   if (cmd === 'kick' || cmd === 'ban') return ctx.players || [];

@@ -15,7 +15,7 @@ import {
 } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 import { normalizeRoomWorld, roomWorldKey, ROOM_AUTOSAVE_MS } from './src/net/room-world.js';
-import { cleanPlayerName, isPlayerBanned, nextOwnerId, makeRoster } from './src/net/room-roster.js';
+import { cleanPlayerName, isPlayerBanned, nextOwnerId, makeRoster, removePlayerBan } from './src/net/room-roster.js';
 import { normalizeLoadTestRequest, loadTestResultLine } from './src/net/load-test.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
@@ -90,7 +90,7 @@ function verifyPassword(password, stored) {
 }
 
 // Límite de ritmo por cliente: evita spam de chat, voz, watch y cambios.
-const RATE_LIMITS_MS = { chat: 250, voice: 40, watch: 180, world: 80, physics: 80, died: 800, respawn: 800, kick: 250, ban: 250 };
+const RATE_LIMITS_MS = { chat: 250, voice: 40, watch: 180, world: 80, physics: 80, died: 800, respawn: 800, kick: 250, ban: 250, unban: 250 };
 function allowRate(client, key) {
   const limit = RATE_LIMITS_MS[key] || 0;
   if (!limit) return true;
@@ -271,7 +271,7 @@ function createRoomState(name, maxPlayers, password) {
     // Creador de la sala (el primero en entrar) y bloqueados mientras viva.
     ownerId: 0,
     bannedNames: new Map(),
-    bannedSessions: new Set(),
+    bannedSessions: new Map(),
     seed: SEED,
     start: { x: START.x, y: START.y },
     tick: 0,
@@ -633,13 +633,41 @@ function handleMessage(client, text) {
     });
     if (ban) {
       if (!room.bannedNames) room.bannedNames = new Map();
-      if (!room.bannedSessions) room.bannedSessions = new Set();
-      room.bannedNames.set(cleanPlayerName(targetName).toLowerCase(), targetName);
-      if (targetClient.session) room.bannedSessions.add(targetClient.session);
+      if (!room.bannedSessions) room.bannedSessions = new Map();
+      const targetKey = cleanPlayerName(targetName).toLowerCase();
+      room.bannedNames.set(targetKey, targetName);
+      if (targetClient.session) room.bannedSessions.set(targetClient.session, targetKey);
     }
     leaveRoom(targetClient);
     // leaveRoom ya manda la lista de salas y el roster; aquí se avisa del motivo.
     if (rooms.has(room.id)) sendRoomNotice(room, message);
+    return;
+  }
+  // El creador desbloquea a un jugador por nombre: se quita su nombre y sus
+  // sesiones de la lista de bloqueados de la sala y se avisa de que puede volver.
+  if (msg.t === 'unblock' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    if (room.ownerId !== p.id) {
+      sendJson(client, { t: 'error', v: PROTOCOL, message: 'Solo el creador de la sala puede desbloquear.' });
+      return;
+    }
+    if (!allowRate(client, 'unban')) return;
+    const requested = cleanPlayerName(msg.name || '');
+    if (!requested) return;
+    const removed = removePlayerBan(room.bannedNames, room.bannedSessions, requested);
+    if (!removed) {
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `«${requested}» no está bloqueado en la sala.` });
+      return;
+    }
+    broadcastRoster(room);
+    sendRoomNotice(room, `${p.name} desbloqueó a ${removed} en la sala «${room.name}». Ya puede volver a entrar.`);
+    console.log(`[probon] sala ${room.id}: ${p.name} desbloqueó a ${removed}`);
     return;
   }
   if (msg.t === 'hello') {

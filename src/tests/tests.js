@@ -55,7 +55,7 @@ import {
   createLoadTestSimulation, stepLoadTestSimulation, recordLoadTestFrame, summarizeLoadTest,
   loadTestResultLine, loadTestPanelLines,
 } from '../net/load-test.js';
-import { cleanPlayerName, playerNameKey, isPlayerBanned, nextOwnerId, makeRoster } from '../net/room-roster.js';
+import { cleanPlayerName, playerNameKey, isPlayerBanned, removePlayerBan, nextOwnerId, makeRoster } from '../net/room-roster.js';
 import {
   ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_AUTOSAVE_MS,
   normalizeRoomWorld, roomWorldKey,
@@ -2132,6 +2132,13 @@ export function runTests(engine = null, game = null) {
     if (!isPlayerBanned(names, sessions, 'Otro', 'ses-1')) return 'la sesión bloqueada no impidió entrar';
     if (isPlayerBanned(names, sessions, 'Otro', 'otra')) return 'un jugador normal salió bloqueado';
     if (isPlayerBanned(names, sessions, '', '')) return 'un nombre vacío salió bloqueado';
+    const names2 = new Map([['beto', 'Beto'], ['carla', 'Carla']]);
+    const sessions2 = new Map([['s1', 'beto'], ['s2', 'carla'], ['s3', 'beto']]);
+    if (removePlayerBan(names2, sessions2, '  BETO ') !== 'Beto') return 'no desbloqueó el nombre indicado';
+    if (names2.has('beto') || sessions2.has('s1') || sessions2.has('s3') || !sessions2.has('s2')) return 'desbloquear no quitó el nombre y sus sesiones';
+    if (isPlayerBanned(names2, sessions2, 'Beto', 's1')) return 'el jugador desbloqueado seguía bloqueado por sesión';
+    if (removePlayerBan(names2, sessions2, 'Beto') !== '') return 'desbloquear dos veces devolvió un nombre';
+    if (!names2.has('carla') || !sessions2.has('s2')) return 'desbloquear tocó otro bloqueado';
     if (nextOwnerId([{ id: 5 }, { id: 3 }, { id: 8 }], 5) !== 3) return 'el papel de creador no pasó al siguiente jugador';
     if (nextOwnerId([{ id: 5 }], 5) !== 0) return 'sin más jugadores no debe haber creador';
     const roster = makeRoster(
@@ -2161,7 +2168,7 @@ export function runTests(engine = null, game = null) {
       onNotice: (text) => notices.push(text),
     });
     nc._send = (obj) => { sent.push(obj); };
-    if (nc.kickPlayer(3) !== false || nc.banPlayer(3) !== false) return 'expulsó o bloqueó sin sala';
+    if (nc.kickPlayer(3) !== false || nc.banPlayer(3) !== false || nc.unblockPlayer('Carla') !== false) return 'expulsó, bloqueó o desbloqueó sin sala';
     nc.connected = true;
     nc._onMessage({
       t: 'welcome', v: 8, id: 2, seed: 1337, timeOfDay: 0.4, weather: 'clear',
@@ -2178,6 +2185,8 @@ export function runTests(engine = null, game = null) {
     if (rosterChanges.length !== 1 || rosterChanges[0].ownerId !== 2) return 'la lista no avisó al panel';
     if (!nc.kickPlayer(3) || sent[sent.length - 1].t !== 'kick' || sent[sent.length - 1].id !== 3 || sent[sent.length - 1].v !== PROTOCOL_VERSION) return 'el cliente no mandó expulsar';
     if (!nc.banPlayer(3) || sent[sent.length - 1].t !== 'ban' || sent[sent.length - 1].id !== 3) return 'el cliente no mandó bloquear';
+    if (!nc.unblockPlayer('Carla') || sent[sent.length - 1].t !== 'unblock' || sent[sent.length - 1].name !== 'Carla' || sent[sent.length - 1].v !== PROTOCOL_VERSION) return 'el cliente no mandó desbloquear';
+    if (nc.unblockPlayer('Nadie') !== false || nc.unblockPlayer('') !== false) return 'el cliente desbloqueó un nombre que no está bloqueado';
     if (nc.kickPlayer(2) !== false) return 'el creador pudo expulsarse a sí mismo';
     nc._onMessage({
       t: 'roster', v: 8, room: 4, owner: 3,
@@ -2185,7 +2194,9 @@ export function runTests(engine = null, game = null) {
       blocked: [{ name: 'Carla' }],
     });
     if (nc.isRoomOwner() || rosterChanges[rosterChanges.length - 1].ownerId !== 3) return 'el cambio de creador no se aplicó';
-    if (nc.kickPlayer(3) !== false || nc.banPlayer(3) !== false) return 'ya no es creador y siguió mandando expulsar';
+    if (nc.kickPlayer(3) !== false || nc.banPlayer(3) !== false || nc.unblockPlayer('Carla') !== false) return 'ya no es creador y siguió mandando órdenes';
+    nc._onMessage({ t: 'roster', v: 8, room: 4, owner: 3, players: [{ id: 3, name: 'Beto', owner: true }], blocked: [] });
+    if (nc.roster.blocked.length !== 0) return 'la lista no quitó al jugador desbloqueado';
     nc._onMessage({ t: 'notice', v: 8, text: 'Beto expulsó a Carla de la sala «Sala A».' });
     if (!notices.some((t) => t.includes('expulsó a Carla'))) return 'el aviso del servidor no llegó al cliente';
     // Expulsado o bloqueado: vuelve a la lista de salas con un aviso.
@@ -3810,11 +3821,11 @@ export function runTests(engine = null, game = null) {
     const totalUsos = CONSOLE_COMMANDS.reduce((n, c) => n + (Array.isArray(c.usages) && c.usages.length ? c.usages.length : 1), 0);
     if (helpLines('').length !== totalUsos) return 'help sin búsqueda no lista todos los usos de los comandos';
     const roomHelp = helpLines('room');
-    if (roomHelp.length !== 4) return `help room debe dar una línea por uso: ${roomHelp.length}`;
-    for (const use of ['room list', 'room create <nombre>', 'room join <id>', 'room leave']) {
+    if (roomHelp.length !== 5) return `help room debe dar una línea por uso: ${roomHelp.length}`;
+    for (const use of ['room list', 'room create <nombre>', 'room join <id>', 'room leave', 'room unblock <nombre>']) {
       if (!roomHelp.some((l) => l.startsWith(use))) return `help room no muestra «${use}» en su línea`;
     }
-    if (!commandUsage('room').includes('room list') || !commandUsage('room').includes('room leave')) return 'el uso de room no reúne todos sus usos';
+    if (!commandUsage('room').includes('room list') || !commandUsage('room').includes('room unblock')) return 'el uso de room no reúne todos sus usos';
     for (const name of ['project', 'undo', 'redo', 'tab', 'shot', 'ent', 'map', 'player', 'volume', 'mute']) {
       if (!CONSOLE_COMMANDS.some((c) => c.name === name)) return `falta el comando ${name} en el catálogo`;
     }
@@ -3825,7 +3836,7 @@ export function runTests(engine = null, game = null) {
     const args = splitConsoleArgs('room create "Sala A" 4 "clave secreta"');
     if (args.length !== 5 || args[2] !== 'Sala A' || args[4] !== 'clave secreta') return `los argumentos con comillas no se separaron: ${args.join('|')}`;
     // Autocompletado de comandos y de sus argumentos.
-    const ctx = { items: ['wood', 'stone'], rooms: ['4', '9'], players: ['Ana', 'Beto'], sensors: ['presionar'], tests: [], projects: ['Sala A'], entities: ['14', '15'] };
+    const ctx = { items: ['wood', 'stone'], rooms: ['4', '9'], players: ['Ana', 'Beto'], blocked: ['Carla'], sensors: ['presionar'], tests: [], projects: ['Sala A'], entities: ['14', '15'] };
     if (consoleSuggestions('gi', ctx)[0] !== 'give') return 'el autocompletado no sugiere give';
     if (completeConsoleInput('gi', ctx) !== 'give') return 'Tab no completó give';
     if (completeConsoleInput('give wo', ctx) !== 'give wood') return 'Tab no completó el ítem';
@@ -3835,6 +3846,8 @@ export function runTests(engine = null, game = null) {
     if (completeConsoleInput('proj', ctx) !== 'project') return 'Tab no completó project';
     if (completeConsoleInput('project op', ctx) !== 'project open') return 'Tab no completó la suborden de project';
     if (completeConsoleInput('project open Sa', ctx) !== 'project open Sala A') return 'Tab no completó el nombre del proyecto';
+    if (completeConsoleInput('room u', ctx) !== 'room unblock') return 'Tab no completó la suborden unblock de room';
+    if (completeConsoleInput('room unblock C', ctx) !== 'room unblock Carla') return 'Tab no completó el nombre bloqueado';
     if (completeConsoleInput('tab d', ctx) !== 'tab datos') return 'Tab no completó la pestaña';
     if (completeConsoleInput('ent l', ctx) !== 'ent list') return 'Tab no completó ent list';
     if (completeConsoleInput('ent spawn c', ctx) !== 'ent spawn colono') return 'Tab no completó el tipo de entidad';
@@ -3887,6 +3900,7 @@ export function runTests(engine = null, game = null) {
       rooms: [{ id: 4, name: 'Sala A', players: 2, maxPlayers: 4, locked: false }],
       roster: { ownerId: 7, players: [{ id: 7, name: 'Ana', owner: true }, { id: 3, name: 'Beto' }], blocked: [] },
       room: { id: 4, name: 'Sala A' },
+      isRoomOwner() { return !!(this.roster && this.roster.ownerId === this.id); },
       onStatus: (text, kind) => netCalls.push(`status:${kind}`),
       requestRooms() { netCalls.push('rooms'); return true; },
       createRoom(opts) { netCalls.push(`create:${opts.roomName}:${opts.maxPlayers}:${opts.password}`); return true; },
@@ -3894,6 +3908,13 @@ export function runTests(engine = null, game = null) {
       leaveRoom() { netCalls.push('leave'); this.room = null; return true; },
       kickPlayer(id) { if (!this.roster || this.roster.ownerId !== this.id) return false; netCalls.push(`kick:${id}`); return true; },
       banPlayer(id) { if (!this.roster || this.roster.ownerId !== this.id) return false; netCalls.push(`ban:${id}`); return true; },
+      unblockPlayer(name) {
+        if (!this.roster || this.roster.ownerId !== this.id) return false;
+        if (!(this.roster.blocked || []).includes(name)) return false;
+        netCalls.push(`unblock:${name}`);
+        this.roster.blocked = this.roster.blocked.filter((n) => n !== name);
+        return true;
+      },
       connect(url) { this.url = url; netCalls.push(`connect:${url}`); return true; },
       disconnect() { netCalls.push('disconnect'); return true; },
     };
@@ -3979,6 +4000,16 @@ export function runTests(engine = null, game = null) {
     if (!netCalls.includes('ban:9')) return 'ban no mandó el jugador';
     if (!ran('kick Ana', 'a ti mismo')) return 'kick no avisó de expulsarse a sí mismo';
     if (!ran('kick Nadie', 'Jugador no encontrado')) return 'kick no avisó del jugador que falta';
+    netStub.roster.blocked = ['Carla'];
+    if (!ran('room unblock', 'Uso: room unblock')) return 'room unblock no explicó su uso';
+    if (!ran('room unblock Carla', 'Desbloqueando a Carla')) return 'room unblock no desbloqueó por nombre';
+    if (!netCalls.includes('unblock:Carla') || netStub.roster.blocked.includes('Carla')) return 'room unblock no mandó el nombre ni actualizó la lista';
+    if (!ran('room unblock Nadie', 'no está en la lista')) return 'room unblock no avisó si el nombre no estaba bloqueado';
+    netStub.roster.blocked = ['Carla'];
+    netStub.roster.ownerId = 99;
+    if (!ran('room unblock Carla', 'Solo el creador') || last().type !== 'err') return 'room unblock no comprobó que sea el creador';
+    netStub.roster.ownerId = 7;
+    netStub.roster.blocked = [];
     netStub.roster.ownerId = 99;
     if (!ran('kick Beto', 'Solo el creador') || last().type !== 'err') return 'kick no comprobó que sea el creador';
     netStub.roster.ownerId = 7;

@@ -1414,6 +1414,19 @@ function renderRoomRoster() {
     badge.className = 'badge err';
     badge.textContent = 'Bloqueado';
     row.append(name, badge);
+    if (mine) {
+      const actions = document.createElement('span');
+      actions.className = 'net-roster-actions';
+      const unblock = document.createElement('button');
+      unblock.type = 'button';
+      unblock.className = 'btn accent small';
+      unblock.dataset.unblock = String(b.name || '');
+      unblock.dataset.focusable = '';
+      unblock.textContent = 'Desbloquear';
+      unblock.setAttribute('aria-label', `Desbloquear a ${b.name || 'Jugador'}`);
+      actions.appendChild(unblock);
+      row.appendChild(actions);
+    }
     list.appendChild(row);
   }
 }
@@ -1691,6 +1704,16 @@ function buildMultiplayer() {
   });
   $('netLeaveRoom')?.addEventListener('click', () => { net.leaveRoom(); audio.ui('click'); });
   $('netRoster')?.addEventListener('click', (e) => {
+    const unblock = e.target.closest('button[data-unblock]');
+    if (unblock && net) {
+      const name = unblock.dataset.unblock || '';
+      if (!net.unblockPlayer(name)) {
+        toast('Solo el creador de la sala puede desbloquear.');
+        return;
+      }
+      audio.ui('click');
+      return;
+    }
     const btn = e.target.closest('button[data-kick], button[data-ban]');
     if (!btn || !net) return;
     const id = Number(btn.dataset.kick || btn.dataset.ban) || 0;
