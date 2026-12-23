@@ -352,6 +352,160 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('UI: arrastrar cualquier nodo y soltar imágenes PNG/SVG en la vista previa', () => {
+    const ui = new UISystem();
+    const baseLayout = JSON.parse(UI_LAYOUT_DEFAULT);
+    if (ui.findNineSlicePath(baseLayout) !== '0') return 'el panel 9-slice de fábrica no está en la raíz';
+    const btnNode = ui.nodeAtPath(baseLayout, '0.3.0');
+    if (!btnNode || btnNode.type !== 'button' || btnNode.text !== 'Probar') return 'la ruta 0.3.0 no apunta al botón Probar';
+    if (!ui.isContainerNode(baseLayout) || ui.isContainerNode(btnNode)) return 'contenedores y hojas no se distinguen';
+    if (ui.nodeAtPath(baseLayout, '0.9') !== null) return 'una ruta inexistente devolvió un nodo';
+    const svgFile = { name: 'marco.svg', type: 'image/svg+xml' };
+    const pngFile = { name: 'fondo.png', type: '' };
+    const jpgFile = { name: 'foto.jpg', type: 'image/jpeg' };
+    if (!ui.isImageFile(svgFile) || !ui.isImageFile(pngFile) || ui.isImageFile(jpgFile) || ui.isImageFile(null)) return 'la validación PNG/SVG falló';
+    const svgDataUrl = 'data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI2NCIgaGVpZ2h0PSI0OCIvPg==';
+    const dropNode = ui.imageNodeFromDrop({ name: 'marco.svg', dataUrl: svgDataUrl, width: 64, height: 48, offsetX: 5, offsetY: 6 });
+    if (dropNode.type !== 'image' || dropNode.src !== svgDataUrl || dropNode.anchor !== 'top-left') return 'el nodo de imagen soltado no se creó bien';
+    if (dropNode.offsetX !== 5 || dropNode.offsetY !== 6 || !dropNode.nineSlice || dropNode.nineSlice.top !== 12) return 'el nodo soltado no guardó posición o márgenes 9-slice';
+    const appended = ui.appendImageNode(baseLayout, dropNode);
+    if (appended.path !== '0.4' || ui.nodeAtPath(appended.layout, '0.4') !== dropNode) return 'la imagen soltada no se añadió al layout';
+    const leaf = { type: 'label', text: 'Hoja' };
+    const wrapped = ui.appendImageNode(leaf, dropNode);
+    if (wrapped.path !== '0.1' || wrapped.layout.children[0] !== leaf || wrapped.layout.children[1] !== dropNode) return 'un layout hoja no se envolvió para añadir la imagen';
+    if (typeof document === 'undefined') return true;
+
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const edits = [];
+      const editor = Object.create(Editor.prototype);
+      editor.ui = new UISystem();
+      editor.bodyEl = document.createElement('div');
+      host.appendChild(editor.bodyEl);
+      editor.uiLayoutText = UI_LAYOUT_DEFAULT;
+      editor.hudTargets = new Set();
+      editor.audio = { ui() {} };
+      editor.onToast = () => {};
+      editor.onUiEdit = (label) => edits.push(label);
+      editor.applyUiHud = () => 0;
+      editor._sdfSectionHtml = () => '';
+      editor._bindSdfSection = () => {};
+      editor._readUiImageFile = (file) => ({ dataUrl: svgDataUrl, name: file?.name || 'marco.svg', width: 64, height: 48 });
+      Editor.prototype._buildUiTab.call(editor);
+      const preview = editor.bodyEl.querySelector('#uiPreview');
+      if (!preview) return 'la vista previa UI no se creó';
+      for (const path of ['0', '0.0', '0.1', '0.2', '0.3', '0.3.0', '0.3.1']) {
+        if (!preview.querySelector(`[data-ui-path="${path}"]`)) return `falta la ruta ${path} en la vista previa`;
+      }
+      if (preview.querySelector('[data-ui-path="0.3.0"]')?.tagName !== 'BUTTON') return 'el botón no es un elemento arrastrable';
+      // Arrastrar el botón: se ancla, se mueve y queda en el layout y el historial.
+      const pointer = (type, x, y) => {
+        const e = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(e, 'button', { value: 0 });
+        Object.defineProperty(e, 'clientX', { value: x });
+        Object.defineProperty(e, 'clientY', { value: y });
+        Object.defineProperty(e, 'pointerId', { value: 1 });
+        return e;
+      };
+      const buttonEl = preview.querySelector('[data-ui-path="0.3.0"]');
+      buttonEl.dispatchEvent(pointer('pointerdown', 100, 100));
+      buttonEl.dispatchEvent(pointer('pointermove', 140, 130));
+      buttonEl.dispatchEvent(pointer('pointerup', 140, 130));
+      let movedLayout = JSON.parse(editor.uiLayoutText);
+      let movedButton = ui.nodeAtPath(movedLayout, '0.3.0');
+      if (!movedButton || movedButton.anchor !== 'top-left') return 'arrastrar el botón no le dio un ancla';
+      const firstX = Number(movedButton.offsetX), firstY = Number(movedButton.offsetY);
+      if (!Number.isFinite(firstX) || !Number.isFinite(firstY)) return 'el botón no guardó su desplazamiento';
+      const buttonEl2 = preview.querySelector('[data-ui-path="0.3.0"]');
+      buttonEl2.dispatchEvent(pointer('pointerdown', 200, 200));
+      buttonEl2.dispatchEvent(pointer('pointermove', 215, 205));
+      buttonEl2.dispatchEvent(pointer('pointerup', 215, 205));
+      movedLayout = JSON.parse(editor.uiLayoutText);
+      movedButton = ui.nodeAtPath(movedLayout, '0.3.0');
+      if (Number(movedButton.offsetX) - firstX !== 15 || Number(movedButton.offsetY) - firstY !== 5) return `el arrastre del botón no movió lo indicado: ${movedButton.offsetX},${movedButton.offsetY}`;
+      if (!edits.includes('Mover button')) return 'mover el botón no quedó en el historial';
+      if (editor.bodyEl.querySelector('#uiLayout')?.value !== editor.uiLayoutText) return 'el JSON del layout no se actualizó al mover';
+      // Soltar un SVG en la vista previa: se añade como imagen 9-slice editable.
+      const drop = new Event('drop', { bubbles: true, cancelable: true });
+      Object.defineProperty(drop, 'dataTransfer', { value: { files: [{ name: 'marco.svg', type: 'image/svg+xml' }], dropEffect: '' } });
+      Object.defineProperty(drop, 'clientX', { value: 30 });
+      Object.defineProperty(drop, 'clientY', { value: 40 });
+      preview.dispatchEvent(drop);
+      let withImage = JSON.parse(editor.uiLayoutText);
+      const dropped = ui.nodeAtPath(withImage, '0.4');
+      if (!dropped || dropped.type !== 'image' || dropped.src !== svgDataUrl) return 'soltar el SVG no añadió la imagen al layout';
+      if (!dropped.nineSlice || dropped.nineSlice.top !== 12 || dropped.props?.width !== 64 || dropped.props?.height !== 48) return 'la imagen soltada no tiene tamaño o márgenes 9-slice';
+      if (!edits.includes('Imagen soltada')) return 'soltar la imagen no quedó en el historial';
+      const sliceInputs = ['#uiSliceTop', '#uiSliceRight', '#uiSliceBottom', '#uiSliceLeft'].map((sel) => editor.bodyEl.querySelector(sel));
+      if (sliceInputs.some((el) => !el) || Number(sliceInputs[0].value) !== 12) return 'los márgenes de la imagen soltada no llegaron a los controles';
+      sliceInputs[0].value = '6'; sliceInputs[1].value = '4'; sliceInputs[2].value = '5'; sliceInputs[3].value = '3';
+      editor.bodyEl.querySelector('#uiApplyPanel')?.click();
+      withImage = JSON.parse(editor.uiLayoutText);
+      const editedImage = ui.nodeAtPath(withImage, '0.4');
+      if (!editedImage.nineSlice || editedImage.nineSlice.top !== 6 || editedImage.nineSlice.right !== 4 || editedImage.nineSlice.bottom !== 5 || editedImage.nineSlice.left !== 3) return 'editar los márgenes 9-slice de la imagen no se guardó';
+      if (!edits.includes('Panel 9-slice')) return 'editar la imagen no quedó en el historial';
+      // Guardar el proyecto y cargarlo recupera el botón movido y la imagen.
+      editor.getAtlasImports = () => [];
+      editor.getMapPhysicsState = () => ({ version: 1, colliders: [], joints: [] });
+      const studioFake = {
+        projectName: 'Prueba UI', projectId: 'p1', engine: { seed: 1337 },
+        editor, ui: editor.ui,
+        game: { mode: 'colony', data: { items: {}, recipes: {}, buildings: {}, enemies: {} }, world: { autotileRules: {}, wangRules: {} } },
+        graph: { getState: () => ({ nodes: [], edges: [] }) },
+        gallery: { toJSON: () => ({ version: 2, layers: [] }) },
+        shaderGraph: { getState: () => null },
+        aiBridge: { getState: () => null },
+        engineCode: { getCode: () => '' },
+      };
+      const built = Studio.prototype.buildProject.call(studioFake);
+      if (built.uiLayout !== editor.uiLayoutText) return 'el proyecto no guarda el layout con el botón y la imagen';
+      const loaded = Object.create(Editor.prototype);
+      loaded.ui = new UISystem();
+      loaded.bodyEl = document.createElement('div');
+      host.appendChild(loaded.bodyEl);
+      loaded.uiLayoutText = UI_LAYOUT_DEFAULT;
+      loaded.hudTargets = new Set();
+      loaded.openState = true;
+      loaded.tab = 'ui';
+      loaded.audio = { ui() {} };
+      loaded.onToast = () => {};
+      loaded.onUiEdit = () => {};
+      loaded.applyUiHud = () => 0;
+      loaded.applyMapPhysicsState = () => {};
+      loaded.applyAtlasImports = () => Promise.resolve({ ok: 0, failed: 0 });
+      loaded.refreshAutotilePanel = () => {};
+      loaded.refreshWangPanel = () => {};
+      loaded._sdfSectionHtml = () => '';
+      loaded._bindSdfSection = () => {};
+      const applyFake = {
+        projectName: '', projectId: 'p1', _q: () => null, editor: loaded,
+        game: {
+          mode: 'colony', data: { items: {}, recipes: {}, buildings: {}, enemies: {} },
+          world: { autotileRules: {}, wangRules: {} },
+          _registerItemId() {}, _ensureHotbar() {}, updateQuests() {}, _hudDirty: false,
+        },
+        mods: null, history: { seed() {} },
+        graph: { setState() {} }, gallery: { fromJSON() {} }, shaderGraph: { setState() {} },
+        aiBridge: { applyState() {} }, engineCode: { setCode() {} }, ui: loaded.ui,
+        _defaultPixel: null, _defaultGraph: null, log() {}, onToast() {}, onLive() {}, onApplied() {},
+        diagnostics: null, showRight() {}, library: { get: () => null }, rightTab: 'versiones',
+      };
+      Studio.prototype.applyProject.call(applyFake, built, { silent: true });
+      const reloaded = JSON.parse(loaded.uiLayoutText);
+      const reloadedButton = ui.nodeAtPath(reloaded, '0.3.0');
+      const reloadedImage = ui.nodeAtPath(reloaded, '0.4');
+      if (!reloadedButton || reloadedButton.anchor !== 'top-left' || Number(reloadedButton.offsetX) !== Number(movedButton.offsetX) || Number(reloadedButton.offsetY) !== Number(movedButton.offsetY)) return 'al cargar el proyecto no se recuperó el botón movido';
+      if (!reloadedImage || reloadedImage.type !== 'image' || reloadedImage.src !== svgDataUrl || reloadedImage.nineSlice.top !== 6) return 'al cargar el proyecto no se recuperó la imagen con sus márgenes';
+      const loadedPreview = loaded.bodyEl.querySelector('#uiPreview');
+      if (!loadedPreview || !loadedPreview.querySelector('[data-ui-path="0.4"]') || !loadedPreview.querySelector('[data-ui-path="0.3.0"]')) return 'la vista previa al cargar no dibujó el botón y la imagen';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
   test('Shader Graph 2D: agua y disolver compilan a GLSL', () => {
     const water = compileShaderGraph(createDefaultShaderGraph('agua'));
     if (water.errors.length) return `agua: ${water.errors[0].message}`;

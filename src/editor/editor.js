@@ -110,6 +110,32 @@ function fmt(v) {
   return JSON.stringify(v);
 }
 
+// Lee un PNG o SVG soltado en la vista previa de UI como data URL y mide su
+// tamaño natural para colocar el nodo con un tamaño inicial razonable.
+function readImageFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    if (typeof FileReader === 'undefined') { reject(new Error('No se puede leer el archivo.')); return; }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      if (!dataUrl) { reject(new Error('La imagen está vacía.')); return; }
+      resolve(dataUrl);
+    };
+    reader.onerror = () => reject(new Error('No se pudo leer la imagen.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function measureImageDataUrl(dataUrl) {
+  return new Promise((resolve) => {
+    if (typeof Image === 'undefined') { resolve({ width: 160, height: 120 }); return; }
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth || img.width || 160, height: img.naturalHeight || img.height || 120 });
+    img.onerror = () => resolve({ width: 160, height: 120 });
+    img.src = dataUrl;
+  });
+}
+
 export class Editor {
   constructor(options = {}) {
     this.engine = options.engine;
@@ -1191,57 +1217,14 @@ export class Editor {
     if (typeof this._renderSdfPreview === 'function') this._renderSdfPreview();
   }
 
-  _bindUiPreviewDrag(preview, node, ta, status, layout) {
-    const panel = preview.querySelector('[data-ui-panel]');
-    if (!panel) return false;
-    panel.style.touchAction = 'none';
-    panel.style.cursor = 'grab';
-    panel.addEventListener('pointerdown', (ev) => {
-      if (ev.button !== undefined && ev.button !== 0) return;
-      if (ev.target && ev.target.closest && ev.target.closest('button')) return;
-      if (!node.anchor) {
-        node.anchor = 'top-left';
-        this.ui.applyAnchor(panel, node);
-      }
-      ev.preventDefault();
-      ev.stopPropagation();
-      try { panel.setPointerCapture?.(ev.pointerId); } catch (err) { /* ignorar */ }
-      panel.style.cursor = 'grabbing';
-      const startX = ev.clientX;
-      const startY = ev.clientY;
-      const startOffX = Number(node.offsetX) || 0;
-      const startOffY = Number(node.offsetY) || 0;
-      const move = (e) => {
-        const d = localDelta(e.clientX - startX, e.clientY - startY, panel);
-        node.offsetX = Math.round(startOffX + d.x);
-        node.offsetY = Math.round(startOffY + d.y);
-        this.ui.positionElement(panel, node);
-        this.uiLayoutText = JSON.stringify(layout, null, 2);
-        if (ta) ta.value = this.uiLayoutText;
-        const ox = this.bodyEl.querySelector('#uiOffsetX');
-        const oy = this.bodyEl.querySelector('#uiOffsetY');
-        if (ox) ox.value = String(node.offsetX);
-        if (oy) oy.value = String(node.offsetY);
-        if (status) status.textContent = `Panel en (${node.offsetX}, ${node.offsetY}). Suéltalo para fijarlo.`;
-      };
-      const end = (e) => {
-        panel.removeEventListener('pointermove', move);
-        panel.removeEventListener('pointerup', end);
-        panel.removeEventListener('pointercancel', end);
-        panel.style.cursor = 'grab';
-        try { if (e && e.pointerId !== undefined) panel.releasePointerCapture?.(e.pointerId); } catch (err) { /* ignorar */ }
-        this.uiLayoutText = JSON.stringify(layout, null, 2);
-        if (ta) ta.value = this.uiLayoutText;
-        this.applyUiHud();
-        if (status) status.textContent = `Panel colocado en (${Number(node.offsetX) || 0}, ${Number(node.offsetY) || 0}).`;
-        this.onToast('Posición del panel guardada en el layout.');
-        this.onUiEdit?.('Mover panel');
-      };
-      panel.addEventListener('pointermove', move);
-      panel.addEventListener('pointerup', end);
-      panel.addEventListener('pointercancel', end);
-    });
-    return true;
+  // Lee un PNG/SVG soltado en la vista previa como data URL y devuelve su
+  // nombre y tamaño natural; se puede sustituir en las pruebas.
+  _readUiImageFile(file) {
+    if (!this.ui || !this.ui.isImageFile(file)) return Promise.reject(new Error('Suelta un archivo PNG o SVG.'));
+    const name = String(file.name || 'Imagen');
+    return readImageFileAsDataUrl(file).then((dataUrl) => measureImageDataUrl(dataUrl).then((size) => ({
+      dataUrl, name, width: size.width, height: size.height,
+    })));
   }
 
   _buildUiTab() {
@@ -1253,8 +1236,8 @@ export class Editor {
       </div>
       ${this._sdfSectionHtml()}
       <div class="editor-section">
-        <h3>Panel 9-slice</h3>
-        <p class="muted">Arrastra el panel en la vista previa para colocarlo. Los márgenes ajustan las esquinas del marco sin escribir código.</p>
+        <h3>Nodos UI y panel 9-slice</h3>
+        <p class="muted">Arrastra cualquier nodo (panel, etiqueta, botón, barra o fila) en la vista previa para recolocarlo. Suelta un PNG o SVG sobre la vista previa para añadirlo como imagen con márgenes 9-slice editables. Los márgenes ajustan las esquinas del marco sin escribir código.</p>
         <div class="field-row"><label>Ancla</label><select id="uiAnchor">${UI_ANCHORS.map(([id, label]) => `<option value="${id}">${label}</option>`).join('')}</select></div>
         <div class="editor-grid">
           <div class="field-row"><label>Ancho</label><input type="number" id="uiWidth" min="64" max="640" step="1"></div>
@@ -1269,7 +1252,7 @@ export class Editor {
           <div class="field-row"><label>Margen ←</label><input type="number" id="uiSliceLeft" min="0" max="32" step="1"></div>
         </div>
         <div class="tool-row">
-          <button type="button" class="btn accent small" id="uiApplyPanel" data-focusable>Aplicar cambios del panel</button>
+          <button type="button" class="btn accent small" id="uiApplyPanel" data-focusable>Aplicar cambios del nodo</button>
           <button type="button" class="btn ghost small" id="uiHudQuest" data-focusable>Usar en el diario</button>
           <button type="button" class="btn ghost small" id="uiHudCraft" data-focusable>Usar en el crafteo</button>
         </div>
@@ -1279,16 +1262,17 @@ export class Editor {
         <textarea id="uiLayout" class="json-editor" style="min-height:180px" spellcheck="false"></textarea>
         <div class="tool-row"><button type="button" class="btn accent small" id="uiApply" data-focusable>Aplicar layout</button><span class="muted" id="uiStatus"></span></div>
       </div>
-      <div class="editor-section"><h3>Vista previa</h3><div id="uiPreview" class="ui-preview" style="min-height:240px;position:relative;overflow:hidden"></div></div>
+      <div class="editor-section"><h3>Vista previa</h3><p class="muted">Arrastra un nodo para moverlo o suelta aquí un PNG/SVG.</p><div id="uiPreview" class="ui-preview" style="min-height:240px;position:relative;overflow:hidden"></div></div>
     `;
     const ta = this.bodyEl.querySelector('#uiLayout');
     const preview = this.bodyEl.querySelector('#uiPreview');
     const status = this.bodyEl.querySelector('#uiStatus');
     if (ta) ta.value = this.uiLayoutText;
     const field = (sel) => this.bodyEl.querySelector(sel);
+    let currentLayout = null;
+    let selectedPath = '';
     const syncControls = (node) => {
       if (!node) return;
-      const ns = this.ui.normalizeNineSlice(node.nineSlice || node.slice, 16);
       const anchor = field('#uiAnchor');
       if (anchor) {
         const a = String(node.anchor || 'top-left');
@@ -1297,42 +1281,68 @@ export class Editor {
       const props = node.props || {};
       const w = field('#uiWidth');
       const h = field('#uiHeight');
-      if (w) w.value = String(Number(props.width) || 220);
-      if (h) h.value = String(Number(props.height) || 168);
+      if (w && (props.width !== undefined || this.ui.isContainerNode(node))) w.value = String(Number(props.width) || 220);
+      if (h && (props.height !== undefined || this.ui.isContainerNode(node))) h.value = String(Number(props.height) || 168);
       const ox = field('#uiOffsetX');
       const oy = field('#uiOffsetY');
       if (ox) ox.value = String(Number(node.offsetX) || 0);
       if (oy) oy.value = String(Number(node.offsetY) || 0);
       const setSlice = (sel, v) => { const el = field(sel); if (el) el.value = String(v); };
-      setSlice('#uiSliceTop', ns.top);
-      setSlice('#uiSliceRight', ns.right);
-      setSlice('#uiSliceBottom', ns.bottom);
-      setSlice('#uiSliceLeft', ns.left);
+      if (node.nineSlice || node.slice || node.type === 'image') {
+        const ns = this.ui.normalizeNineSlice(node.nineSlice || node.slice, 16);
+        setSlice('#uiSliceTop', ns.top);
+        setSlice('#uiSliceRight', ns.right);
+        setSlice('#uiSliceBottom', ns.bottom);
+        setSlice('#uiSliceLeft', ns.left);
+      }
+    };
+    const highlightSelected = () => {
+      if (!preview) return;
+      for (const el of preview.querySelectorAll('[data-ui-selected]')) el.removeAttribute('data-ui-selected');
+      if (!selectedPath) return;
+      const el = preview.querySelector(`[data-ui-path="${selectedPath}"]`);
+      if (el) el.setAttribute('data-ui-selected', '1');
+    };
+    const selectNode = (path, opts = {}) => {
+      selectedPath = path || '';
+      const node = currentLayout ? this.ui.nodeAtPath(currentLayout, path) : null;
+      highlightSelected();
+      if (opts.sync !== false) syncControls(node);
+      return node;
     };
     const renderPreview = () => {
       if (!preview || !ta) return null;
+      let layout;
       try {
-        const layout = JSON.parse(ta.value);
+        layout = JSON.parse(ta.value);
         if (!layout || typeof layout !== 'object') throw new Error('el layout debe ser un objeto');
-        this.uiLayoutText = ta.value;
-        this.ui.mount(preview, layout, {
-          hello: () => { this.onToast('Botón declarativo pulsado: hello.'); this.audio?.ui('click'); },
-          close: () => { this.onToast('Botón declarativo pulsado: close.'); this.audio?.ui('close'); },
-        });
-        const node = this.ui.findNineSliceNode(layout);
-        if (node) this._bindUiPreviewDrag(preview, node, ta, status, layout);
-        syncControls(node);
-        if (status) status.textContent = node ? 'Layout válido y montado. Arrastra el panel para colocarlo.' : 'Layout montado sin panel 9-slice.';
-        return { layout, node };
       } catch (err) {
-        if (preview) preview.textContent = `Error de layout: ${err.message}`;
+        currentLayout = null;
+        preview.textContent = `Error de layout: ${err.message}`;
         if (status) status.textContent = 'Error de JSON.';
         return null;
       }
+      currentLayout = layout;
+      this.uiLayoutText = ta.value;
+      this.ui.mount(preview, layout, {
+        hello: () => { this.onToast('Botón declarativo pulsado: hello.'); this.audio?.ui('click'); },
+        close: () => { this.onToast('Botón declarativo pulsado: close.'); this.audio?.ui('close'); },
+      });
+      if (!selectedPath || !this.ui.nodeAtPath(layout, selectedPath)) {
+        selectedPath = this.ui.findNineSlicePath(layout) || '0';
+      }
+      const selected = this.ui.nodeAtPath(layout, selectedPath);
+      highlightSelected();
+      syncControls(selected);
+      const node = this.ui.findNineSliceNode(layout);
+      if (status) status.textContent = node
+        ? 'Layout válido y montado. Arrastra cualquier nodo para recolocarlo o suelta un PNG/SVG en la vista previa.'
+        : 'Layout montado sin panel 9-slice. Arrastra cualquier nodo o suelta un PNG/SVG.';
+      return { layout, node, selected };
     };
     const applyControls = () => {
       if (!ta) return null;
-      let layout = null;
+      let layout;
       try {
         layout = JSON.parse(ta.value);
         if (!layout || typeof layout !== 'object') throw new Error('el layout debe ser un objeto');
@@ -1341,35 +1351,177 @@ export class Editor {
         this.onToast(`Layout inválido: ${err.message}`);
         return null;
       }
-      const node = this.ui.findNineSliceNode(layout);
+      const node = (selectedPath && this.ui.nodeAtPath(layout, selectedPath)) || this.ui.findNineSliceNode(layout);
       if (!node) {
-        if (status) status.textContent = 'No hay nodo image con nineSlice en el layout.';
-        this.onToast('Añade un nodo image con nineSlice para editarlo.');
+        if (status) status.textContent = 'No hay nodo seleccionado ni panel 9-slice en el layout.';
+        this.onToast('Selecciona un nodo o añade un nodo image con nineSlice.');
         return null;
       }
-      const slice = (sel) => Math.max(0, Math.min(32, Math.round(Number(field(sel)?.value) || 0)));
-      node.nineSlice = {
-        top: slice('#uiSliceTop'),
-        right: slice('#uiSliceRight'),
-        bottom: slice('#uiSliceBottom'),
-        left: slice('#uiSliceLeft'),
-      };
-      if ('slice' in node) delete node.slice;
-      node.anchor = field('#uiAnchor')?.value || 'bottom-right';
+      if (node.type === 'image' || node.nineSlice || node.slice) {
+        const slice = (sel) => Math.max(0, Math.min(32, Math.round(Number(field(sel)?.value) || 0)));
+        node.nineSlice = {
+          top: slice('#uiSliceTop'),
+          right: slice('#uiSliceRight'),
+          bottom: slice('#uiSliceBottom'),
+          left: slice('#uiSliceLeft'),
+        };
+        if ('slice' in node) delete node.slice;
+      }
+      node.anchor = field('#uiAnchor')?.value || node.anchor || 'bottom-right';
       node.offsetX = Math.round(Number(field('#uiOffsetX')?.value) || 0);
       node.offsetY = Math.round(Number(field('#uiOffsetY')?.value) || 0);
-      node.props = { ...(node.props || {}) };
-      node.props.width = Math.max(64, Math.round(Number(field('#uiWidth')?.value) || 220));
-      node.props.height = Math.max(48, Math.round(Number(field('#uiHeight')?.value) || 168));
+      if (this.ui.isContainerNode(node)) {
+        node.props = { ...(node.props || {}) };
+        node.props.width = Math.max(64, Math.round(Number(field('#uiWidth')?.value) || 220));
+        node.props.height = Math.max(48, Math.round(Number(field('#uiHeight')?.value) || 168));
+      }
+      currentLayout = layout;
       this.uiLayoutText = JSON.stringify(layout, null, 2);
       ta.value = this.uiLayoutText;
       renderPreview();
       this.applyUiHud();
-      if (status) status.textContent = 'Panel 9-slice actualizado en la vista previa.';
-      this.onToast('Panel 9-slice actualizado.');
-      this.onUiEdit?.('Panel 9-slice');
+      if (status) status.textContent = node.type === 'image' ? 'Imagen 9-slice actualizada en la vista previa.' : 'Nodo UI actualizado en la vista previa.';
+      this.onToast(node.type === 'image' ? 'Imagen 9-slice actualizada.' : 'Nodo UI actualizado.');
+      this.onUiEdit?.(node.type === 'image' ? 'Panel 9-slice' : `Nodo ${node.type || 'panel'}`);
       return node;
     };
+    if (preview) {
+      preview.style.touchAction = 'none';
+      let suppressClickUntil = 0;
+      preview.addEventListener('pointerdown', (ev) => {
+        if (ev.button !== undefined && ev.button !== 0) return;
+        const target = ev.target && ev.target.closest ? ev.target.closest('[data-ui-path]') : null;
+        if (!target || !preview.contains(target) || !currentLayout) return;
+        const path = target.dataset.uiPath || '0';
+        const node = this.ui.nodeAtPath(currentLayout, path);
+        if (!node) return;
+        selectNode(path, { sync: false });
+        syncControls(node);
+        ev.preventDefault();
+        ev.stopPropagation();
+        try { target.setPointerCapture?.(ev.pointerId); } catch (err) { /* ignorar */ }
+        const startX = Number(ev.clientX) || 0;
+        const startY = Number(ev.clientY) || 0;
+        let baseOffX = Number(node.offsetX) || 0;
+        let baseOffY = Number(node.offsetY) || 0;
+        let moved = false;
+        target.style.cursor = 'grabbing';
+        const move = (e) => {
+          const d = localDelta((Number(e.clientX) || 0) - startX, (Number(e.clientY) || 0) - startY, target);
+          const dist = Math.abs(d.x) + Math.abs(d.y);
+          if (!moved && dist > 0) {
+            moved = true;
+            if (!node.anchor) {
+              node.anchor = 'top-left';
+              const curLeft = Number(target.offsetLeft) || 0;
+              const curTop = Number(target.offsetTop) || 0;
+              baseOffX = Math.round(curLeft - 10);
+              baseOffY = Math.round(curTop - 10);
+              this.ui.applyAnchor(target, node);
+              syncControls(node);
+            }
+          }
+          if (!moved) return;
+          node.offsetX = Math.round(baseOffX + d.x);
+          node.offsetY = Math.round(baseOffY + d.y);
+          this.ui.positionElement(target, node);
+          const ox = field('#uiOffsetX');
+          const oy = field('#uiOffsetY');
+          if (ox) ox.value = String(node.offsetX);
+          if (oy) oy.value = String(node.offsetY);
+          if (status) status.textContent = `Moviendo ${node.type || 'panel'} a (${node.offsetX}, ${node.offsetY}). Suéltalo para fijarlo.`;
+        };
+        const end = (e) => {
+          target.removeEventListener('pointermove', move);
+          target.removeEventListener('pointerup', end);
+          target.removeEventListener('pointercancel', end);
+          target.style.cursor = '';
+          try { if (e && e.pointerId !== undefined) target.releasePointerCapture?.(e.pointerId); } catch (err) { /* ignorar */ }
+          if (!moved) {
+            if (status) status.textContent = `Nodo ${node.type || 'panel'} seleccionado.`;
+            return;
+          }
+          suppressClickUntil = Date.now() + 150;
+          if (ta) {
+            this.uiLayoutText = JSON.stringify(currentLayout, null, 2);
+            ta.value = this.uiLayoutText;
+          }
+          renderPreview();
+          this.applyUiHud();
+          if (status) status.textContent = `Nodo ${node.type || 'panel'} colocado en (${Number(node.offsetX) || 0}, ${Number(node.offsetY) || 0}).`;
+          this.onToast('Posición guardada en el layout.');
+          this.onUiEdit?.(`Mover ${node.type || 'panel'}`);
+        };
+        target.addEventListener('pointermove', move);
+        target.addEventListener('pointerup', end);
+        target.addEventListener('pointercancel', end);
+      });
+      preview.addEventListener('click', (ev) => {
+        if (Date.now() > suppressClickUntil) return;
+        suppressClickUntil = 0;
+        ev.preventDefault();
+        ev.stopPropagation();
+      }, true);
+      const dropError = (msg) => {
+        if (status) status.textContent = msg;
+        this.onToast(msg);
+      };
+      const insertDroppedImage = (info, point) => {
+        if (!info || !info.dataUrl) { dropError('No se pudo leer la imagen.'); return; }
+        let layout;
+        try {
+          layout = JSON.parse(ta?.value || this.uiLayoutText);
+          if (!layout || typeof layout !== 'object') throw new Error('el layout debe ser un objeto');
+        } catch (err) {
+          dropError(`Layout inválido: ${err.message}`);
+          return;
+        }
+        const rootEl = preview.querySelector('[data-ui-path="0"]') || preview;
+        const local = localPointer(rootEl, Number(point.clientX) || 0, Number(point.clientY) || 0);
+        const x = Number.isFinite(local.x) ? local.x : 0;
+        const y = Number.isFinite(local.y) ? local.y : 0;
+        const node = this.ui.imageNodeFromDrop({
+          name: info.name, dataUrl: info.dataUrl, width: info.width, height: info.height,
+          offsetX: Math.round(x - 10), offsetY: Math.round(y - 10),
+        });
+        const res = this.ui.appendImageNode(layout, node);
+        if (!res || !res.layout) { dropError('No se pudo añadir la imagen al layout.'); return; }
+        currentLayout = res.layout;
+        selectedPath = res.path;
+        this.uiLayoutText = JSON.stringify(currentLayout, null, 2);
+        if (ta) ta.value = this.uiLayoutText;
+        renderPreview();
+        this.applyUiHud();
+        if (status) status.textContent = `Imagen «${node.name || 'imagen'}» añadida. Ajusta sus márgenes 9-slice y su posición.`;
+        this.onToast('Imagen añadida a la vista previa.');
+        this.onUiEdit?.('Imagen soltada');
+      };
+      const handleDrop = (ev) => {
+        if (!ev.dataTransfer) return;
+        ev.preventDefault();
+        preview.classList.remove('ui-drop-hover');
+        const files = ev.dataTransfer.files ? [...ev.dataTransfer.files] : [];
+        const file = files.find((f) => this.ui.isImageFile(f));
+        if (!file) { dropError('Suelta un archivo PNG o SVG en la vista previa.'); return; }
+        const point = { clientX: Number(ev.clientX) || 0, clientY: Number(ev.clientY) || 0 };
+        let pending;
+        try { pending = this._readUiImageFile(file); } catch (err) { dropError(err?.message || 'No se pudo leer la imagen.'); return; }
+        const fail = (err) => dropError(err?.message || 'No se pudo leer la imagen.');
+        if (pending && typeof pending.then === 'function') pending.then((info) => insertDroppedImage(info, point), fail);
+        else insertDroppedImage(pending, point);
+      };
+      preview.addEventListener('dragover', (ev) => {
+        if (!ev.dataTransfer) return;
+        ev.preventDefault();
+        try { ev.dataTransfer.dropEffect = 'copy'; } catch (err) { /* ignorar */ }
+        preview.classList.add('ui-drop-hover');
+      });
+      preview.addEventListener('dragleave', (ev) => {
+        if (ev.relatedTarget && preview.contains(ev.relatedTarget)) return;
+        preview.classList.remove('ui-drop-hover');
+      });
+      preview.addEventListener('drop', handleDrop);
+    }
     if (ta) ta.addEventListener('input', () => { this.uiLayoutText = ta.value; });
     field('#uiApply')?.addEventListener('click', () => {
       const res = renderPreview();

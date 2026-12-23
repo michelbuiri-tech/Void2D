@@ -448,6 +448,78 @@ export class UISystem {
     return visit(tree);
   }
 
+  // ---------- Árbol de nodos del editor de UI ----------
+  isContainerNode(node) {
+    const type = node && (node.type || 'panel');
+    return type === 'row' || type === 'column' || type === 'panel' || type === 'image';
+  }
+
+  // Nodo del layout a partir de la ruta que llevan los elementos montados
+  // (0 es la raíz; 0.3.1 es el hijo 1 del hijo 3).
+  nodeAtPath(layout, path) {
+    const parts = Array.isArray(path) ? path : String(path ?? '').split('.').map((v) => parseInt(v, 10));
+    if (!parts.length || parts[0] !== 0) return null;
+    let node = layout;
+    for (let i = 1; i < parts.length; i++) {
+      const idx = parts[i];
+      if (!node || !Array.isArray(node.children) || !Number.isInteger(idx) || idx < 0 || idx >= node.children.length) return null;
+      node = node.children[idx];
+    }
+    return node && typeof node === 'object' ? node : null;
+  }
+
+  findNineSlicePath(layout) {
+    const visit = (node, path) => {
+      if (!node || typeof node !== 'object') return '';
+      if (node.nineSlice || node.slice) return path;
+      const children = Array.isArray(node.children) ? node.children : [];
+      for (let i = 0; i < children.length; i++) {
+        const found = visit(children[i], `${path}.${i}`);
+        if (found) return found;
+      }
+      return '';
+    };
+    return visit(layout, '0');
+  }
+
+  isImageFile(file) {
+    if (!file) return false;
+    const type = String(file.type || '').toLowerCase();
+    const name = String(file.name || '').toLowerCase();
+    return type === 'image/png' || type === 'image/svg+xml' || /\.(png|svg)$/.test(name);
+  }
+
+  // Nodo image 9-slice para una imagen PNG o SVG soltada en la vista previa.
+  imageNodeFromDrop(info = {}) {
+    const width = Math.max(16, Math.min(640, Math.round(Number(info.width) || 160)));
+    const height = Math.max(16, Math.min(640, Math.round(Number(info.height) || 120)));
+    const margin = Math.max(0, Math.min(16, Math.floor(Math.min(width, height) / 4)));
+    return {
+      type: 'image',
+      name: String(info.name || 'Imagen').slice(0, 48),
+      src: String(info.dataUrl || info.src || ''),
+      anchor: 'top-left',
+      offsetX: Math.round(Number(info.offsetX) || 0),
+      offsetY: Math.round(Number(info.offsetY) || 0),
+      nineSlice: { top: margin, right: margin, bottom: margin, left: margin },
+      props: { width, height },
+    };
+  }
+
+  // Añade un nodo al layout: como hijo si la raíz es un contenedor o
+  // envolviendo la raíz en un panel cuando es un nodo hoja.
+  appendImageNode(layout, node) {
+    if (!layout || typeof layout !== 'object') {
+      return { layout: { type: 'panel', children: [node] }, path: '0.0' };
+    }
+    if (this.isContainerNode(layout)) {
+      if (!Array.isArray(layout.children)) layout.children = [];
+      layout.children.push(node);
+      return { layout, path: `0.${layout.children.length - 1}` };
+    }
+    return { layout: { type: 'panel', children: [layout, node] }, path: '0.1' };
+  }
+
   // Aplica el panel 9-slice del layout al HUD del diario y/o del crafteo.
   applyHudLayout(layout, targets = ['questPanel']) {
     const node = this.findNineSliceNode(layout);
@@ -465,6 +537,10 @@ export class UISystem {
   applyAnchor(el, node) {
     if (!node || !node.anchor) return;
     el.style.position = 'absolute';
+    el.style.top = '';
+    el.style.right = '';
+    el.style.bottom = '';
+    el.style.left = '';
     const a = String(node.anchor);
     if (a === 'center') {
       el.style.left = '50%';
@@ -491,10 +567,13 @@ export class UISystem {
   }
 
   // tree: { type, text, children, anchor, offsetX, offsetY, props, nineSlice, src }
-  _el(node, actions) {
+  // Cada elemento montado lleva data-ui-path para poder arrastrar cualquier
+  // nodo desde la vista previa del editor (0 es la raíz y 0.3.1 sus hijos).
+  _el(node, actions, path = '0') {
     const type = node.type || 'panel';
     if (type === 'row' || type === 'column' || type === 'panel' || type === 'image') {
       const el = document.createElement(type === 'panel' ? 'section' : 'div');
+      el.dataset.uiPath = path;
       el.className = type === 'row' ? 'ui-row' : type === 'column' ? 'ui-col' : type === 'image' ? 'ui-image' : 'ui-panel';
       if (type === 'row') { el.style.display = 'flex'; el.style.gap = '8px'; el.style.alignItems = 'center'; }
       if (type === 'column') { el.style.display = 'flex'; el.style.flexDirection = 'column'; el.style.gap = '8px'; }
@@ -521,6 +600,8 @@ export class UISystem {
         }
         el.dataset.uiImage = '';
       }
+      // Los hijos con anclaje se posicionan respecto al contenedor.
+      el.style.position = 'relative';
       const p = node.props || {};
       if (p.width !== undefined) el.style.width = typeof p.width === 'number' ? `${p.width}px` : p.width;
       if (p.height !== undefined) el.style.height = typeof p.height === 'number' ? `${p.height}px` : p.height;
@@ -531,11 +612,13 @@ export class UISystem {
       if (p.align) el.style.alignItems = p.align;
       if (p.className) el.classList.add(...String(p.className).split(/\s+/));
       this.applyAnchor(el, node);
-      for (const child of node.children || []) el.appendChild(this._el(child, actions));
+      const children = Array.isArray(node.children) ? node.children : [];
+      for (let i = 0; i < children.length; i++) el.appendChild(this._el(children[i], actions, `${path}.${i}`));
       return el;
     }
     if (type === 'label') {
       const el = document.createElement('span');
+      el.dataset.uiPath = path;
       const text = node.text ?? '';
       const useSdf = node.font !== undefined && node.font !== false && node.font !== null && node.font !== '';
       if (useSdf) {
@@ -555,10 +638,12 @@ export class UISystem {
       el.style.color = node.color || (node.dim ? 'var(--muted)' : 'var(--ink)');
       if (node.bold) el.style.fontWeight = '700';
       if (node.lineHeight) el.style.lineHeight = String(node.lineHeight);
+      this.applyAnchor(el, node);
       return el;
     }
     if (type === 'button') {
       const el = document.createElement('button');
+      el.dataset.uiPath = path;
       el.type = 'button';
       el.className = `btn ${node.accent ? 'accent' : 'ghost'}`;
       const text = node.text ?? 'Botón';
@@ -582,6 +667,7 @@ export class UISystem {
         else el.disabled = true;
       }
       if (node.disabled) el.disabled = true;
+      this.applyAnchor(el, node);
       return el;
     }
     if (type === 'progress') {
@@ -598,23 +684,34 @@ export class UISystem {
         const a = document.createElement('span'); a.textContent = node.label; a.style.fontSize = '10px'; a.style.color = 'var(--muted)';
         const b = document.createElement('b'); b.textContent = `${Math.round(v * 100)}%`; b.style.fontSize = '10px';
         wrap.append(a, b);
-        const out = document.createElement('div'); out.append(wrap, el);
+        const out = document.createElement('div');
+        out.dataset.uiPath = path;
+        out.append(wrap, el);
+        this.applyAnchor(out, node);
         return out;
       }
+      el.dataset.uiPath = path;
+      this.applyAnchor(el, node);
       return el;
     }
     if (type === 'divider') {
       const el = document.createElement('div');
+      el.dataset.uiPath = path;
       el.style.height = '1px'; el.style.background = 'var(--border)'; el.style.margin = '4px 0';
+      this.applyAnchor(el, node);
       return el;
     }
     if (type === 'spacer') {
       const el = document.createElement('div');
+      el.dataset.uiPath = path;
       el.style.flex = '1'; el.style.minHeight = `${node.height || 8}px`;
+      this.applyAnchor(el, node);
       return el;
     }
     const span = document.createElement('span');
+    span.dataset.uiPath = path;
     span.textContent = node.text ?? '';
+    this.applyAnchor(span, node);
     return span;
   }
 
@@ -622,7 +719,7 @@ export class UISystem {
     if (!container) return null;
     container.innerHTML = '';
     container.style.position = 'relative';
-    const el = this._el(tree, actions);
+    const el = this._el(tree, actions, '0');
     container.appendChild(el);
     this.mounted.set(container, tree);
     return el;
