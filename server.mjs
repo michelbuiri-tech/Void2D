@@ -1152,6 +1152,37 @@ async function handleLoadTestApi(req, res, pathname, url) {
   sendApi(res, 202, started.state);
 }
 
+// La APK de Android se guarda en base64 dentro de downloads/probon-android-apk.json
+// (FreeMilk no publica archivos .apk) y se entrega como descarga .apk.
+function serveApkDownload(req, res) {
+  fs.readFile(path.join(ROOT, 'downloads', 'probon-android-apk.json'), 'utf8', (err, text) => {
+    if (err) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('404 · Probon');
+      return;
+    }
+    let data = null;
+    try { data = JSON.parse(text); } catch (readErr) { data = null; }
+    const b64 = data && typeof data === 'object' ? String(data.data || '') : '';
+    let buffer = null;
+    try { buffer = b64 ? Buffer.from(b64, 'base64') : null; } catch (decodeErr) { buffer = null; }
+    if (!buffer || !buffer.length) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('404 · Probon');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': 'application/vnd.android.package-archive',
+      'Content-Length': String(buffer.length),
+      'Content-Disposition': 'attachment; filename="probon-android.apk"',
+      'Cache-Control': 'no-cache',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    if (req.method === 'HEAD') { res.end(); return; }
+    res.end(buffer);
+  });
+}
+
 const server = http.createServer((req, res) => {
   let pathname;
   let parsedUrl;
@@ -1174,6 +1205,10 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/ws') { res.writeHead(426, { 'Content-Type': 'text/plain' }); res.end('WebSocket upgrade required'); return; }
+  if (pathname === '/downloads/probon-android.apk') {
+    serveApkDownload(req, res);
+    return;
+  }
   // Los guardados de sala no se sirven por HTTP: sólo los lee el servidor.
   if (pathname === '/saves' || pathname.startsWith('/saves/')) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -1181,9 +1216,6 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/') pathname = '/index.html';
-  // La APK se guarda como .apk.bin (FreeMilk no publica .apk) y se sirve como .apk.
-  const apkDownload = pathname === '/downloads/probon-android.apk';
-  if (apkDownload) pathname = '/downloads/probon-android.apk.bin';
   const candidate = path.normalize(path.join(ROOT, pathname));
   if (!candidate.startsWith(ROOT + path.sep) && candidate !== ROOT) {
     res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('Forbidden'); return;
@@ -1194,13 +1226,13 @@ const server = http.createServer((req, res) => {
       res.end('404 · Probon');
       return;
     }
-    const ext = apkDownload ? '.apk' : path.extname(candidate).toLowerCase();
+    const ext = path.extname(candidate).toLowerCase();
     const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
     };
-    if (ext === '.apk') headers['Content-Disposition'] = 'attachment; filename="probon-android.apk"';
+    if (ext === '.apk') headers['Content-Disposition'] = `attachment; filename="${path.basename(candidate).replace(/"/g, '')}"`;
     res.writeHead(200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
     fs.createReadStream(candidate).on('error', () => { try { res.destroy(); } catch (e) { /* ignorar */ } }).pipe(res);
