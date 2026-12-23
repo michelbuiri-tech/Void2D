@@ -73,7 +73,7 @@ import {
   APP_VERSION, APP_APK_URL, APP_WORKFLOW_URL,
   detectMobilePlatform, isEmbeddedAndroidApp, isStandaloneMode, isSecurePwaContext,
   appInstallState, installSteps, apkCertificateWarning, appInstallWarnings,
-  parseApkRelease, versionStatusText, apkStatusText, appInstallSectionHtml,
+  parseApkInfo, versionStatusText, apkStatusText, appInstallSectionHtml,
   createPwaInstaller, mountAppInstallControls,
 } from '../ui/app-install.js';
 import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
@@ -528,19 +528,20 @@ export function runTests(engine = null, game = null) {
     if (!installSteps('ios').some((s) => s.includes('Compartir')) || !installSteps('ios').some((s) => s.includes('pantalla de inicio'))) return 'faltan los pasos de iPhone';
     if (!installSteps('android').some((s) => s.includes('Instalar app')) || !installSteps('android').some((s) => s.includes('pantalla de inicio'))) return 'faltan los pasos de Android';
     if (!installSteps('ios', false, true)[0].includes('app Android')) return 'los pasos de la APK no lo indican';
-    const info = parseApkRelease({
-      html_url: 'https://github.com/michelbuiri-tech/probon/releases/tag/android-latest',
-      published_at: '2026-01-01T00:00:00Z',
-      body: 'APK de Probon\n\nversion=0.2.0\nversionCode=42\ncertificate=debug\ncertificateSha256=abc123\n',
-      assets: [
-        { name: 'probon-android.apk', browser_download_url: 'https://example.test/probon.apk' },
-        { name: 'probon-android.json', browser_download_url: 'https://example.test/probon.json' },
-      ],
+    const info = parseApkInfo({
+      version: '0.2.0',
+      versionCode: 42,
+      certificate: 'debug',
+      certificateSha256: 'abc123',
+      certificateSubject: 'CN=Android Debug',
+      apk: 'probon-android.apk',
+      builtAt: '2026-01-01T00:00:00Z',
     });
-    if (!info.ok || info.version !== '0.2.0' || info.versionCode !== 42 || info.certificate !== 'debug' || info.apkUrl !== 'https://example.test/probon.apk') return 'no leyó la información de la última APK';
+    if (!info.ok || info.version !== '0.2.0' || info.versionCode !== 42 || info.certificate !== 'debug' || info.apkUrl !== APP_APK_URL) return 'no leyó la información de la última APK';
     if (!apkCertificateWarning('debug').includes('certificado') || apkCertificateWarning('release') !== '' || !apkCertificateWarning('').includes('certificado')) return 'el aviso de certificado del APK falló';
     const warnings = appInstallWarnings(iphone, info);
     if (!warnings.some((w) => w.includes('HTTPS')) || !warnings.some((w) => w.includes('depuración'))) return 'faltan avisos de HTTPS o de certificado';
+    if (!appInstallWarnings(iphone, { ok: false, error: 'HTTP 404' }).some((w) => w.includes('certificado'))) return 'no avisa cuando no se pudo comprobar el certificado';
     if (!versionStatusText(iphone, info).includes('0.2.0') || !versionStatusText(iphone, info).includes(APP_VERSION)) return 'el estado de versión no muestra ambas versiones';
     if (!apkStatusText(info).includes('0.2.0') || !apkStatusText({ ok: false, error: 'HTTP 404' }).includes('404')) return 'el estado del APK no describe la compilación';
     const html = appInstallSectionHtml();
@@ -578,7 +579,7 @@ export function runTests(engine = null, game = null) {
       if (!host.querySelector('#appInstallStepsList')?.children.length) return 'el móvil no muestra los pasos de instalación';
       if (!host.querySelector('#appCertificateWarning')?.textContent.includes('HTTPS')) return 'no avisa de la falta de certificado HTTPS';
       if (!host.querySelector('#appCertificateWarning')?.textContent.includes('depuración')) return 'no avisa del certificado de depuración del APK';
-      if (host.querySelector('#appDownloadApk')?.getAttribute('href') !== 'https://example.test/probon.apk') return 'el enlace de descarga no usa la última APK';
+      if (host.querySelector('#appDownloadApk')?.getAttribute('href') !== APP_APK_URL) return 'el enlace de descarga no apunta a la APK publicada';
       if (!host.querySelector('#appVersionStatus')?.textContent.includes(APP_VERSION) || !host.querySelector('#appVersionStatus')?.textContent.includes('0.2.0')) return 'no muestra el estado de la versión';
       host.querySelector('#appInstallPwa')?.click();
       if (!toasts.length || !host.querySelector('#appInstallSteps') || host.querySelector('#appInstallSteps').classList.contains('hidden')) return 'el botón de instalar PWA no muestra los pasos';

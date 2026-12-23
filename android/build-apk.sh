@@ -75,6 +75,6 @@ fi
 CERT_SHA="$(grep -m1 'SHA-256 digest' "$OUT/cert.txt" | sed 's/.*: //' || true)"
 CERT_SUBJECT="$(grep -m1 'certificate DN' "$OUT/cert.txt" | sed 's/.*: //' || true)"
 CERT_KIND="$CERT_KIND" CERT_SHA="$CERT_SHA" CERT_SUBJECT="$CERT_SUBJECT" VERSION="$VERSION" VERSION_CODE="$VERSION_CODE" \
-  node -e "const fs=require('fs'); const info={version:process.env.VERSION,versionCode:Number(process.env.VERSION_CODE)||1,certificate:process.env.CERT_KIND,certificateSubject:process.env.CERT_SUBJECT||'',certificateSha256:process.env.CERT_SHA||'',apk:'probon-android.apk'}; fs.writeFileSync(process.argv[1], JSON.stringify(info,null,2)+'\n');" "$OUT/dist/probon-android.json"
+  node -e "const fs=require('fs'); const info={version:process.env.VERSION,versionCode:Number(process.env.VERSION_CODE)||1,certificate:process.env.CERT_KIND,certificateSubject:process.env.CERT_SUBJECT||'',certificateSha256:process.env.CERT_SHA||'',apk:'probon-android.apk',builtAt:new Date().toISOString()}; fs.writeFileSync(process.argv[1], JSON.stringify(info,null,2)+'\n');" "$OUT/dist/probon-android.json"
 
 echo "APK lista: android/build/dist/probon-android.apk (certificado $CERT_KIND, versión $VERSION, código $VERSION_CODE)"

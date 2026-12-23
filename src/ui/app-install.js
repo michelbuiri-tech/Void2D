@@ -3,11 +3,10 @@
 // la versión y pasos/avisos para móvil (incluido el certificado que falte).
 export const APP_VERSION = '0.1.0';
 export const APP_GITHUB_REPO = 'michelbuiri-tech/probon';
-export const APP_APK_URL = `https://github.com/${APP_GITHUB_REPO}/releases/download/android-latest/probon-android.apk`;
-export const APP_APK_INFO_URL = `https://github.com/${APP_GITHUB_REPO}/releases/download/android-latest/probon-android.json`;
+export const APP_APK_URL = './downloads/probon-android.apk';
+export const APP_APK_INFO_URL = './downloads/probon-android.json';
 export const APP_WORKFLOW_URL = `https://github.com/${APP_GITHUB_REPO}/actions/workflows/android-apk.yml`;
 export const APP_RELEASE_URL = `https://github.com/${APP_GITHUB_REPO}/releases/tag/android-latest`;
-export const APP_RELEASE_API = `https://api.github.com/repos/${APP_GITHUB_REPO}/releases/tags/android-latest`;
 
 const APK_INFO_TTL_MS = 5 * 60 * 1000;
 let apkInfoCache = null;
@@ -126,34 +125,29 @@ export function appInstallWarnings(env, apkInfo = null) {
   if (apkInfo && apkInfo.ok) {
     const warning = apkCertificateWarning(apkInfo.certificate, apkInfo.certificateSha256);
     if (warning) out.push(warning);
+  } else if (apkInfo && apkInfo.ok === false) {
+    out.push('No se pudo comprobar el certificado del APK de Android: genera la APK en Actions y vuelve a publicar la app.');
   }
   return out;
 }
 
-export function parseApkRelease(release) {
-  const body = String(release?.body || '');
-  const fields = {};
-  for (const line of body.split(/\r?\n/)) {
-    const m = line.match(/^\s*([a-zA-Z0-9_]+)\s*=\s*(.+?)\s*$/);
-    if (m) fields[m[1].toLowerCase()] = m[2];
-  }
-  const assets = Array.isArray(release?.assets) ? release.assets : [];
-  const apkAsset = assets.find((a) => /\.apk(\?|$)/i.test(String(a?.name || ''))) || assets.find((a) => /\.apk(\?|$)/i.test(String(a?.browser_download_url || '')));
-  const jsonAsset = assets.find((a) => /\.json(\?|$)/i.test(String(a?.name || '')));
-  const version = fields.version || '';
-  const versionCode = Math.max(0, Math.floor(Number(fields.versioncode) || 0));
-  const certificate = fields.certificate || '';
-  const certificateSha256 = fields.certificatesha256 || '';
+export function parseApkInfo(data) {
+  if (!data || typeof data !== 'object') return { ok: false };
+  const version = String(data.version || '');
+  const versionCode = Math.max(0, Math.floor(Number(data.versionCode) || 0));
+  const certificate = String(data.certificate || '');
+  const certificateSha256 = String(data.certificateSha256 || '');
+  const certificateSubject = String(data.certificateSubject || '');
   return {
-    ok: !!(version || certificate || apkAsset),
+    ok: !!(version || certificate || data.apk),
     version,
     versionCode,
     certificate,
     certificateSha256,
-    apkUrl: apkAsset?.browser_download_url || APP_APK_URL,
-    infoUrl: jsonAsset?.browser_download_url || APP_APK_INFO_URL,
-    releaseUrl: release?.html_url || APP_RELEASE_URL,
-    publishedAt: release?.published_at || '',
+    certificateSubject,
+    apkUrl: APP_APK_URL,
+    infoUrl: APP_APK_INFO_URL,
+    publishedAt: String(data.builtAt || ''),
   };
 }
 
@@ -162,13 +156,10 @@ export async function fetchLatestApkInfo(fetchImpl = globalThis.fetch, options =
   if (!options.force && apkInfoCache && now - apkInfoCacheAt < APK_INFO_TTL_MS) return apkInfoCache;
   if (typeof fetchImpl !== 'function') return { ok: false, error: 'fetch no disponible' };
   try {
-    const res = await fetchImpl(APP_RELEASE_API, {
-      headers: { Accept: 'application/vnd.github+json' },
-      cache: 'no-store',
-    });
+    const res = await fetchImpl(APP_APK_INFO_URL, { cache: 'no-store' });
     if (!res || !res.ok) return { ok: false, error: res ? `HTTP ${res.status}` : 'sin respuesta' };
     const data = await res.json();
-    const info = parseApkRelease(data);
+    const info = parseApkInfo(data);
     if (info.ok) {
       apkInfoCache = info;
       apkInfoCacheAt = now;
@@ -197,11 +188,11 @@ export function apkStatusText(apkInfo = null, loading = false) {
   if (!apkInfo || loading) return 'APK Android: comprobando la última compilación de Actions…';
   if (!apkInfo.ok) {
     const detail = apkInfo.error ? ` (${apkInfo.error})` : '';
-    return `APK Android: todavía no hay una compilación publicada${detail}. Puedes generarla en Actions y descargar la última APK.`;
+    return `APK Android: todavía no hay una APK publicada${detail}. Genera la APK en Actions y vuelve a publicar la app para descargarla aquí.`;
   }
   const version = apkInfo.version || APP_VERSION;
   const code = apkInfo.versionCode ? ` · código ${apkInfo.versionCode}` : '';
-  return `APK Android: versión ${version}${code} disponible en GitHub para descargar.`;
+  return `APK Android: versión ${version}${code} disponible para descargar.`;
 }
 
 export function appInstallSectionHtml() {

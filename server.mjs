@@ -39,6 +39,7 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
   '.wasm': 'application/wasm',
+  '.apk': 'application/vnd.android.package-archive',
 };
 
 const clients = new Set();
@@ -1191,11 +1192,13 @@ const server = http.createServer((req, res) => {
       return;
     }
     const ext = path.extname(candidate).toLowerCase();
-    res.writeHead(200, {
+    const headers = {
       'Content-Type': MIME[ext] || 'application/octet-stream',
       'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
-    });
+    };
+    if (ext === '.apk') headers['Content-Disposition'] = `attachment; filename="${path.basename(candidate).replace(/"/g, '')}"`;
+    res.writeHead(200, headers);
     if (req.method === 'HEAD') { res.end(); return; }
     fs.createReadStream(candidate).on('error', () => { try { res.destroy(); } catch (e) { /* ignorar */ } }).pipe(res);
   });

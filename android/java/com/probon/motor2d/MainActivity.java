@@ -73,8 +73,7 @@ public class MainActivity extends Activity {
       }
     });
     setContentView(webView);
-    if (savedInstanceState == null) webView.loadUrl(START_URL);
-    else webView.restoreState(savedInstanceState);
+    if (savedInstanceState == null || webView.restoreState(savedInstanceState) == null) webView.loadUrl(START_URL);
   }
 
   private static WebResourceResponse notFound() {
