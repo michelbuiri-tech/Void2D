@@ -9,6 +9,7 @@ import {
   cleanVoiceData,
 } from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
+import { normalizeRoomWorld } from './room-world.js';
 
 export { PROTOCOL_VERSION };
 
@@ -83,6 +84,8 @@ export class NetClient {
     this.onVoice = options.onVoice || (() => {});
     this.onSpectate = options.onSpectate || (() => {});
     this.onWatch = options.onWatch || (() => {});
+    this.onWorld = options.onWorld || (() => {});
+    this.onSaved = options.onSaved || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -96,6 +99,9 @@ export class NetClient {
     this.serverTime = 0;
     this.physics = null;
     this.applyingRemote = false;
+    this.world = null;
+    this.roomSavedAt = 0;
+    this.applyingWorld = false;
     this.chatLog = [];
     this.bubbles = new Map();
     this.rooms = [];
@@ -200,6 +206,8 @@ export class NetClient {
     this._clearRemote();
     if (!this.everOpened || this.intentionalClose || !this.url) {
       this.room = null;
+      this.world = null;
+      this.roomSavedAt = 0;
       this.onStatus('Desconectado del servidor.', 'warn');
       this.onReconnect(false);
       this.onRoom(null);
@@ -257,6 +265,8 @@ export class NetClient {
     this.id = 0;
     this.room = null;
     this.rejoin = null;
+    this.world = null;
+    this.roomSavedAt = 0;
     this._clearRemote();
     this.onStatus('Reconexión cancelada.', 'warn');
     this.onRoom(null);
@@ -283,6 +293,8 @@ export class NetClient {
     this.id = 0;
     this.room = null;
     this.rooms = [];
+    this.world = null;
+    this.roomSavedAt = 0;
     this._clearRemote();
     this.onStatus('Sin conexión', 'warn');
     this.onReconnect(false);
@@ -299,7 +311,7 @@ export class NetClient {
       this._send({
         t: 'hello', v: PROTOCOL_VERSION, name: r.name || this.name,
         room: r.room, password: r.password || '', session: this.session,
-        mapPhysics: this._localDefs(),
+        mapPhysics: this._localDefs(), world: this._localWorld(),
       });
       return true;
     }
@@ -311,7 +323,7 @@ export class NetClient {
     this._send({
       t: 'createRoom', v: PROTOCOL_VERSION, name: r.name || this.name,
       roomName: r.roomName, maxPlayers: r.maxPlayers, password: r.password || '',
-      session: this.session, mapPhysics: this._localDefs(),
+      session: this.session, mapPhysics: this._localDefs(), world: this._localWorld(),
     });
     return true;
   }
@@ -320,6 +332,8 @@ export class NetClient {
     this._stopReconnect();
     this.room = null;
     this.rejoin = null;
+    this.world = null;
+    this.roomSavedAt = 0;
     this.onStatus(message, 'err');
     this.onRoom(null);
     this.requestRooms();
@@ -360,6 +374,7 @@ export class NetClient {
       password: pass,
       session: this.session,
       mapPhysics: this._localDefs(),
+      world: this._localWorld(),
     });
     return true;
   }
@@ -375,6 +390,8 @@ export class NetClient {
     this.room = null;
     this.rejoin = null;
     this.physics = null;
+    this.world = null;
+    this.roomSavedAt = 0;
     this._clearRemote();
     this.onStatus('Has salido de la sala.', 'warn');
     this.onRoom(null);
@@ -558,6 +575,10 @@ export class NetClient {
     try { return this.game?.mapPhysics?.getState?.() || null; } catch (err) { return null; }
   }
 
+  _localWorld() {
+    try { return this.game?.getRoomWorld?.() || null; } catch (err) { return null; }
+  }
+
   // Aplica definiciones de colliders y joints que llegan del servidor (al unirse
   // o en caliente) sin reenviarlas de vuelta para no hacer eco.
   _applyPhysics(raw, reason) {
@@ -588,6 +609,49 @@ export class NetClient {
     const definitions = defs || this._localDefs();
     if (!definitions) return false;
     this._send({ t: 'physics', v: PROTOCOL_VERSION, definitions });
+    return true;
+  }
+
+  // Envía al servidor los recursos retirados y las edificaciones de la sala
+  // para que los guarde en disco y los reparta a los demás clientes.
+  sendWorld(world = null) {
+    if (!this.connected || !this.room || this.applyingWorld) return false;
+    const raw = world || this._localWorld();
+    if (!raw) return false;
+    this._send({ t: 'world', v: PROTOCOL_VERSION, world: normalizeRoomWorld(raw) });
+    return true;
+  }
+
+  // Aplica el mundo de la sala que llega del servidor (al entrar o en
+  // caliente) sin reenviarlo de vuelta para no hacer eco. Si el juego local
+  // ya coincide no se toca.
+  _applyWorld(raw) {
+    if (!this.game || !raw) return false;
+    const state = normalizeRoomWorld(raw);
+    const json = JSON.stringify(state);
+    let local = null;
+    try { local = this.game.getRoomWorld?.() || null; } catch (err) { local = null; }
+    const localJson = local ? JSON.stringify(normalizeRoomWorld(local)) : '';
+    if (localJson !== json) {
+      if (typeof this.game.setRoomWorld !== 'function') return false;
+      this.applyingWorld = true;
+      try {
+        this.game.setRoomWorld(state, { remote: true });
+      } catch (err) {
+        return false;
+      } finally {
+        this.applyingWorld = false;
+      }
+    }
+    this.world = state;
+    this.onWorld(state);
+    return true;
+  }
+
+  // Pide al servidor borrar el guardado de la sala en la que está.
+  deleteRoomSave() {
+    if (!this.connected || !this.room) return false;
+    this._send({ t: 'deleteSave', v: PROTOCOL_VERSION, room: this.room.id });
     return true;
   }
 
@@ -685,9 +749,14 @@ export class NetClient {
       );
       if (this.game && Number.isFinite(msg.timeOfDay)) this.game.timeOfDay = msg.timeOfDay;
       if (this.game && msg.weather) this.game.weather.kind = msg.weather;
-      // El servidor siempre manda las definiciones activas del proyecto.
+      // El servidor siempre manda las definiciones activas del proyecto y el
+      // mundo de la sala (recursos retirados y edificaciones), más la hora de
+      // su último guardado en disco.
       if (msg.mapPhysics) this._applyPhysics(msg.mapPhysics, 'recibido del servidor');
+      this.roomSavedAt = Number.isFinite(msg.savedAt) && msg.savedAt > 0 ? msg.savedAt : 0;
+      if (msg.world) this._applyWorld(msg.world);
       this.onRoom(this.room);
+      this.onSaved(this.roomSavedAt);
       return;
     }
     if (msg.t === 'roomList') {
@@ -706,6 +775,15 @@ export class NetClient {
     }
     if (msg.t === 'physics') {
       this._applyPhysics(msg.definitions, 'actualizado en caliente');
+      return;
+    }
+    if (msg.t === 'world') {
+      this._applyWorld(msg.world);
+      return;
+    }
+    if (msg.t === 'roomSaved') {
+      this.roomSavedAt = Number.isFinite(msg.savedAt) && msg.savedAt > 0 ? msg.savedAt : 0;
+      this.onSaved(this.roomSavedAt);
       return;
     }
     if (msg.t === 'chat') {

@@ -279,14 +279,24 @@ export class Skeleton {
     if (!A || L1 <= 0 || L2 <= 0) return;
     const dx = target.x - A.x, dy = target.y - A.y;
     const dist = Math.hypot(dx, dy);
-    const d = Math.max(Math.abs(L1 - L2) + 0.001, Math.min(L1 + L2 - 0.001, dist));
-    const base = Math.atan2(dy, dx);
-    const cosA = Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d)));
-    const angleA = Math.acos(cosA);
+    if (!Number.isFinite(dist)) return;
+    const base = dist > 1e-9 ? Math.atan2(dy, dx) : 0;
     const bend = c.bend >= 0 ? 1 : -1;
-    const desired0 = base - bend * angleA;
-    this._applyLocalRotation(b0.id, desired0);
-    this.updateFK();
+    const maxReach = L1 + L2;
+    const minReach = Math.abs(L1 - L2);
+    // Fuera del alcance (demasiado lejos o demasiado cerca) el brazo se estira
+    // o se pliega al máximo hacia el objetivo; dentro, el triángulo exacto.
+    const d = Math.max(minReach, Math.min(maxReach, dist));
+    if (d <= 1e-9) {
+      // Huesos de igual largo y objetivo en el hombro: se dobla en ángulo recto.
+      this._applyLocalRotation(b0.id, base - bend * (Math.PI / 2));
+      this.updateFK();
+    } else {
+      const cosA = Math.max(-1, Math.min(1, (L1 * L1 + d * d - L2 * L2) / (2 * L1 * d)));
+      const angleA = Math.acos(cosA);
+      this._applyLocalRotation(b0.id, base - bend * angleA);
+      this.updateFK();
+    }
     const B = this.globals.get(b1.id);
     if (!B) return;
     const aim = Math.atan2(target.y - B.y, target.x - B.x);
@@ -743,12 +753,14 @@ export function createDefaultSkeleton() {
     targetBoneId: 'hand_target', mix: 1, bend: 1, iterations: 12,
   });
   const attack = sk.addClip({ name: 'attack', duration: 40, fps: 30, loop: false });
+  // El objetivo del ataque queda dentro del alcance del brazo (hombro en
+  // (12, -48) y alcance 28 + 26 = 54 px) para que la IK lo alcance de verdad.
   sk.setKey('attack', 'hand_target', 'x', 0, 58);
   sk.setKey('attack', 'hand_target', 'y', 0, -32);
-  sk.setKey('attack', 'hand_target', 'x', 10, 84);
-  sk.setKey('attack', 'hand_target', 'y', 10, -56);
-  sk.setKey('attack', 'hand_target', 'x', 20, 62);
-  sk.setKey('attack', 'hand_target', 'y', 20, -24);
+  sk.setKey('attack', 'hand_target', 'x', 10, 63);
+  sk.setKey('attack', 'hand_target', 'y', 10, -54);
+  sk.setKey('attack', 'hand_target', 'x', 20, 55);
+  sk.setKey('attack', 'hand_target', 'y', 20, -27);
   sk.setKey('attack', 'hand_target', 'x', 30, 58);
   sk.setKey('attack', 'hand_target', 'y', 30, -32);
   sk.addEvent('attack', 10, 'golpe');

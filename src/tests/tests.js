@@ -31,6 +31,10 @@ import {
   INTEREST_RADIUS, VOICE_CHUNK_MS, VOICE_SAMPLE_RATE, VOICE_ACTIVITY_MS, VOICE_MAX_BASE64, cleanVoiceData,
 } from '../net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
+import {
+  ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_AUTOSAVE_MS,
+  normalizeRoomWorld, roomWorldKey,
+} from '../net/room-world.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -141,15 +145,115 @@ export function runTests(engine = null, game = null) {
     return moved ? true : 'la malla no se deformó al mover el hueso';
   });
 
-  test('IK TwoBone alcanza el objetivo del brazo', () => {
+  test('IK TwoBone: el brazo se mueve y la punta cae en el objetivo (0 px)', () => {
     const sk = createDefaultSkeleton();
-    const clip = sk.clipByName('attack');
-    sk.applyClip(clip, 10);
     const c = sk.constraints[0];
-    const target = sk._targetFor(c);
-    const tip = sk.boneTip('arm_fore');
-    const err = Math.hypot(tip.x - target.x, tip.y - target.y);
-    return err < 12 ? true : `error IK ${err.toFixed(2)} px`;
+    const upper = sk.getBone('arm_upper');
+    const fore = sk.getBone('arm_fore');
+    const targetBone = c ? sk.getBone(c.targetBoneId) : null;
+    if (!c || c.type !== 'twoBone' || !upper || !fore || !targetBone) return 'falta la cadena IK TwoBone del brazo';
+    if (targetBone.parent) return 'el objetivo IK no debe colgar del brazo';
+    sk.updateFK();
+    const shoulder = sk.globals.get(upper.id);
+    const restTip = sk.boneTip(fore.id);
+    const restTarget = sk._targetFor(c);
+    // El reposo ya llega a su objetivo: por eso la prueba mueve el objetivo
+    // antes de medir, para no medir un punto que ya coincidía con la punta.
+    if (Math.hypot(restTip.x - restTarget.x, restTip.y - restTarget.y) > 0.05) return 'el reposo no llega a su objetivo IK';
+    const L1 = sk.boneLength(upper.id), L2 = sk.boneLength(fore.id);
+    const reach = L1 + L2;
+    const rels = [
+      { x: 42, y: -26 }, { x: 36, y: 30 }, { x: -30, y: -24 }, { x: 15, y: -46 }, { x: 48, y: -4 },
+    ];
+    const sides = [];
+    for (const bend of [1, -1]) {
+      c.bend = bend;
+      sides.push([]);
+      for (let i = 0; i < rels.length; i++) {
+        const rel = rels[i];
+        if (Math.hypot(rel.x, rel.y) >= reach - 1) return 'objetivo de prueba fuera de alcance';
+        const tx = shoulder.x + rel.x, ty = shoulder.y + rel.y;
+        // El hueso objetivo es raíz: su posición local es también la global.
+        targetBone.x = tx; targetBone.y = ty;
+        sk.updateFK();
+        const before = sk.boneTip(fore.id);
+        const beforeErr = Math.hypot(before.x - tx, before.y - ty);
+        if (beforeErr < 8) return `el objetivo ${i} ya coincidía con la punta antes de resolver (${beforeErr.toFixed(2)} px)`;
+        const r0 = upper.rotation, r1 = fore.rotation;
+        sk.solveIK();
+        const tip = sk.boneTip(fore.id);
+        const target = sk._targetFor(c);
+        const err = Math.hypot(tip.x - tx, tip.y - ty);
+        if (err > 0.05) return `el brazo no llega al objetivo ${i} (doblez ${bend}): error ${err.toFixed(3)} px`;
+        if (Math.hypot(tip.x - target.x, tip.y - target.y) > 0.05) return 'la punta no coincide con el objetivo de la cadena';
+        const moved = Math.hypot(tip.x - before.x, tip.y - before.y);
+        if (moved < 8) return `la punta apenas se movió hacia el objetivo ${i}: ${moved.toFixed(2)} px`;
+        if (upper.rotation === r0 && fore.rotation === r1) return 'el brazo no giró al resolver el IK';
+        const elbow = sk.globals.get(fore.id);
+        sides[sides.length - 1].push(Math.sign(rel.x * (elbow.y - shoulder.y) - rel.y * (elbow.x - shoulder.x)));
+      }
+    }
+    // El doblez cambia el codo al otro lado de la línea hombro-objetivo.
+    for (let i = 0; i < rels.length; i++) {
+      if (!sides[0][i] || !sides[1][i] || sides[0][i] === sides[1][i]) return `el doblez no cambió el lado del codo en el objetivo ${i}`;
+    }
+    return true;
+  });
+
+  test('IK TwoBone: clip de ataque y objetivos fuera de alcance', () => {
+    const sk = createDefaultSkeleton();
+    const c = sk.constraints[0];
+    const clip = sk.clipByName('attack');
+    const upper = sk.getBone('arm_upper');
+    const fore = sk.getBone('arm_fore');
+    const targetBone = c ? sk.getBone(c.targetBoneId) : null;
+    if (!c || !clip || !upper || !fore || !targetBone) return 'faltan la cadena IK, el clip o el objetivo';
+    sk.updateFK();
+    const shoulder = sk.globals.get(upper.id);
+    const L1 = sk.boneLength(upper.id), L2 = sk.boneLength(fore.id);
+    const reach = L1 + L2;
+    const minReach = Math.abs(L1 - L2);
+    // Todos los fotogramas del clip ponen el objetivo al alcance del brazo, la
+    // punta cae en él y el brazo se mueve entre fotogramas.
+    let firstTip = null, firstRot = null, movedMax = 0, movedRot = false;
+    for (let f = 0; f < clip.duration; f++) {
+      sk.applyClip(clip, f);
+      const target = sk._targetFor(c);
+      const dist = Math.hypot(target.x - shoulder.x, target.y - shoulder.y);
+      if (dist < minReach || dist > reach) return `el objetivo del clip en el fotograma ${f} está fuera de alcance: ${dist.toFixed(2)} px`;
+      const tip = sk.boneTip(fore.id);
+      const err = Math.hypot(tip.x - target.x, tip.y - target.y);
+      if (err > 0.05) return `el brazo no llega al objetivo del clip en el fotograma ${f}: ${err.toFixed(3)} px`;
+      if (f === 0) {
+        firstTip = tip;
+        firstRot = { u: upper.rotation, f: fore.rotation };
+      } else {
+        movedMax = Math.max(movedMax, Math.hypot(tip.x - firstTip.x, tip.y - firstTip.y));
+        if (upper.rotation !== firstRot.u || fore.rotation !== firstRot.f) movedRot = true;
+      }
+    }
+    if (movedMax < 5 || !movedRot) return `el brazo no se movió con el clip: ${movedMax.toFixed(2)} px`;
+    // Objetivo lejano: el brazo se estira del todo hacia él.
+    targetBone.x = shoulder.x + reach + 20;
+    targetBone.y = shoulder.y;
+    sk.updateFK();
+    const beforeFar = sk.boneTip(fore.id);
+    sk.solveIK();
+    const farTip = sk.boneTip(fore.id);
+    if (Math.hypot(farTip.x - beforeFar.x, farTip.y - beforeFar.y) < 2) return 'el brazo no se movió hacia el objetivo lejano';
+    const farDist = Math.hypot(farTip.x - shoulder.x, farTip.y - shoulder.y);
+    if (Math.abs(farDist - reach) > 0.05) return `el brazo extendido no queda a su alcance máximo: ${farDist.toFixed(3)} px de ${reach.toFixed(2)}`;
+    if (Math.abs(farTip.x - (shoulder.x + reach)) > 0.05 || Math.abs(farTip.y - shoulder.y) > 0.05) return 'el brazo extendido no apunta al objetivo lejano';
+    // Objetivo demasiado cerca: el brazo se pliega al mínimo y apunta a él.
+    targetBone.x = shoulder.x + 0.5;
+    targetBone.y = shoulder.y;
+    sk.updateFK();
+    sk.solveIK();
+    const nearTip = sk.boneTip(fore.id);
+    const nearDist = Math.hypot(nearTip.x - shoulder.x, nearTip.y - shoulder.y);
+    if (Math.abs(nearDist - minReach) > 0.05) return `el brazo plegado no queda al mínimo: ${nearDist.toFixed(3)} px de ${minReach.toFixed(2)}`;
+    if (Math.abs(nearTip.x - (shoulder.x + minReach)) > 0.05 || Math.abs(nearTip.y - shoulder.y) > 0.05) return 'el brazo plegado no apunta al objetivo cercano';
+    return true;
   });
 
   test('importación de esqueleto propio (JSON) conserva huesos', () => {
@@ -1355,7 +1459,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: colliders y joints del mapa se sincronizan con el servidor', () => {
-    if (PROTOCOL_VERSION !== 6) return `el protocolo compartido debe ser v6: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
     const camp = (id, tx, ty) => ({ type: 'building', id, kind: 'campfire', tx, ty });
     const door = (id, tx, ty) => ({ type: 'building', id, kind: 'door', tx, ty });
     const defs = {
@@ -1446,14 +1550,14 @@ export function runTests(engine = null, game = null) {
     const sent = [];
     nc._send = (obj) => { sent.push(obj); };
     nc.connected = true;
-    nc._onMessage({ t: 'welcome', v: 6, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
+    nc._onMessage({ t: 'welcome', v: 7, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
     if (!netApply.length || !netApply[0].remote || !netApply[0].applying) return 'la bienvenida no aplicó el mapa como remoto';
     if (netApply[0].echo !== false) return 'aplicar el mapa del servidor devolvió un eco al servidor';
     if (!nc.physics || nc.physics.colliders.length !== 2 || nc.physics.joints.length !== 3) return 'el cliente no guardó las definiciones recibidas';
     if (!nc.sendMapPhysics(defs) || sent.length !== 1) return 'el cliente no envió los cambios locales del mapa';
     if (sent[0].t !== 'physics' || sent[0].v !== PROTOCOL_VERSION) return `mensaje de física inesperado: ${sent[0].t} v${sent[0].v}`;
     const hot = { ...defs, colliders: defs.colliders.slice(0, 1) };
-    nc._onMessage({ t: 'physics', v: 6, definitions: hot });
+    nc._onMessage({ t: 'physics', v: 7, definitions: hot });
     if (netGame.mapPhysics.colliders.length !== 1) return `el cambio en caliente no se aplicó: ${netGame.mapPhysics.colliders.length}`;
     if (netApply.length !== 2) return `la física se aplicó ${netApply.length} veces en lugar de 2`;
 
@@ -1516,7 +1620,7 @@ export function runTests(engine = null, game = null) {
     nc.id = 2;
     const t0 = Date.now();
     // Mensaje de otro jugador: queda en el historial y muestra su burbuja.
-    nc._onMessage({ t: 'chat', v: 6, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
+    nc._onMessage({ t: 'chat', v: 7, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
     if (received.length !== 1 || received[0].own || received[0].name !== 'Ana' || received[0].text !== '¡Hola a todos!' || received[0].time !== t0) return 'el chat no recibió el mensaje del servidor';
     if (nc.chatLog.length !== 1) return 'el mensaje recibido no quedó en el historial';
     if (!nc.bubbles.has(5)) return 'el mensaje del jugador remoto no creó su burbuja';
@@ -1527,17 +1631,17 @@ export function runTests(engine = null, game = null) {
     if (fading.length !== 1 || Math.abs(fading[0].alpha - 0.5) > 0.02) return `la burbuja no se desvanece al final: ${fading[0] ? fading[0].alpha : 'sin burbuja'}`;
     if (nc.getBubbles(until + 1).length !== 0 || nc.bubbles.size !== 0) return 'la burbuja no desaparece al cumplir su tiempo';
     // El eco del propio mensaje va al historial pero no crea burbuja propia.
-    nc._onMessage({ t: 'chat', v: 6, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
+    nc._onMessage({ t: 'chat', v: 7, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
     if (!received[1] || !received[1].own) return 'el eco del propio mensaje no se marcó como propio';
     if (nc.bubbles.has(2)) return 'el propio mensaje creó una burbuja sobre el jugador local';
     // Un mensaje vacío o de protocolo viejo no ensucia el historial.
     const before = nc.chatLog.length;
-    nc._onMessage({ t: 'chat', v: 6, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
+    nc._onMessage({ t: 'chat', v: 7, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
     if (nc.chatLog.length !== before) return 'un mensaje vacío entró en el historial';
     nc._onMessage({ t: 'chat', v: 1, id: 5, name: 'Ana', text: 'viejo', time: t0 + 20 });
     if (nc.chatLog.length !== before) return 'un mensaje de protocolo viejo entró en el historial';
     // El historial se queda con los últimos mensajes y la burbuja con el último.
-    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 6, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
+    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 7, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
     if (nc.chatLog.length !== CHAT_HISTORY) return `el historial no se limitó: ${nc.chatLog.length}`;
     if (nc.chatLog[nc.chatLog.length - 1].text !== `m${CHAT_HISTORY + 4}`) return 'el historial no conservó el último mensaje';
     const lastBub = nc.getBubbles(performance.now());
@@ -1551,7 +1655,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: salas con contraseña, jugadores máximos y mundos separados', () => {
-    if (PROTOCOL_VERSION !== 6) return `el protocolo compartido debe ser v6: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
     if (ROOM_DEFAULT_MAX !== 4 || ROOM_MAX_PLAYERS !== 16) return 'límites de jugadores inesperados';
     // Limpieza compartida entre servidor y cliente.
     if (cleanRoomName('  Sala\nA  ') !== 'Sala A') return 'cleanRoomName no limpia el nombre';
@@ -1588,7 +1692,7 @@ export function runTests(engine = null, game = null) {
     nc.name = 'Ana';
     // Lista de salas del servidor.
     if (!nc.requestRooms() || sent[0].t !== 'rooms' || sent[0].v !== PROTOCOL_VERSION) return 'el cliente no pidió la lista de salas';
-    nc._onMessage({ t: 'roomList', v: 6, rooms: [
+    nc._onMessage({ t: 'roomList', v: 7, rooms: [
       { id: 4, name: 'Sala A', players: 1, maxPlayers: 4, locked: true, password: 'secreto' },
       { id: 5, name: 'Sala B', players: 0, maxPlayers: 8, locked: false },
     ] });
@@ -1611,7 +1715,7 @@ export function runTests(engine = null, game = null) {
     // Bienvenida con la sala y su mundo: tiempo, clima y definiciones activas.
     const before = roomChanges.length;
     nc._onMessage({
-      t: 'welcome', v: 6, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain',
+      t: 'welcome', v: 7, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain',
       room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 },
       mapPhysics: { colliders: [], joints: [] },
     });
@@ -1630,13 +1734,13 @@ export function runTests(engine = null, game = null) {
     // Un error del servidor (contraseña incorrecta) llega al estado.
     let lastStatus = null;
     nc.onStatus = (text, kind) => { lastStatus = { text, kind }; };
-    nc._onMessage({ t: 'error', v: 6, code: 'room-password', message: 'Contraseña incorrecta para la sala «Sala A».' });
+    nc._onMessage({ t: 'error', v: 7, code: 'room-password', message: 'Contraseña incorrecta para la sala «Sala A».' });
     if (!lastStatus || lastStatus.kind !== 'err' || !lastStatus.text.includes('Contraseña incorrecta')) return 'el error de contraseña no llegó al cliente';
     return true;
   });
 
   test('multijugador: reconexión automática con espera creciente y sin duplicados', () => {
-    if (PROTOCOL_VERSION !== 6) return `el protocolo compartido debe ser v6: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
     if (RECONNECT_BASE_MS !== 1000 || RECONNECT_MAX_MS < RECONNECT_BASE_MS) return 'constantes de reconexión inesperadas';
     // El panel Multijugador existe; el aviso y el botón de cancelar se crean al abrirlo.
     if (typeof document !== 'undefined') {
@@ -1711,10 +1815,10 @@ export function runTests(engine = null, game = null) {
       if (!nc.joinRoom(4, ' clave ')) return 'no se pudo entrar en la sala';
       const jr = f1.sent.find((m) => m.t === 'hello');
       if (!jr || jr.room !== 4 || jr.password !== 'clave' || !jr.session) return 'entrar en la sala no mandó sala, contraseña y sesión';
-      f1.message({ t: 'welcome', v: 6, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
+      f1.message({ t: 'welcome', v: 7, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
       if (!nc.room || nc.room.id !== 4) return 'la bienvenida no guardó la sala';
       if (!gameStub.lastRemote) return 'la bienvenida no aplicó el mapa como remoto';
-      f1.message({ t: 'snapshot', v: 6, tick: 1, timeOfDay: 0.4, weather: 'rain', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
+      f1.message({ t: 'snapshot', v: 7, tick: 1, timeOfDay: 0.4, weather: 'rain', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
       if (nc.remote.size !== 1 || !nc.lastPeers.length) return 'el snapshot no creó el jugador remoto';
       const remoteEnt = [...nc.remote.values()][0];
       if (!ecs.alive[remoteEnt]) return 'el jugador remoto no es una entidad viva';
@@ -1751,15 +1855,15 @@ export function runTests(engine = null, game = null) {
       const rejoin = f2.sent.find((m) => m.t === 'hello');
       if (!rejoin || rejoin.room !== 4 || rejoin.password !== 'clave' || rejoin.session !== nc.session || rejoin.name !== 'Ana') return 'la vuelta no repitió la entrada en la sala';
       if (!rejoin.mapPhysics || rejoin.mapPhysics.joints.length !== 1) return 'la vuelta no reenvió las definiciones locales';
-      f2.message({ t: 'welcome', v: 6, id: 11, seed: 1337, timeOfDay: 0.45, weather: 'cloudy', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
+      f2.message({ t: 'welcome', v: 7, id: 11, seed: 1337, timeOfDay: 0.45, weather: 'cloudy', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
       if (nc.reconnecting || nc.reconnectAttempt !== 0 || nc.id !== 11 || !nc.room) return 'la bienvenida repetida no cerró la reconexión';
       if (gameStub.timeOfDay !== 0.45 || gameStub.weather.kind !== 'cloudy') return 'la bienvenida repetida no aplicó tiempo y clima';
       if (!gameStub.lastRemote) return 'la bienvenida repetida no aplicó el mapa como remoto';
       gameStub.mapPhysics.frame();
       if (gameStub.mapPhysics.bindings.size !== bindings0) return `los joints se duplicaron al volver: ${gameStub.mapPhysics.bindings.size}`;
       // Los snapshots vuelven y los jugadores remotos aparecen una sola vez.
-      f2.message({ t: 'snapshot', v: 6, tick: 10, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
-      f2.message({ t: 'snapshot', v: 6, tick: 11, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
+      f2.message({ t: 'snapshot', v: 7, tick: 10, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
+      f2.message({ t: 'snapshot', v: 7, tick: 11, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
       if (nc.remote.size !== 1) return `los jugadores remotos se duplicaron: ${nc.remote.size}`;
       // Si la sala se cerró mientras tanto, se vuelve a crear con lo guardado.
       f2.drop();
@@ -1771,10 +1875,10 @@ export function runTests(engine = null, game = null) {
       f3.open();
       const h3 = f3.sent.find((m) => m.t === 'hello');
       if (!h3 || h3.room !== 4) return 'la segunda vuelta no pidió entrar en la sala';
-      f3.message({ t: 'error', v: 6, code: 'room-missing', message: 'La sala ya no existe.' });
+      f3.message({ t: 'error', v: 7, code: 'room-missing', message: 'La sala ya no existe.' });
       const cr = f3.sent.find((m) => m.t === 'createRoom');
       if (!cr || cr.roomName !== 'Sala A' || cr.password !== 'clave' || cr.maxPlayers !== 4 || !cr.session) return 'la sala cerrada no se volvió a crear con lo guardado';
-      f3.message({ t: 'welcome', v: 6, id: 12, seed: 1337, timeOfDay: 0.34, weather: 'clear', room: { id: 8, name: 'Sala A', maxPlayers: 4, locked: true, players: 1 }, mapPhysics: defs });
+      f3.message({ t: 'welcome', v: 7, id: 12, seed: 1337, timeOfDay: 0.34, weather: 'clear', room: { id: 8, name: 'Sala A', maxPlayers: 4, locked: true, players: 1 }, mapPhysics: defs });
       if (nc.reconnecting || !nc.room || nc.room.id !== 8) return 'la sala recreada no cerró la reconexión';
       // Si la sala está llena al volver, se deja la conexión abierta y se avisa.
       f3.drop();
@@ -1784,7 +1888,7 @@ export function runTests(engine = null, game = null) {
       nc._openSocket();
       const f4 = FakeWS.last;
       f4.open();
-      f4.message({ t: 'error', v: 6, code: 'room-full', message: 'La sala está llena.' });
+      f4.message({ t: 'error', v: 7, code: 'room-full', message: 'La sala está llena.' });
       if (nc.reconnecting || !nc.connected || nc.room) return 'la sala llena no dejó la conexión abierta en la lista';
       if (!f4.sent.some((m) => m.t === 'rooms')) return 'la sala llena no volvió a pedir la lista';
       if (!statuses.some((s) => s.kind === 'err' && s.text.includes('llena'))) return 'la sala llena no avisó del error';
@@ -1883,7 +1987,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: chat de voz con pulsar para hablar y atenuación', () => {
-    if (PROTOCOL_VERSION !== 6) return `el protocolo compartido debe ser v6: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
     if (!(VOICE_CHUNK_MS > 0) || !(VOICE_SAMPLE_RATE > 0) || !(VOICE_MAX_BASE64 > 0)) return 'constantes de voz inesperadas';
     // PCM de 16 bits va y vuelve por base64 sin perder muestras.
     const pcm = new Int16Array([0, 1, -1, 12345, -12345, -32768, 32767]);
@@ -1936,7 +2040,7 @@ export function runTests(engine = null, game = null) {
     const played = [];
     nc._playVoice = (samples, gain) => { played.push({ n: samples.length, gain }); };
     const before = voiceNotices;
-    nc._onMessage({ t: 'voice', v: 6, id: 2, name: 'Beto', data: enc });
+    nc._onMessage({ t: 'voice', v: 7, id: 2, name: 'Beto', data: enc });
     if (played.length !== 1 || played[0].n !== pcm.length || Math.abs(played[0].gain - 0.5) > 1e-6) return `la voz no se reprodujo atenuada: ${played[0] ? played[0].gain : 'sin audio'}`;
     if (voiceNotices !== before + 1) return 'la voz no avisó al panel';
     const sp = nc.getSpeaking();
@@ -1944,10 +2048,10 @@ export function runTests(engine = null, game = null) {
     if (nc.getSpeaking(performance.now() + VOICE_ACTIVITY_MS + 100).length !== 0) return 'el indicador de habla no se apagó';
     // Silenciar a un jugador: su voz no se reproduce.
     if (!nc.toggleMute(2) || !nc.isMuted(2)) return 'no se pudo silenciar al jugador';
-    nc._onVoice({ t: 'voice', v: 6, id: 2, name: 'Beto', data: enc });
+    nc._onVoice({ t: 'voice', v: 7, id: 2, name: 'Beto', data: enc });
     if (played.length !== 1) return 'la voz de un jugador silenciado se reprodujo';
     if (nc.toggleMute(2) || nc.isMuted(2)) return 'no se pudo quitar el silencio';
-    nc._onVoice({ t: 'voice', v: 6, id: 2, name: 'Beto', data: enc });
+    nc._onVoice({ t: 'voice', v: 7, id: 2, name: 'Beto', data: enc });
     if (played.length !== 2) return 'la voz no volvió tras quitar el silencio';
     // Al limpiar los remotos se apaga el indicador de habla.
     nc._clearRemote();
@@ -1956,7 +2060,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: modo espectador con seguimiento al morir', () => {
-    if (PROTOCOL_VERSION !== 6) return `el protocolo compartido debe ser v6: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
     if (typeof document !== 'undefined') {
       for (const id of ['spectatePanel', 'spectateText', 'spectatePrev', 'spectateNext', 'spectateRespawn']) {
         if (!document.getElementById(id)) return `falta el elemento #${id} del modo espectador`;
@@ -1974,13 +2078,13 @@ export function runTests(engine = null, game = null) {
     nc.room = { id: 3, name: 'Sala', maxPlayers: 4, players: 2, locked: false };
     if (!nc.sendDied() || sent[0].t !== 'died' || sent[0].v !== PROTOCOL_VERSION) return 'no mandó el aviso de muerte';
     if (nc.watchTarget(2) !== false) return 'pidió observar sin ser espectador';
-    nc._onMessage({ t: 'spectate', v: 6, id: 1, name: 'Ana', spectating: true });
+    nc._onMessage({ t: 'spectate', v: 7, id: 1, name: 'Ana', spectating: true });
     if (!nc.spectating) return 'el cliente no entró en modo espectador';
     if (!nc.watchTarget(2) || sent[1].t !== 'watch' || sent[1].id !== 2) return 'no mandó el objetivo a observar';
-    nc._onMessage({ t: 'watch', v: 6, players: [{ id: 2, name: 'Beto' }, { id: 0, name: 'mal' }] });
+    nc._onMessage({ t: 'watch', v: 7, players: [{ id: 2, name: 'Beto' }, { id: 0, name: 'mal' }] });
     if (nc.watch.length !== 1 || nc.watch[0].id !== 2 || nc.watch[0].name !== 'Beto') return 'la lista de observables no se guardó';
     if (!nc.sendRespawn() || sent[2].t !== 'respawn') return 'no mandó el respawn';
-    nc._onMessage({ t: 'spectate', v: 6, id: 1, name: 'Ana', spectating: false });
+    nc._onMessage({ t: 'spectate', v: 7, id: 1, name: 'Ana', spectating: false });
     if (nc.spectating || nc.watch.length !== 0) return 'salir del modo espectador no limpió el estado';
     // Juego: al morir pasa a espectador; el HUD cambia de objetivo y reaparece.
     const actorComp = { state: {} };
@@ -2011,6 +2115,153 @@ export function runTests(engine = null, game = null) {
     game._respawnPlayer = () => { respawned++; };
     if (SampleGame.prototype.respawnSpectator.call(game) !== true) return 'reaparecer no salió del modo espectador';
     if (game.spectating || ended !== 1 || respawned !== 1) return 'reaparecer no avisó o no devolvió el cuerpo';
+    return true;
+  });
+
+  test('multijugador: el servidor guarda y restaura el mundo de la sala', () => {
+    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (ROOM_AUTOSAVE_MS !== 60000) return `el autoguardado debe ser cada minuto: ${ROOM_AUTOSAVE_MS}`;
+    if (typeof document !== 'undefined') {
+      for (const id of ['multiplayerPanel', 'multiplayerBody']) {
+        if (!document.getElementById(id)) return `falta el elemento #${id} del guardado de salas`;
+      }
+    }
+    // Limpieza compartida del mundo de la sala: recursos retirados y edificaciones.
+    const world = normalizeRoomWorld({
+      removedResources: ['5,5', ' 3,4 ', '5,5', 'mal', { tx: 2, ty: 1 }, '3,-4'],
+      buildings: [
+        { kind: 'campfire', tx: 2, ty: 2, opened: 1 },
+        { kind: 'door', tx: 1, ty: 1, opened: 0 },
+        { kind: 'door', tx: 1, ty: 1, opened: 1 },
+        { kind: 'inventado', tx: 3, ty: 3 },
+        null,
+      ],
+    });
+    if (world.removedResources.join('|') !== '2,1|3,-4|3,4|5,5') return `los recursos retirados no se limpiaron: ${world.removedResources.join('|')}`;
+    if (world.buildings.length !== 2) return `las edificaciones no se limpiaron: ${world.buildings.length}`;
+    if (world.buildings[0].kind !== 'door' || world.buildings[0].tx !== 1 || world.buildings[0].opened !== 1) return 'la puerta no se actualizó por casilla';
+    if (world.buildings[1].kind !== 'campfire' || world.buildings[1].tx !== 2 || world.buildings[1].opened !== 1) return 'la hoguera no se conservó';
+    if (normalizeRoomWorld(null).removedResources.length !== 0 || normalizeRoomWorld(null).buildings.length !== 0) return 'un mundo vacío no queda vacío';
+    if (ROOM_WORLD_REMOVED_MAX <= 0 || ROOM_WORLD_BUILDINGS_MAX <= 0) return 'límites del mundo de la sala inesperados';
+    // Misma clave con el mismo nombre y la misma contraseña; distinta con otra.
+    const h1 = 'a'.repeat(64);
+    if (roomWorldKey(' Sala A ', h1) !== roomWorldKey('Sala  A', h1)) return 'la clave no limpia el nombre de la sala';
+    if (roomWorldKey('Sala A', h1) === roomWorldKey('Sala A', 'b'.repeat(64))) return 'otra contraseña dio la misma clave';
+    if (roomWorldKey('Sala A', h1) === roomWorldKey('Sala B', h1)) return 'otro nombre dio la misma clave';
+    // Cliente: manda y aplica el mundo de la sala sin hacer eco, y el servidor
+    // le avisa de cuándo se guardó (y de su borrado).
+    const savedNotices = [];
+    const applied = [];
+    const sent = [];
+    const local = { removedResources: ['9,9'], buildings: [] };
+    let nc = null;
+    const netGame = {
+      getRoomWorld: () => local,
+      setRoomWorld: (raw, opts) => {
+        applied.push({ raw, remote: !!(opts && opts.remote), echo: nc ? nc.sendWorld(raw) : null });
+        local.removedResources = [...raw.removedResources];
+        local.buildings = raw.buildings.map((b) => ({ ...b }));
+      },
+    };
+    nc = new NetClient({ game: netGame, engine: {}, onSaved: (t) => savedNotices.push(t) });
+    nc._send = (obj) => { sent.push(obj); };
+    if (nc.sendWorld() !== false) return 'mandó el mundo sin conexión';
+    if (nc.deleteRoomSave() !== false) return 'borró el guardado sin sala';
+    nc.connected = true;
+    if (nc.sendWorld() !== false) return 'mandó el mundo sin sala';
+    nc.room = { id: 4, name: 'Sala A', maxPlayers: 4, players: 2, locked: false };
+    if (!nc.sendWorld({ removedResources: [' 1,2 ', 'mal'], buildings: [{ kind: 'door', tx: 3, ty: 4, opened: 1 }] })) return 'el cliente no mandó el mundo de la sala';
+    const wm = sent[sent.length - 1];
+    if (wm.t !== 'world' || wm.v !== PROTOCOL_VERSION) return `mensaje de mundo inesperado: ${wm.t} v${wm.v}`;
+    if (wm.world.removedResources[0] !== '1,2' || wm.world.buildings.length !== 1) return 'el mundo enviado no se limpió';
+    // Bienvenida: el mundo restaurado y la hora de su último guardado llegan al cliente.
+    let roomNotices = 0;
+    nc.onRoom = () => { roomNotices++; };
+    nc._onMessage({
+      t: 'welcome', v: 7, id: 7, seed: 1337, timeOfDay: 0.45, weather: 'rain',
+      room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: false, players: 2 },
+      mapPhysics: { colliders: [], joints: [] },
+      world: { removedResources: ['3,4'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 1 }] },
+      savedAt: 123456,
+    });
+    if (roomNotices !== 1) return 'la bienvenida no avisó de la sala';
+    if (nc.roomSavedAt !== 123456 || savedNotices[savedNotices.length - 1] !== 123456) return `la bienvenida no guardó la hora del guardado: ${nc.roomSavedAt}`;
+    if (applied.length !== 1 || !applied[0].remote || applied[0].echo !== false) return 'la bienvenida no aplicó el mundo como remoto sin eco';
+    if (local.removedResources[0] !== '3,4' || local.buildings.length !== 1 || local.buildings[0].kind !== 'campfire') return 'el juego no recibió el mundo restaurado';
+    if (!nc.world || nc.world.buildings.length !== 1) return 'el cliente no guardó el mundo de la sala';
+    // Un cambio en caliente se aplica; el eco idéntico no vuelve a tocar el juego.
+    nc._onMessage({ t: 'world', v: 7, world: { removedResources: ['3,4', '8,8'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 0 }] } });
+    if (applied.length !== 2 || !local.removedResources.includes('8,8')) return 'el cambio en caliente del mundo no se aplicó';
+    nc._onMessage({ t: 'world', v: 7, world: { removedResources: ['3,4', '8,8'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 0 }] } });
+    if (applied.length !== 2) return 'el eco del mundo volvió a tocar el juego';
+    // El servidor avisa de cada autoguardado y del borrado; salir limpia la hora.
+    nc._onMessage({ t: 'roomSaved', v: 7, savedAt: 987654 });
+    if (nc.roomSavedAt !== 987654 || savedNotices[savedNotices.length - 1] !== 987654) return 'el autoguardado no actualizó la hora del panel';
+    if (!nc.deleteRoomSave()) return 'el cliente no pidió borrar el guardado';
+    const del = sent[sent.length - 1];
+    if (del.t !== 'deleteSave' || del.v !== PROTOCOL_VERSION || del.room !== 4) return 'borrar el guardado no mandó la sala';
+    nc._onMessage({ t: 'roomSaved', v: 7, savedAt: 0 });
+    if (nc.roomSavedAt !== 0) return 'borrar el guardado no limpió la hora';
+    nc.leaveRoom();
+    if (nc.roomSavedAt !== 0 || nc.world !== null) return 'salir de la sala no limpió el mundo guardado';
+    // Crear y entrar mandan el mundo local para sembrar una sala nueva.
+    nc.createRoom({ roomName: 'Sala B' });
+    const cr = sent[sent.length - 1];
+    if (!cr.world || cr.world.buildings.length !== 1) return 'crear sala no mandó el mundo local';
+    nc.joinRoom(5, '');
+    const jr = sent[sent.length - 1];
+    if (!jr.world || jr.world.removedResources.length !== 2) return 'entrar en la sala no mandó el mundo local';
+    // Juego: getRoomWorld/setRoomWorld quitan, crean y actualizan sin avisar a los hooks.
+    const ecs = new ECS(64);
+    ecs.defineComponent('resource', { tx: ['i32', 0], ty: ['i32', 0] });
+    ecs.defineComponent('building', { kind: ['u8', 0], opened: ['u8', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    ecs.defineComponent('collider', { solid: ['u8', 0] });
+    const resId = ecs.create({ resource: { tx: 4, ty: 4 } });
+    const doorId = ecs.create({ building: { kind: 3, opened: 0 }, sprite: { frame: 0 }, collider: { solid: 1 } });
+    const keepId = ecs.create({ building: { kind: 5, opened: 0 }, sprite: { frame: 0 }, collider: { solid: 1 } });
+    let hookCalls = 0;
+    const g2 = {
+      data: { buildings: { campfire: {}, door: {}, storage: {} } },
+      ecs, atlas: { frameId: (name) => (name === 'door1' ? 2 : 1) },
+      removedResources: new Set(['9,9']),
+      occupancy: new Set(['4,4', '8,8', '10,10']),
+      buildings: new Map([
+        [doorId, { entityId: doorId, kind: 'door', tx: 8, ty: 8, opened: 0 }],
+        [keepId, { entityId: keepId, kind: 'storage', tx: 10, ty: 10, opened: 0 }],
+      ]),
+      chunkResources: new Map(),
+      hooks: { worldChange: () => { hookCalls++; } },
+      _applyingRoomWorld: false,
+      _removeResourceEntity: (id) => { g2.occupancy.delete('4,4'); g2.removedResources.add('4,4'); ecs.destroy(id); },
+      _removeBuilding: (id) => { const rec = g2.buildings.get(id); g2.occupancy.delete(`${rec.tx},${rec.ty}`); g2.buildings.delete(id); ecs.destroy(id); },
+      _createBuilding: (kind, tx, ty, opened) => {
+        const id = ecs.create({ building: { kind: 0, opened }, sprite: { frame: 0 }, collider: { solid: 1 } });
+        g2.buildings.set(id, { entityId: id, kind, tx, ty, opened: opened ? 1 : 0 });
+        g2.occupancy.add(`${tx},${ty}`);
+        return id;
+      },
+      _respawnChunkResources: () => {},
+    };
+    const before2 = SampleGame.prototype.getRoomWorld.call(g2);
+    if (before2.removedResources[0] !== '9,9' || before2.buildings.length !== 2) return 'getRoomWorld no devolvió el mundo local';
+    SampleGame.prototype.setRoomWorld.call(g2, {
+      removedResources: ['4,4', '7,7'],
+      buildings: [
+        { kind: 'door', tx: 8, ty: 8, opened: 1 },
+        { kind: 'campfire', tx: 12, ty: 12, opened: 0 },
+      ],
+    }, { remote: true });
+    if (hookCalls !== 0) return 'aplicar el mundo del servidor avisó al hook como si fuera local';
+    if (!g2.removedResources.has('7,7') || g2.removedResources.has('9,9')) return 'los recursos retirados no quedaron como los de la sala';
+    if (ecs.alive[resId]) return 'el recurso de una casilla retirada no desapareció';
+    if (g2.buildings.has(keepId)) return 'la edificación que la sala no tiene no se quitó';
+    const doorRec = g2.buildings.get(doorId);
+    if (!doorRec || doorRec.opened !== 1 || ecs.component('building').opened[doorId] !== 1) return 'la puerta de la sala no se abrió';
+    if (ecs.component('collider').solid[doorId] !== 0 || ecs.component('sprite').frame[doorId] !== 2) return 'la puerta abierta no cambió su collider y su frame';
+    const newB = [...g2.buildings.values()].find((r) => r.kind === 'campfire' && r.tx === 12);
+    if (!newB) return 'la edificación de la sala no se creó';
+    if (SampleGame.prototype.getRoomWorld.call(g2).removedResources.join('|') !== '4,4|7,7') return 'el mundo aplicado no se puede volver a leer';
     return true;
   });
 

@@ -13,6 +13,7 @@ import {
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers, cleanVoiceData,
 } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
+import { normalizeRoomWorld, roomWorldKey, ROOM_AUTOSAVE_MS } from './src/net/room-world.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8080;
@@ -55,18 +56,161 @@ function hashPassword(password) {
   return crypto.createHash('sha256').update(String(password ?? '')).digest('hex');
 }
 
+// Guardado en disco del mundo de cada sala: se identifica por el nombre y la
+// contraseña (su hash), se autoguarda cada minuto y al cerrarse la sala, y al
+// recrear una sala con el mismo nombre y la misma contraseña se restaura su
+// mundo en vez de empezar de cero. Un archivo por sala en ROOM_SAVE_DIR.
+const ROOM_SAVE_DIR = process.env.PROBON_SAVE_DIR || path.join(ROOT, 'saves');
+const roomSaves = new Map();
+
+function roomSaveFile(key) {
+  const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 32);
+  return path.join(ROOM_SAVE_DIR, `sala-${hash}.json`);
+}
+
+function roomWorldPayload(room) {
+  return normalizeRoomWorld({
+    removedResources: [...room.removedResources],
+    buildings: [...room.buildings.values()],
+  });
+}
+
+function normalizeSavedRoom(rec, name, passwordHash) {
+  const world = normalizeRoomWorld(rec);
+  const physics = normalizeMapPhysics(rec?.mapPhysics);
+  const timeOfDay = Number(rec?.timeOfDay);
+  const weatherKind = WEATHERS.includes(rec?.weather?.kind) ? rec.weather.kind : 'clear';
+  const weatherTimer = Number(rec?.weather?.timer);
+  const savedAt = Number(rec?.savedAt);
+  return {
+    name, passwordHash,
+    savedAt: Number.isFinite(savedAt) && savedAt > 0 ? savedAt : Date.now(),
+    timeOfDay: Number.isFinite(timeOfDay) ? Math.max(0, Math.min(1, timeOfDay)) : 0.34,
+    weather: { kind: weatherKind, timer: Number.isFinite(weatherTimer) ? Math.max(1, Math.min(140, weatherTimer)) : 50 },
+    removedResources: world.removedResources,
+    buildings: world.buildings,
+    mapPhysics: physics,
+  };
+}
+
+function loadRoomSaves() {
+  roomSaves.clear();
+  let files;
+  try { files = fs.readdirSync(ROOM_SAVE_DIR); } catch (err) {
+    if (err && err.code !== 'ENOENT') console.error(`[probon] no se pudo leer la carpeta de guardados: ${err.message}`);
+    return;
+  }
+  for (const file of files) {
+    if (!/^sala-[0-9a-f]+\.json$/.test(file)) continue;
+    try {
+      const full = path.join(ROOM_SAVE_DIR, file);
+      const rec = JSON.parse(fs.readFileSync(full, 'utf8'));
+      if (!rec || typeof rec !== 'object') continue;
+      const name = cleanRoomName(rec.name);
+      if (!name) continue;
+      const passwordHash = typeof rec.passwordHash === 'string' ? rec.passwordHash : '';
+      const key = roomWorldKey(name, passwordHash);
+      if (roomSaveFile(key) !== full) continue;
+      roomSaves.set(key, normalizeSavedRoom(rec, name, passwordHash));
+    } catch (err) {
+      console.error(`[probon] guardado de sala inválido (${file}): ${err.message}`);
+    }
+  }
+  if (roomSaves.size) console.log(`[probon] ${roomSaves.size} mundo(s) de sala cargados de disco`);
+}
+
+// Fusiona el mundo que manda un cliente con el de la sala: los recursos
+// retirados se acumulan (nada vuelve a crecer) y las edificaciones se
+// actualizan por casilla, sin perder las que ya tenía la sala. Si el mundo
+// cambia, se reparte a los clientes de la sala.
+function applyWorld(room, raw, { broadcast = true } = {}) {
+  const incoming = normalizeRoomWorld(raw);
+  for (const key of incoming.removedResources) room.removedResources.add(key);
+  for (const b of incoming.buildings) room.buildings.set(`${b.tx},${b.ty}`, b);
+  const payload = roomWorldPayload(room);
+  const json = JSON.stringify(payload);
+  if (json === room.worldJson) return false;
+  room.worldJson = json;
+  if (broadcast) {
+    for (const c of room.clients) {
+      if (!c.player) continue;
+      sendJson(c, { t: 'world', v: PROTOCOL, world: payload });
+    }
+  }
+  return true;
+}
+
+function saveRoomWorld(room) {
+  if (!room) return false;
+  const world = roomWorldPayload(room);
+  const rec = {
+    version: 1,
+    name: room.name,
+    passwordHash: room.passwordHash || '',
+    savedAt: Date.now(),
+    timeOfDay: Math.round(room.timeOfDay * 10000) / 10000,
+    weather: { kind: room.weather, timer: Math.round(room.weatherTimer * 1000) / 1000 },
+    removedResources: world.removedResources,
+    buildings: world.buildings,
+    mapPhysics: room.activePhysics,
+  };
+  try {
+    fs.mkdirSync(ROOM_SAVE_DIR, { recursive: true });
+    const file = roomSaveFile(room.worldKey);
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(rec));
+    fs.renameSync(`${file}.tmp`, file);
+  } catch (err) {
+    console.error(`[probon] no se pudo guardar el mundo de la sala ${room.id} «${room.name}»: ${err.message}`);
+    return false;
+  }
+  const saved = normalizeSavedRoom(rec, room.name, room.passwordHash || '');
+  roomSaves.set(room.worldKey, saved);
+  room.worldSavedAt = saved.savedAt;
+  for (const c of room.clients) {
+    if (!c.player) continue;
+    sendJson(c, { t: 'roomSaved', v: PROTOCOL, savedAt: room.worldSavedAt });
+  }
+  console.log(`[probon] sala ${room.id} «${room.name}»: mundo guardado en disco (${world.removedResources.length} recursos retirados, ${world.buildings.length} edificaciones)`);
+  return true;
+}
+
+function deleteRoomWorld(room) {
+  if (!room) return false;
+  roomSaves.delete(room.worldKey);
+  try { fs.unlinkSync(roomSaveFile(room.worldKey)); } catch (err) {
+    if (!err || err.code !== 'ENOENT') console.error(`[probon] no se pudo borrar el guardado de la sala ${room.id}: ${err.message}`);
+  }
+  room.worldSavedAt = 0;
+  for (const c of room.clients) {
+    if (!c.player) continue;
+    sendJson(c, { t: 'roomSaved', v: PROTOCOL, savedAt: 0 });
+  }
+  console.log(`[probon] sala ${room.id} «${room.name}»: guardado borrado`);
+  return true;
+}
+
 function createRoomState(name, maxPlayers, password) {
   const id = nextRoomId++;
-  const physics = normalizeMapPhysics(null);
+  const passwordHash = password ? hashPassword(password) : null;
+  const worldKey = roomWorldKey(name, passwordHash || '');
+  const stored = roomSaves.get(worldKey) || null;
+  const world = stored ? normalizeRoomWorld(stored) : normalizeRoomWorld(null);
+  const physics = stored ? normalizeMapPhysics(stored.mapPhysics) : normalizeMapPhysics(null);
   const room = {
     id, name, maxPlayers,
-    passwordHash: password ? hashPassword(password) : null,
+    passwordHash,
+    worldKey,
+    restored: !!stored,
     seed: SEED,
     start: { x: START.x, y: START.y },
     tick: 0,
-    timeOfDay: 0.34,
-    weather: 'clear',
-    weatherTimer: 50,
+    timeOfDay: stored ? stored.timeOfDay : 0.34,
+    weather: stored ? stored.weather.kind : 'clear',
+    weatherTimer: stored ? stored.weather.timer : 50,
+    removedResources: new Set(world.removedResources),
+    buildings: new Map(world.buildings.map((b) => [`${b.tx},${b.ty}`, b])),
+    worldJson: JSON.stringify(world),
+    worldSavedAt: stored ? stored.savedAt : 0,
     activePhysics: physics,
     activePhysicsJson: JSON.stringify(physics),
     mapSim: buildMapSim(physics),
@@ -189,6 +333,8 @@ function joinRoom(client, room, name, session) {
     timeOfDay: room.timeOfDay, weather: room.weather,
     room: { id: room.id, name: room.name, maxPlayers: room.maxPlayers, locked: !!room.passwordHash, players: room.clients.size },
     mapPhysics: room.activePhysics,
+    world: roomWorldPayload(room),
+    savedAt: room.worldSavedAt,
   });
   console.log(`[probon] jugador ${player.id} (${player.name}) entró en la sala ${room.id} «${room.name}» (${room.clients.size}/${room.maxPlayers})`);
 }
@@ -206,6 +352,9 @@ function leaveRoom(client) {
   if (!room) return;
   room.clients.delete(client);
   if (room.clients.size === 0) {
+    // Al cerrarse la sala se guarda su mundo en disco para restaurarlo cuando
+    // se vuelva a crear con el mismo nombre y la misma contraseña.
+    saveRoomWorld(room);
     rooms.delete(room.id);
     console.log(`[probon] sala ${room.id} «${room.name}» cerrada al quedar vacía`);
   } else {
@@ -311,8 +460,14 @@ function handleMessage(client, text) {
       return;
     }
     const room = createRoomState(roomName, cleanMaxPlayers(msg.maxPlayers), cleanRoomPassword(msg.password));
-    const incoming = normalizeMapPhysics(msg.mapPhysics);
-    if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: false });
+    // Si la sala se restauró de disco, su mundo guardado manda; si es nueva,
+    // el primer cliente siembra sus definiciones y su mundo.
+    if (!room.restored) {
+      const incoming = normalizeMapPhysics(msg.mapPhysics);
+      if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: false });
+      const incomingWorld = normalizeRoomWorld(msg.world);
+      if (incomingWorld.removedResources.length || incomingWorld.buildings.length) applyWorld(room, msg.world, { broadcast: false });
+    }
     joinRoom(client, room, msg.name, msg.session);
     broadcastRoomList();
     return;
@@ -351,6 +506,12 @@ function handleMessage(client, text) {
       const incoming = normalizeMapPhysics(msg.mapPhysics);
       if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: true });
     }
+    // El mundo de la sala (recursos retirados y edificaciones) también se
+    // siembra con el primer cliente que entra si aún no tiene ninguno.
+    if (!room.removedResources.size && !room.buildings.size) {
+      const incomingWorld = normalizeRoomWorld(msg.world);
+      if (incomingWorld.removedResources.length || incomingWorld.buildings.length) applyWorld(room, msg.world, { broadcast: true });
+    }
     joinRoom(client, room, msg.name, msg.session);
     broadcastRoomList();
     return;
@@ -364,6 +525,29 @@ function handleMessage(client, text) {
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
     applyPhysics(room, msg.definitions, { broadcast: true, except: client });
+    return;
+  }
+  if (msg.t === 'world' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    applyWorld(room, msg.world, { broadcast: true });
+    return;
+  }
+  if (msg.t === 'deleteSave' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    if (msg.room !== undefined && Number(msg.room) !== room.id) return;
+    deleteRoomWorld(room);
     return;
   }
   if (msg.t === 'chat' && client.player) {
@@ -686,6 +870,12 @@ const server = http.createServer((req, res) => {
     return;
   }
   if (pathname === '/ws') { res.writeHead(426, { 'Content-Type': 'text/plain' }); res.end('WebSocket upgrade required'); return; }
+  // Los guardados de sala no se sirven por HTTP: sólo los lee el servidor.
+  if (pathname === '/saves' || pathname.startsWith('/saves/')) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 · Probon');
+    return;
+  }
   if (pathname === '/') pathname = '/index.html';
   const candidate = path.normalize(path.join(ROOT, pathname));
   if (!candidate.startsWith(ROOT + path.sep) && candidate !== ROOT) {
@@ -790,6 +980,15 @@ setInterval(() => {
   }
 }, SNAPSHOT_MS);
 
+// Autoguardado del mundo de cada sala abierta cada minuto en disco; al
+// cerrarse la sala también se guarda (ver leaveRoom).
+setInterval(() => {
+  for (const room of rooms.values()) {
+    if (room.clients.size > 0) saveRoomWorld(room);
+  }
+}, ROOM_AUTOSAVE_MS);
+
+loadRoomSaves();
 server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[probon] servidor autoritativo en http://0.0.0.0:${PORT} (ws /ws, salas, seed ${SEED})`);
+  console.log(`[probon] servidor autoritativo en http://0.0.0.0:${PORT} (ws /ws, salas, seed ${SEED}; guardados en ${ROOM_SAVE_DIR})`);
 });

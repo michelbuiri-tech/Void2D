@@ -9,6 +9,7 @@ import { QuestManager } from '../core/quests.js';
 import { Rng, windAt, hash2 } from '../core/rng.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import { PROJECT_KEY, PROJECT_FORMAT } from '../studio/project-store.js';
+import { normalizeRoomWorld } from '../net/room-world.js';
 import {
   BUILDING_INDEX, BUILDING_ORDER, DEFAULT_QUESTS, RESOURCE_INFO,
   RESOURCE_KINDS, STARTING_HOTBAR, STARTING_INVENTORY, WEATHER_NAMES, createData,
@@ -102,6 +103,8 @@ export class SampleGame {
     this.spectateTargets = [];
     this.spectateIndex = -1;
     this.spectateTargetId = 0;
+    // Mientras se aplica el mundo de la sala no se reenvían los cambios.
+    this._applyingRoomWorld = false;
     this.colonistSerial = 0;
     this._hudDirty = true;
     this._tickEvents = [];
@@ -606,6 +609,7 @@ export class SampleGame {
       if (!this.homeEntityId) this.homeEntityId = id;
     }
     if (count) this._hudDirty = true;
+    this._worldChanged();
     return id;
   }
 
@@ -618,6 +622,7 @@ export class SampleGame {
     if (this.homeEntityId === id) this.homeEntityId = 0;
     this.ecs.destroy(id);
     this._hudDirty = true;
+    this._worldChanged();
   }
 
   _findFreeTileNear(tx, ty, rMin = 1, rMax = 8) {
@@ -681,11 +686,13 @@ export class SampleGame {
     this.chunkResources.delete(key);
   }
 
-  _spawnResourcesForChunk(chunk) {
+  _spawnResourcesForChunk(chunk, set = null) {
     const key = `${chunk.cx},${chunk.cy}`;
-    if (this.chunkResources.has(key)) return;
-    const set = new Set();
-    this.chunkResources.set(key, set);
+    if (!set) {
+      if (this.chunkResources.has(key)) return;
+      set = new Set();
+      this.chunkResources.set(key, set);
+    }
     const ox = chunk.cx * 32;
     const oy = chunk.cy * 32;
     for (let ly = 0; ly < 32; ly++) {
@@ -725,6 +732,20 @@ export class SampleGame {
     }
   }
 
+  // Vuelve a generar los recursos que falten en los chunks ya cargados, por
+  // ejemplo al restaurar el mundo de una sala con menos casillas retiradas.
+  _respawnChunkResources() {
+    for (const [key, set] of [...this.chunkResources]) {
+      const parts = key.split(',');
+      const cx = Number(parts[0]), cy = Number(parts[1]);
+      if (!Number.isFinite(cx) || !Number.isFinite(cy)) continue;
+      for (const id of [...set]) {
+        if (!this.ecs.alive[id] || !this.ecs.has(id, 'resource')) set.delete(id);
+      }
+      this._spawnResourcesForChunk({ cx, cy }, set);
+    }
+  }
+
   _removeResourceEntity(id) {
     if (!this.ecs.alive[id] || !this.ecs.has(id, 'resource')) return null;
     const r = this.ecs.component('resource');
@@ -741,6 +762,7 @@ export class SampleGame {
     const set = this.chunkResources.get(`${cx},${cy}`);
     if (set) set.delete(id);
     this.ecs.destroy(id);
+    this._worldChanged();
     return { itemId, amount, tx, ty, kindName };
   }
 
@@ -797,6 +819,100 @@ export class SampleGame {
       try { this.hooks.mapPhysicsChange?.(state); } catch (err) { /* un hook roto no rompe el juego */ }
     }
     return this.mapPhysics;
+  }
+
+  // Mundo de la sala: recursos retirados y edificaciones que se comparten con
+  // el servidor de la partida (él lo guarda en disco y lo reparte).
+  getRoomWorld() {
+    const buildings = [];
+    for (const rec of this.buildings.values()) {
+      buildings.push({ kind: rec.kind, tx: rec.tx, ty: rec.ty, opened: rec.opened ? 1 : 0 });
+    }
+    return { removedResources: [...this.removedResources], buildings };
+  }
+
+  // Avisa a los hooks cuando cambia el mundo de la sala (recursos retirados o
+  // edificaciones); el multijugador lo manda al servidor. Mientras se aplica
+  // el mundo recibido del servidor no se reenvía de vuelta para no hacer eco.
+  _worldChanged() {
+    if (this._applyingRoomWorld) return;
+    const hook = this.hooks && this.hooks.worldChange;
+    if (typeof hook !== 'function') return;
+    try { hook(this.getRoomWorld()); } catch (err) { /* un hook roto no rompe el juego */ }
+  }
+
+  // Mundo de la sala que llega del servidor (al entrar o en caliente): sus
+  // recursos retirados y sus edificaciones quedan como los de la sala. Si un
+  // cambio es local (sin options.remote) se avisa a los hooks.
+  setRoomWorld(raw, options = {}) {
+    const state = normalizeRoomWorld(raw);
+    const removed = new Set(state.removedResources);
+    const wanted = new Map();
+    for (const b of state.buildings) wanted.set(`${b.tx},${b.ty}`, b);
+    const rcomp = this.ecs ? this.ecs.component('resource') : null;
+    this._applyingRoomWorld = true;
+    try {
+      this.removedResources.clear();
+      for (const key of removed) this.removedResources.add(key);
+      // Recursos ya creados en casillas retiradas desaparecen.
+      if (rcomp) {
+        for (const id of this.ecs.query(['resource'])) {
+          if (!this.ecs.alive[id]) continue;
+          if (this.removedResources.has(`${rcomp.tx[id]},${rcomp.ty[id]}`)) this._removeResourceEntity(id);
+        }
+      }
+      // Edificaciones: quita las que la sala no tiene y crea o actualiza las suyas.
+      for (const [id, rec] of [...this.buildings]) {
+        if (!wanted.has(`${rec.tx},${rec.ty}`)) this._removeBuilding(id);
+      }
+      for (const b of wanted.values()) {
+        const key = `${b.tx},${b.ty}`;
+        let foundId = 0;
+        for (const [id, rec] of this.buildings) {
+          if (rec.tx === b.tx && rec.ty === b.ty) { foundId = id; break; }
+        }
+        if (!foundId) {
+          // Si un recurso local ocupa la casilla de una edificación de la sala,
+          // se retira para que la edificación pueda aparecer.
+          if (rcomp && this.occupancy.has(key)) {
+            for (const id of this.ecs.query(['resource'])) {
+              if (this.ecs.alive[id] && rcomp.tx[id] === b.tx && rcomp.ty[id] === b.ty) {
+                this._removeResourceEntity(id);
+                if (!removed.has(key)) this.removedResources.delete(key);
+                break;
+              }
+            }
+          }
+          this._createBuilding(b.kind, b.tx, b.ty, b.opened, false);
+          continue;
+        }
+        const rec = this.buildings.get(foundId);
+        if (rec.kind !== b.kind) {
+          // La sala cambió el tipo de edificación en esa casilla.
+          this._removeBuilding(foundId);
+          this._createBuilding(b.kind, b.tx, b.ty, b.opened, false);
+          continue;
+        }
+        if (rec.opened !== b.opened) {
+          rec.opened = b.opened;
+          const bc = this.ecs.component('building');
+          if (bc && this.ecs.alive[foundId]) bc.opened[foundId] = b.opened;
+          if (rec.kind === 'door') {
+            this.ecs.set(foundId, 'collider', { solid: b.opened ? 0 : 1 });
+            if (this.atlas && typeof this.atlas.frameId === 'function') {
+              this.ecs.set(foundId, 'sprite', { frame: this.atlas.frameId(b.opened ? 'door1' : 'door0') });
+            }
+          }
+        }
+      }
+      // Vuelve a generar lo que falte en los chunks ya cargados.
+      this._respawnChunkResources();
+      this._hudDirty = true;
+    } finally {
+      this._applyingRoomWorld = false;
+    }
+    if (!options || options.remote !== true) this._worldChanged();
+    return this.getRoomWorld();
   }
 
   _systemMapPhysics(engine, dt) {
@@ -1080,6 +1196,7 @@ export class SampleGame {
     this.ecs.set(id, 'sprite', { frame: this.atlas.frameId(rec.opened ? 'door1' : 'door0') });
     this._sfx('door', rec.tx, rec.ty);
     this._toast(rec.opened ? 'Puerta abierta.' : 'Puerta cerrada.');
+    this._worldChanged();
   }
 
   _sleep() {

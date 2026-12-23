@@ -915,6 +915,19 @@ function renderRoomList() {
   }
 }
 
+// Texto de cuándo se guardó en disco el mundo de la sala (hora local).
+function roomSavedText(ts) {
+  if (!(Number(ts) > 0)) return 'Sin guardado todavía.';
+  const d = new Date(Number(ts));
+  try {
+    const day = d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit' });
+    const time = d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+    return `Guardado: ${day} · ${time}`;
+  } catch (err) {
+    return `Guardado: ${d.toLocaleString()}`;
+  }
+}
+
 // La sala actual, la lista de salas o la reconexión según el estado del
 // cliente; los botones se apagan cuando no se pueden usar.
 function syncRoomUi() {
@@ -938,11 +951,14 @@ function syncRoomUi() {
     const count = listed ? listed.players : (net.room.players || 0);
     info.textContent = `Sala «${net.room.name}» · ${count}/${net.room.maxPlayers} jugadores${net.room.locked ? ' · con contraseña' : ''}`;
   }
+  const saved = $('netRoomSaved');
+  if (saved) saved.textContent = roomSavedText(net.roomSavedAt);
   const setDisabled = (id, disabled) => { const b = $(id); if (b) b.disabled = disabled; };
   setDisabled('netConnect', net.connected || reconnecting);
   setDisabled('netClose', !net.connected && !reconnecting);
   setDisabled('netCancelReconnect', !reconnecting);
   setDisabled('netLeaveRoom', !net.room || reconnecting);
+  setDisabled('netDeleteSave', !net.room || reconnecting || !(net.roomSavedAt > 0));
   const noLobby = !net.connected || !!net.room || reconnecting;
   setDisabled('netCreateRoom', noLobby);
   setDisabled('netRooms', noLobby);
@@ -985,6 +1001,7 @@ function buildMultiplayer() {
       onRooms: () => { syncRoomUi(); },
       onRoom: () => { syncRoomUi(); },
       onReconnect: () => { syncRoomUi(); },
+      onSaved: () => { syncRoomUi(); },
       onLog: (m) => { toast(m); },
       onChat: () => { if (chatOpen) renderChatHistory(); },
       onVoice: () => { if (activeModal?.id === 'multiplayerPanel') syncVoiceUi(); },
@@ -1001,7 +1018,7 @@ function buildMultiplayer() {
   }
   const defaultUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   body.innerHTML = `
-    <p class="muted">Servidor autoritativo de Probon con varias partidas a la vez: cada sala tiene nombre, jugadores máximos y contraseña opcional, y mantiene su propio mundo, tiempo, clima y definiciones activas de colliders y joints. Elige una sala de la lista o crea una nueva; al salir se libera el puesto y la sala se cierra cuando queda vacía.</p>
+    <p class="muted">Servidor autoritativo de Probon con varias partidas a la vez: cada sala tiene nombre, jugadores máximos y contraseña opcional, y mantiene su propio mundo, tiempo, clima y definiciones activas de colliders y joints. El servidor guarda en disco el mundo de cada sala (tiempo, clima, recursos retirados, edificaciones y definiciones activas) cada minuto y al cerrarse; al volver a crear una sala con el mismo nombre y contraseña se restaura su mundo en vez de empezar de cero. Elige una sala de la lista o crea una nueva; al salir se libera el puesto y la sala se cierra cuando queda vacía.</p>
     <div class="tool-row">
       <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
       <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
@@ -1038,6 +1055,11 @@ function buildMultiplayer() {
       <div id="netRoomInfo" class="net-room-info">—</div>
       <div class="tool-row">
         <button type="button" class="btn ghost small" id="netLeaveRoom" data-focusable>Salir de la sala</button>
+      </div>
+      <div class="net-section-title">Guardado de la sala</div>
+      <div id="netRoomSaved" class="net-room-info">Sin guardado todavía.</div>
+      <div class="tool-row">
+        <button type="button" class="btn ghost small" id="netDeleteSave" data-focusable>Borrar guardado</button>
       </div>
       <div class="net-section-title">Jugadores remotos</div>
       <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
@@ -1077,6 +1099,12 @@ function buildMultiplayer() {
     audio.ui('click');
   });
   $('netLeaveRoom')?.addEventListener('click', () => { net.leaveRoom(); audio.ui('click'); });
+  $('netDeleteSave')?.addEventListener('click', () => {
+    if (!net) return;
+    if (!net.room) { toast('Entra en una sala para borrar su guardado.'); return; }
+    if (!net.deleteRoomSave()) { toast('No se pudo borrar el guardado de la sala.'); return; }
+    audio.ui('click');
+  });
   $('netRoomList')?.addEventListener('click', (e) => {
     const row = e.target.closest('button[data-room]');
     if (!row) return;
@@ -1431,6 +1459,11 @@ async function boot() {
     // manda al servidor para aplicarlos en caliente en todos los clientes.
     mapPhysicsChange: (state) => {
       if (net && net.connected) net.sendMapPhysics(state);
+    },
+    // Cambios locales de recursos retirados y edificaciones: el multijugador
+    // manda el mundo de la sala al servidor para guardarlo y compartirlo.
+    worldChange: (world) => {
+      if (net && net.connected) net.sendWorld(world);
     },
   };
   game = new SampleGame({ audio, hooks });
