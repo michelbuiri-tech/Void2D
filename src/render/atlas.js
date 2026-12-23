@@ -823,21 +823,23 @@ export function createAtlas() {
   const normalCanvas = buildNormalAtlas(canvas, 512);
   const lightCanvas = buildLightTexture();
 
+  // Nombres de frames por tile precalculados: frameForTile no crea arrays.
+  const TILE_FRAMES = [
+    ['tile_deep0', 'tile_deep1', 'tile_deep2', 'tile_deep3'],
+    ['tile_water0', 'tile_water1', 'tile_water2', 'tile_water3'],
+    ['tile_sand0', 'tile_sand1'],
+    ['tile_grass0', 'tile_grass1', 'tile_grass2', 'tile_grass3'],
+    ['tile_forest0', 'tile_forest1', 'tile_forest2', 'tile_forest3'],
+    ['tile_stone0', 'tile_stone1', 'tile_stone2'],
+    ['tile_snow0', 'tile_snow1'],
+    ['tile_path0', 'tile_path1'],
+    ['tile_wood0', 'tile_wood1'],
+    ['tile_flagstone0', 'tile_flagstone1'],
+    ['tile_wall0'],
+    ['tile_deep0'],
+  ];
   function tileFrameNames(tileId) {
-    switch (tileId) {
-      case 0: return ['tile_deep0', 'tile_deep1', 'tile_deep2', 'tile_deep3'];
-      case 1: return ['tile_water0', 'tile_water1', 'tile_water2', 'tile_water3'];
-      case 2: return ['tile_sand0', 'tile_sand1'];
-      case 3: return ['tile_grass0', 'tile_grass1', 'tile_grass2', 'tile_grass3'];
-      case 4: return ['tile_forest0', 'tile_forest1', 'tile_forest2', 'tile_forest3'];
-      case 5: return ['tile_stone0', 'tile_stone1', 'tile_stone2'];
-      case 6: return ['tile_snow0', 'tile_snow1'];
-      case 7: return ['tile_path0', 'tile_path1'];
-      case 8: return ['tile_wood0', 'tile_wood1'];
-      case 9: return ['tile_flagstone0', 'tile_flagstone1'];
-      case 10: return ['tile_wall0'];
-      default: return ['tile_deep0'];
-    }
+    return TILE_FRAMES[tileId] || TILE_FRAMES[11];
   }
 
   function frameForTile(tileId, tx, ty, time) {

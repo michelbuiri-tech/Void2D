@@ -10,6 +10,10 @@ export const TILE_PX = 32;
 const MAX_QUADS = 24000;
 const STRIDE = 19;
 const MAX_LIGHTS = 8;
+const DEFAULT_COLOR = [1, 1, 1, 1];
+const DEFAULT_FX = [0, 0, 0, 0];
+// Orden de dibujo de sprites: capa, luego Y-sort y por último id.
+function spriteSortCmp(a, b) { return (a.layer - b.layer) || (a.sort - b.sort) || (a.id - b.id); }
 
 const WORLD_VERT = `#version 300 es
 precision highp float;
@@ -632,59 +636,73 @@ export class Renderer {
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
   }
 
-  _pushQuad(frame, wx, wy, opts = {}) {
+  // Camino caliente sin asignaciones: escribe un quad (4 vértices) con el giro
+  // ya resuelto (c, s); no crea objetos, cierres ni arrays por sprite.
+  _quadCS(frame, wx, wy, scale, offX, offY, c, s, r, g, b, a, fx0, fx1, fx2, fx3, m0, m1, m2) {
     if (this.quadCount >= MAX_QUADS) return;
-    const zoom = this.camera.zoom * (opts.scale ?? 1);
     const cam = this.camera;
-    const anchorScreen = {
-      x: (wx - cam.x) * TILE_PX * cam.zoom + this.cssWidth / 2 + (cam.shakeX || 0) + (opts.offsetX || 0),
-      y: (wy - cam.y) * TILE_PX * cam.zoom + this.cssHeight / 2 + (cam.shakeY || 0) + (opts.offsetY || 0),
-    };
-    const x0 = -frame.ax * zoom;
-    const x1 = (frame.w - frame.ax) * zoom;
-    const y0 = -frame.ay * zoom;
-    const y1 = (frame.h - frame.ay) * zoom;
-    const rot = opts.rotation || 0;
-    const c = Math.cos(rot), s = Math.sin(rot);
-    const rx = (x, y) => x * c - y * s;
-    const ry = (x, y) => x * s + y * c;
-    const color = opts.color || [1, 1, 1, 1];
-    const fx = opts.fx || [0, 0, 0, 0];
-    const meta = opts.meta || [0, frame.h * zoom, 0];
-    const aw = this.atlas.width;
-    const ah = this.atlas.height;
+    const zoom = cam.zoom * scale;
+    const ax = (wx - cam.x) * TILE_PX * cam.zoom + this.cssWidth / 2 + (cam.shakeX || 0) + offX;
+    const ay = (wy - cam.y) * TILE_PX * cam.zoom + this.cssHeight / 2 + (cam.shakeY || 0) + offY;
+    const x0 = -frame.ax * zoom, x1 = (frame.w - frame.ax) * zoom;
+    const y0 = -frame.ay * zoom, y1 = (frame.h - frame.ay) * zoom;
+    const aw = this.atlas.width, ah = this.atlas.height;
     const u0 = frame.x / aw, u1 = (frame.x + frame.w) / aw;
     const v0 = frame.y / ah, v1 = (frame.y + frame.h) / ah;
     const pWx = wx * TILE_PX, pWy = wy * TILE_PX;
-    const base = this.quadCount * 4 * STRIDE;
     const verts = this.vertices;
-    const write = (idx, lx, ly, u, v) => {
-      const o = base + idx * STRIDE;
-      verts[o] = anchorScreen.x;
-      verts[o + 1] = anchorScreen.y;
+    let o = this.quadCount * 4 * STRIDE;
+    for (let i = 0; i < 4; i++) {
+      let lx, ly, u, v;
+      if (i === 0) { lx = x0 * c - y0 * s; ly = x0 * s + y0 * c; u = u0; v = v0; }
+      else if (i === 1) { lx = x1 * c - y0 * s; ly = x1 * s + y0 * c; u = u1; v = v0; }
+      else if (i === 2) { lx = x0 * c - y1 * s; ly = x0 * s + y1 * c; u = u0; v = v1; }
+      else { lx = x1 * c - y1 * s; ly = x1 * s + y1 * c; u = u1; v = v1; }
+      verts[o] = ax;
+      verts[o + 1] = ay;
       verts[o + 2] = lx;
       verts[o + 3] = ly;
       verts[o + 4] = u;
       verts[o + 5] = v;
-      verts[o + 6] = color[0];
-      verts[o + 7] = color[1];
-      verts[o + 8] = color[2];
-      verts[o + 9] = color[3];
-      verts[o + 10] = fx[0];
-      verts[o + 11] = fx[1];
-      verts[o + 12] = fx[2];
-      verts[o + 13] = fx[3];
+      verts[o + 6] = r;
+      verts[o + 7] = g;
+      verts[o + 8] = b;
+      verts[o + 9] = a;
+      verts[o + 10] = fx0;
+      verts[o + 11] = fx1;
+      verts[o + 12] = fx2;
+      verts[o + 13] = fx3;
       verts[o + 14] = pWx;
       verts[o + 15] = pWy;
-      verts[o + 16] = meta[0];
-      verts[o + 17] = meta[1];
-      verts[o + 18] = meta[2];
-    };
-    write(0, rx(x0, y0), ry(x0, y0), u0, v0);
-    write(1, rx(x1, y0), ry(x1, y0), u1, v0);
-    write(2, rx(x0, y1), ry(x0, y1), u0, v1);
-    write(3, rx(x1, y1), ry(x1, y1), u1, v1);
+      verts[o + 16] = m0;
+      verts[o + 17] = m1;
+      verts[o + 18] = m2;
+      o += STRIDE;
+    }
     this.quadCount++;
+  }
+
+  // Quad con giro en radianes (si es 0 no gasta trigonometría).
+  _quad(frame, wx, wy, scale, offX, offY, rotation, r, g, b, a, fx0, fx1, fx2, fx3, m0, m1, m2) {
+    if (rotation) {
+      this._quadCS(frame, wx, wy, scale, offX, offY, Math.cos(rotation), Math.sin(rotation), r, g, b, a, fx0, fx1, fx2, fx3, m0, m1, m2);
+    } else {
+      this._quadCS(frame, wx, wy, scale, offX, offY, 1, 0, r, g, b, a, fx0, fx1, fx2, fx3, m0, m1, m2);
+    }
+  }
+
+  // Compatibilidad: opciones con valores por defecto sin crear arrays.
+  _pushQuad(frame, wx, wy, opts = {}) {
+    const scale = opts.scale ?? 1;
+    const color = opts.color || DEFAULT_COLOR;
+    const fx = opts.fx || DEFAULT_FX;
+    const meta = opts.meta || null;
+    this._quad(
+      frame, wx, wy, scale, opts.offsetX || 0, opts.offsetY || 0, opts.rotation || 0,
+      color[0], color[1], color[2], color[3],
+      fx[0], fx[1], fx[2], fx[3],
+      meta ? meta[0] : 0, meta ? meta[1] : frame.h * this.camera.zoom * scale, meta ? meta[2] : 0
+    );
   }
 
   drawTiles(world, time) {
@@ -702,7 +720,9 @@ export class Renderer {
     const gx0 = minTx - 1, gy0 = minTy - 1;
     const cols = (maxTx - minTx) + 3;
     const rows = (maxTy - minTy) + 3;
-    const grid = new Int16Array(cols * rows);
+    const need = cols * rows;
+    if (!this.tileGrid || this.tileGrid.length < need) this.tileGrid = new Int16Array(Math.max(need, 1024));
+    const grid = this.tileGrid;
     for (let gy = 0; gy < rows; gy++) {
       const ty = gy0 + gy;
       for (let gx = 0; gx < cols; gx++) {
@@ -736,12 +756,7 @@ export class Renderer {
           frameName = this.atlas.frameForTile(tile, tx, ty, time);
         }
         const frame = this.atlas.frame(frameName);
-        this._pushQuad(frame, tx, ty, {
-          scale: 1,
-          color: [1, 1, 1, 1],
-          fx: [0, 0, 0, 0],
-          meta: [0, frame.h * zoom, 0],
-        });
+        this._quad(frame, tx, ty, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, frame.h * zoom, 0);
         this.visibleTileCount++;
       }
     }
@@ -753,7 +768,8 @@ export class Renderer {
     const s = ecs.component('sprite');
     const cam = this.camera;
     const zoom = cam.zoom;
-    const list = [];
+    const list = this.spriteList || (this.spriteList = []);
+    let n = 0;
     const marginTiles = 3;
     const halfW = this.cssWidth / 2 / (TILE_PX * zoom) + marginTiles;
     const halfH = this.cssHeight / 2 / (TILE_PX * zoom) + marginTiles;
@@ -764,14 +780,16 @@ export class Renderer {
       const wx = t.x[id] / FP;
       const wy = t.y[id] / FP;
       if (Math.abs(wx - cam.x) > halfW || Math.abs(wy - cam.y) > halfH) continue;
-      list.push({
-        id,
-        layer: s.layer[id],
-        sort: wy * FP + s.sort[id],
-        y: t.y[id],
-      });
+      let e = list[n];
+      if (!e) { e = list[n] = { id: 0, layer: 0, sort: 0, y: 0 }; }
+      e.id = id;
+      e.layer = s.layer[id];
+      e.sort = wy * FP + s.sort[id];
+      e.y = t.y[id];
+      n++;
     }
-    list.sort((a, b) => (a.layer - b.layer) || (a.sort - b.sort) || (a.id - b.id));
+    list.length = n;
+    list.sort(spriteSortCmp);
 
     // primera pasada: sombras de contacto (siempre bajo las entidades)
     for (let i = 0; i < list.length; i++) {
@@ -781,52 +799,38 @@ export class Renderer {
       const wx = t.x[id] / FP;
       const wy = t.y[id] / FP;
       const frame = this.atlas.frame('shadow');
-      this._pushQuad(frame, wx, wy, {
-        scale: sh / 100,
-        color: [1, 1, 1, 1],
-        fx: [0, 0, 0, 0],
-        meta: [1, frame.h * zoom, 0],
-      });
+      this._quad(frame, wx, wy, sh / 100, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, frame.h * zoom, 0);
     }
 
-    // segunda pasada: sprites con Y-sort
+    // segunda pasada: sprites con Y-sort (sin arrays ni cierres por sprite)
     for (let i = 0; i < list.length; i++) {
       const id = list[i].id;
       const frame = this.atlas.frameById(s.frame[id]);
       const wx = t.x[id] / FP;
       const wy = t.y[id] / FP;
-      const rot = (t.rot[id] / 4096) * Math.PI * 2;
+      const turn = t.rot[id] | 0;
+      let c = 1, s2 = 0;
+      if (turn) { c = cosTurn(turn) / FP; s2 = sinTurn(turn) / FP; }
       const tint = s.tint[id] >>> 0;
       const r = ((tint >>> 24) & 255) / 255;
       const g = ((tint >>> 16) & 255) / 255;
       const b = ((tint >>> 8) & 255) / 255;
       const a = ((tint & 255) / 255) * (s.alpha[id] / 255);
-      const fx = [
-        s.flash[id] / 255,
-        s.dissolve[id] / 255,
-        (s.sway[id] / 255) * 4.8 * zoom,
-        s.squash[id] / 255,
-      ];
-      const meta = [s.unlit[id] ? 1 : 0, frame.h * zoom, s.glow[id] / 255];
+      const fx0 = s.flash[id] / 255;
+      const fx1 = s.dissolve[id] / 255;
+      const fx2 = (s.sway[id] / 255) * 4.8 * zoom;
+      const fx3 = s.squash[id] / 255;
+      const m0 = s.unlit[id] ? 1 : 0;
+      const m1 = frame.h * zoom;
+      const m2 = s.glow[id] / 255;
       if (s.outline[id] > 0) {
         const width = 2 * zoom;
-        for (const [ox, oy] of [[-width, 0], [width, 0], [0, -width], [0, width]]) {
-          this._pushQuad(frame, wx, wy, {
-            offsetX: ox,
-            offsetY: oy,
-            rotation: rot,
-            color: [0.025, 0.04, 0.035, 0.9],
-            fx: [0, 0, 0, 0],
-            meta: [1, frame.h * zoom, 0],
-          });
-        }
+        this._quadCS(frame, wx, wy, 1, -width, 0, c, s2, 0.025, 0.04, 0.035, 0.9, 0, 0, 0, 0, 1, m1, 0);
+        this._quadCS(frame, wx, wy, 1, width, 0, c, s2, 0.025, 0.04, 0.035, 0.9, 0, 0, 0, 0, 1, m1, 0);
+        this._quadCS(frame, wx, wy, 1, 0, -width, c, s2, 0.025, 0.04, 0.035, 0.9, 0, 0, 0, 0, 1, m1, 0);
+        this._quadCS(frame, wx, wy, 1, 0, width, c, s2, 0.025, 0.04, 0.035, 0.9, 0, 0, 0, 0, 1, m1, 0);
       }
-      this._pushQuad(frame, wx, wy, {
-        rotation: rot,
-        color: [r, g, b, a],
-        fx,
-        meta,
-      });
+      this._quadCS(frame, wx, wy, 1, 0, 0, c, s2, r, g, b, a, fx0, fx1, fx2, fx3, m0, m1, m2);
       this.visibleSpriteCount++;
     }
   }
@@ -841,14 +845,14 @@ export class Renderer {
       if (p.life <= 0) continue;
       const frame = this.atlas.frame(typeof p.frame === 'string' ? p.frame : this.atlas.frameById(p.frame).name);
       const t = p.life / p.maxLife;
-      const color = p.color || [1, 1, 1, 1];
-      this._pushQuad(frame, p.x, p.y, {
-        scale: (p.size || 16) / Math.max(frame.w, frame.h) * 1.0,
-        rotation: p.rotation || 0,
-        color: [color[0], color[1], color[2], color[3] * Math.min(1, t * 1.8) * (p.alpha ?? 1)],
-        fx: [0, 0, 0, 0],
-        meta: [1, frame.h * zoom, p.glow ?? 1],
-      });
+      const color = p.color || DEFAULT_COLOR;
+      const a = color[3] * Math.min(1, t * 1.8) * (p.alpha ?? 1);
+      this._quad(
+        frame, p.x, p.y, (p.size || 16) / Math.max(frame.w, frame.h), 0, 0, p.rotation || 0,
+        color[0], color[1], color[2], a,
+        0, 0, 0, 0,
+        1, frame.h * zoom, p.glow ?? 1
+      );
     }
   }
 

@@ -15,6 +15,9 @@ export class ECS {
     this.queries = new Map();
     this.version = 1;
     this.aliveCount = 0;
+    // Registro de entidades tocadas: las queries se actualizan de forma
+    // incremental (sólo lo que cambió) en vez de recorrer todas las entidades.
+    this.changeLog = [];
   }
 
   defineComponent(name, fields) {
@@ -64,8 +67,18 @@ export class ECS {
     return this.components.has(name);
   }
 
-  _touch() {
+  _touch(id = 0) {
     this.version++;
+    this.changeLog.push(id);
+    if (this.changeLog.length > 16384) this._trimLog();
+  }
+
+  _trimLog() {
+    let min = Infinity;
+    for (const e of this.queries.values()) if (e.log < min) min = e.log;
+    if (!Number.isFinite(min) || min <= 0) return;
+    this.changeLog.splice(0, min);
+    for (const e of this.queries.values()) e.log -= min;
   }
 
   create(data = {}) {
@@ -77,7 +90,7 @@ export class ECS {
     for (const [name, componentData] of Object.entries(data)) {
       if (componentData !== undefined) this._apply(id, name, componentData);
     }
-    this._touch();
+    this._touch(id);
     return id;
   }
 
@@ -99,7 +112,7 @@ export class ECS {
   add(id, name, data) {
     if (!this.alive[id]) return false;
     this._apply(id, name, data);
-    this._touch();
+    this._touch(id);
     return true;
   }
 
@@ -108,14 +121,14 @@ export class ECS {
     const comp = this.component(name);
     this.masks[id] &= ~comp.bit;
     for (const spec of comp.specs) comp.arrays[spec.field][id] = spec.value;
-    this._touch();
+    this._touch(id);
     return true;
   }
 
   set(id, name, data) {
     if (!this.alive[id]) return false;
     this._apply(id, name, data);
-    this._touch();
+    this._touch(id);
     return true;
   }
 
@@ -140,7 +153,7 @@ export class ECS {
     }
     this.free[this.freeCount++] = id;
     this.aliveCount--;
-    this._touch();
+    this._touch(id);
     return true;
   }
 
@@ -153,7 +166,7 @@ export class ECS {
     for (const comp of this.components.values()) {
       for (const spec of comp.specs) comp.arrays[spec.field].fill(spec.value);
     }
-    this._touch();
+    this._touch(-1);
   }
 
   _maskFor(names) {
@@ -162,23 +175,59 @@ export class ECS {
     return mask >>> 0;
   }
 
+  _scanQuery(entry, mask) {
+    const buf = entry.buf;
+    const pos = entry.pos;
+    let n = 0;
+    for (let id = 1; id <= this.maxEntities; id++) {
+      if (this.alive[id] && (this.masks[id] & mask) === mask) {
+        buf[n] = id;
+        pos[id] = ++n;
+      } else {
+        pos[id] = 0;
+      }
+    }
+    entry.count = n;
+  }
+
   query(names) {
     const mask = this._maskFor(names);
     let entry = this.queries.get(mask);
     if (entry && entry.version === this.version) return entry.ids;
-    const out = this.aliveCount === 0 ? new Int32Array(0) : new Int32Array(this.aliveCount);
-    let n = 0;
-    for (let id = 1; id <= this.maxEntities; id++) {
-      if (this.alive[id] && (this.masks[id] & mask) === mask) out[n++] = id;
-    }
-    const ids = out.subarray(0, n);
     if (!entry) {
-      entry = { version: 0, ids: null };
+      const buf = new Int32Array(Math.max(1, this.maxEntities));
+      const pos = new Int32Array(this.maxEntities + 1);
+      entry = { version: 0, ids: buf.subarray(0, 0), buf, pos, count: 0, log: this.changeLog.length };
+      this._scanQuery(entry, mask);
+      entry.version = this.version;
+      entry.log = this.changeLog.length;
+      entry.ids = entry.buf.subarray(0, entry.count);
       this.queries.set(mask, entry);
+      return entry.ids;
     }
+    let rescan = false;
+    for (let i = entry.log; i < this.changeLog.length; i++) {
+      const id = this.changeLog[i];
+      if (id === -1) { rescan = true; break; }
+      const want = this.alive[id] && (this.masks[id] & mask) === mask;
+      const idx = entry.pos[id];
+      if (want && !idx) {
+        entry.pos[id] = ++entry.count;
+        entry.buf[entry.count - 1] = id;
+      } else if (!want && idx) {
+        const at = idx - 1;
+        const last = entry.buf[entry.count - 1];
+        entry.buf[at] = last;
+        entry.pos[last] = idx;
+        entry.pos[id] = 0;
+        entry.count--;
+      }
+    }
+    if (rescan) this._scanQuery(entry, mask);
+    entry.log = this.changeLog.length;
     entry.version = this.version;
-    entry.ids = ids;
-    return ids;
+    entry.ids = entry.buf.subarray(0, entry.count);
+    return entry.ids;
   }
 
   queryArray(names) {

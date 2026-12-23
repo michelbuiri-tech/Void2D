@@ -1281,7 +1281,9 @@ export class SampleGame {
     if (!ids.length) return;
     const col = this.ecs.component('colonist');
     const actor = this.ecs.component('actor');
-    const sorted = Array.from(ids);
+    const sorted = this._colonistOrder || (this._colonistOrder = []);
+    sorted.length = ids.length;
+    for (let i = 0; i < ids.length; i++) sorted[i] = ids[i];
     sorted.sort((a, b) => (col.priority[b] - col.priority[a]) || (a - b));
     for (const id of sorted) {
       if (!this.ecs.alive[id]) continue;
