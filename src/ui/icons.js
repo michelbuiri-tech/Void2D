@@ -36,6 +36,7 @@ const ICONS = {
   check: '<path d="m5 12.5 4.5 4.5L19 7"/>',
   trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9L17.5 7M10 10.5v6M14 10.5v6"/>',
   x: '<path d="m6 6 12 12M18 6 6 18"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
   arrowLeft: '<path d="M20 12H4M10 6l-6 6 6 6"/>',
   arrowRight: '<path d="M4 12h16M14 6l6 6-6 6"/>',
   square: '<rect x="6" y="6" width="12" height="12" rx="1.5"/>',

@@ -26,6 +26,7 @@ export class HomeHub {
     this.onSave = options.onSave || (() => {});
     this.onSettings = options.onSettings || (() => {});
     this.onMultiplayer = options.onMultiplayer || (() => {});
+    this.onProjects = options.onProjects || (() => {});
     this.root = null;
     this.openState = false;
     if (typeof document !== 'undefined') this._build();
@@ -52,6 +53,7 @@ export class HomeHub {
           ${HUB_TILES.map((t) => `<button type="button" class="hub-tile" data-hub="${t.id}" data-focusable aria-label="${t.title}: ${t.hint}"><span class="hub-tile-icon" aria-hidden="true">${icon(t.icon)}</span><span class="hub-tile-copy"><b>${t.title}</b><small>${t.hint}</small></span></button>`).join('')}
         </div>
         <footer class="hub-foot">
+          <button type="button" class="hub-mini" id="hubProjects" data-focusable aria-label="Proyectos"><span aria-hidden="true">${icon('folder')}</span><b>Proyectos</b></button>
           <button type="button" class="hub-mini" id="hubSave" data-focusable aria-label="Guardar"><span aria-hidden="true">${icon('save')}</span><b>Guardar</b></button>
           <button type="button" class="hub-mini" id="hubSettings" data-focusable aria-label="Ajustes"><span aria-hidden="true">${icon('settings')}</span><b>Ajustes</b></button>
           <button type="button" class="hub-mini" id="hubMultiplayer" data-focusable aria-label="Amigos"><span aria-hidden="true">${icon('globe')}</span><b>Amigos</b></button>
@@ -62,6 +64,7 @@ export class HomeHub {
     this.root = root;
     const tap = (sel, fn) => root.querySelector(sel)?.addEventListener('click', fn);
     tap('#hubPlay', () => this.onPlay());
+    tap('#hubProjects', () => this.onProjects());
     tap('#hubSave', () => this.onSave());
     tap('#hubSettings', () => this.onSettings());
     tap('#hubMultiplayer', () => this.onMultiplayer());

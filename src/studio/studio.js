@@ -1,11 +1,12 @@
 // Probon Studio: espacio de trabajo visual estilo Godot/Unity con grafo de
 // nodos, viewport vivo, copiloto de IA, galería pixel, optimizador y errores.
-import { NodeGraph } from './node-graph.js';
+import { NodeGraph, createDefaultGraph } from './node-graph.js';
 import { PixelGallery } from './pixel-gallery.js';
 import { ProbonAI } from './probon-ai.js';
 import { ProjectStore } from './project-store.js';
+import { ProjectLibrary } from './project-library.js';
 import { runTests } from '../tests/tests.js';
-import { normalizeAutotileRules } from '../core/autotile.js';
+import { defaultAutotileRules, normalizeAutotileRules } from '../core/autotile.js';
 import { defaultWangRules, normalizeWangRules } from '../core/wang.js';
 import { isForcedLandscape } from '../ui/orientation.js';
 import { ShaderGraph } from './shader-graph.js';
@@ -15,6 +16,9 @@ import { History } from './history.js';
 import { VersionStore } from './versions.js';
 import { generateChunkTiles } from '../core/worldgen.js';
 import { icon } from '../ui/icons.js';
+import { UI_LAYOUT_DEFAULT } from '../editor/editor.js';
+import { createData } from '../game/data.js';
+import { BUILTIN_MOD_ID } from '../mods/mods.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
@@ -57,13 +61,17 @@ export class Studio {
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
     this.onHome = options.onHome || null;
-    this.store = new ProjectStore();
+    this.library = options.library || new ProjectLibrary();
+    this.projects = this.library.list();
+    this.projectId = this.library.activeId() || '';
+    this.store = new ProjectStore({ key: this.library.projectKey(this.projectId) });
     this.openState = false;
     this.rightTab = 'ia';
     this.mobileGraph = false;
     this.viewportEl = null;
     this._vpKey = 'full';
-    this.projectName = 'Probon';
+    const activeEntry = this.projectId ? this.projects.find((p) => p.id === this.projectId) : null;
+    this.projectName = activeEntry?.name || 'Probon';
     this.aiEnabled = true;
     this.aiMessages = [];
     this.consoleLog = [];
@@ -79,6 +87,10 @@ export class Studio {
       onToast: (m) => this.onToast(m),
       onChange: (label, key) => this._recordHistory(label, 'galería', key),
     });
+    // Copia inicial de la galería y del grafo: así un proyecto nuevo vuelve a
+    // los valores de fábrica aunque el proyecto anterior estuviera editado.
+    this._defaultPixel = this.gallery.toJSON();
+    this._defaultGraph = createDefaultGraph();
     this.shaderGraph = new ShaderGraph({
       engine: this.engine,
       onToast: (m) => this.onToast(m),
@@ -102,7 +114,7 @@ export class Studio {
       this.optimizer.onLog = (m) => this.log(m, 'warn');
       this.optimizer.onChange = () => { if (this.openState && this.rightTab === 'optimizer') this._renderOptimizer(); };
     }
-    this.versionStore = new VersionStore();
+    this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId) });
     this.projectVersions = this.versionStore.list();
     this.versionPreviewId = '';
     this.history = new History({
@@ -120,6 +132,68 @@ export class Studio {
   }
 
   isOpen() { return this.openState; }
+
+  // Cambia las claves del proyecto activo (guardado, versiones y partida) sin
+  // recargar; se usa si el primer proyecto se crea desde el propio Studio.
+  _bindProject(id) {
+    this.projectId = id || '';
+    this.store = new ProjectStore({ key: this.library.projectKey(this.projectId) });
+    this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId) });
+    this.projectVersions = this.versionStore.list();
+    this.projects = this.library.list();
+    this.game?.useProjectKeys?.({
+      saveKey: this.library.saveKey(this.projectId),
+      projectKey: this.library.projectKey(this.projectId),
+    });
+  }
+
+  // Contenido limpio de un proyecto nuevo: datos, UI, grafo, galería y física
+  // de fábrica, sin restos del proyecto que estuviera abierto.
+  newProjectContent(name = '') {
+    const clean = String(name || '').trim().slice(0, 40) || 'Proyecto';
+    let pixel = null;
+    try { pixel = JSON.parse(JSON.stringify(this._defaultPixel || this.gallery?.toJSON?.() || null)); } catch (err) { pixel = null; }
+    if (!pixel) { try { pixel = new PixelGallery({}).toJSON(); } catch (err) { pixel = null; } }
+    return {
+      name: clean,
+      seed: 1337,
+      data: createData(),
+      uiLayout: UI_LAYOUT_DEFAULT,
+      uiHudTargets: [],
+      sdfFonts: null,
+      customMod: '',
+      graph: createDefaultGraph(),
+      pixel,
+      shaderGraph: null,
+      aiBridge: null,
+      engineCode: '',
+      atlasImports: [],
+      autotile: defaultAutotileRules(),
+      wang: defaultWangRules(),
+      mapPhysics: { version: 1, colliders: [], joints: [] },
+    };
+  }
+
+  // Aplica en silencio el proyecto activo de la biblioteca al arrancar: el
+  // mundo, los datos, el mapa, los mods y la UI son los del proyecto elegido.
+  openActiveProject() {
+    const id = this.library.activeId();
+    if (!id) return false;
+    if (this.projectId !== id) this._bindProject(id);
+    const project = this.library.load(id);
+    if (!project) {
+      const entry = this.library.get(id);
+      if (entry && entry.name) {
+        this.projectName = entry.name;
+        const inp = this._q('#studioProjectName');
+        if (inp) inp.value = this.projectName;
+      }
+      return false;
+    }
+    this.applyProject(project, { silent: true });
+    this.history?.seed('Proyecto abierto');
+    return true;
+  }
 
   _q(sel) { return this.root?.querySelector(sel) || null; }
 
@@ -1597,17 +1671,38 @@ export class Studio {
   }
 
   saveAll() {
-    const worldOk = this.game.save(true);
+    let worldOk = this.game.save(true);
     const project = this.buildProject();
-    const saved = this.store.save(project);
+    // Si aún no hay proyecto en la biblioteca, el primer guardado lo crea.
+    if (!this.projectId) {
+      const entry = this.library.create(project, { name: project.name, active: true });
+      if (!entry) {
+        const err = this.library.lastError || 'No se pudo crear el proyecto.';
+        this.log(`No se pudo guardar el proyecto: ${err}`, 'err');
+        this.onToast('No se pudo guardar el proyecto.');
+        this.diagnostics?.capture(new Error(err), { source: 'guardado', hint: 'Borra algún proyecto desde Inicio → Proyectos o revisa el espacio de localStorage.' });
+        return false;
+      }
+      const versions = this.projectVersions.slice();
+      this._bindProject(entry.id);
+      if (versions.length) {
+        this.versionStore.save(versions);
+        this.projectVersions = this.versionStore.list();
+      }
+      // La partida ya guardada se copia a la clave del proyecto nuevo.
+      worldOk = this.game.save(true);
+    }
+    const saved = this.library.save(this.projectId, project);
     if (saved) {
-      this.log('Proyecto guardado en este dispositivo (assets, atlas externos, grafo, galería, datos, UI, shader y mods).', 'ok');
-      this.onToast(worldOk ? 'Proyecto y partida guardados.' : 'Proyecto guardado; la partida no se pudo guardar.');
+      this.projects = this.library.list();
+      this.log(`Proyecto «${project.name}» guardado en este dispositivo (assets, atlas externos, grafo, galería, datos, UI, shader, mods y versiones).`, 'ok');
+      this.onToast(worldOk ? `Proyecto «${project.name}» y partida guardados.` : `Proyecto «${project.name}» guardado; la partida no se pudo guardar.`);
       this.onLive();
     } else {
-      this.log(`No se pudo guardar el proyecto: ${this.store.lastError || 'error'}`, 'err');
+      const err = this.library.lastError || this.store.lastError || 'error';
+      this.log(`No se pudo guardar el proyecto: ${err}`, 'err');
       this.onToast('No se pudo guardar el proyecto.');
-      this.diagnostics?.capture(new Error(this.store.lastError || 'No se pudo guardar el proyecto'), { source: 'guardado', hint: 'Revisa el espacio de localStorage o exporta el proyecto a archivo.' });
+      this.diagnostics?.capture(new Error(err), { source: 'guardado', hint: 'Revisa el espacio de localStorage o borra algún proyecto desde Inicio → Proyectos.' });
     }
     return !!saved;
   }
@@ -1653,6 +1748,9 @@ export class Studio {
         for (const id of Object.keys(project.data.items)) this.game._registerItemId(id);
         this.game._ensureHotbar();
         this.game.updateQuests?.();
+        // El mod integrado vuelve a poner sus ítems, receta y misión sobre los
+        // datos del proyecto (también en proyectos nuevos creados desde cero).
+        this.mods?.reload?.(BUILTIN_MOD_ID);
       }
       if (project.sdfFonts) {
         const restored = this.ui?.restoreFontsState?.(project.sdfFonts);
@@ -1663,20 +1761,32 @@ export class Studio {
           });
         }
       }
-      if (project.uiLayout && this.editor) {
-        this.editor.uiLayoutText = project.uiLayout;
+      if (this.editor) {
+        // Un layout vacío o ausente vuelve al panel 9-slice de fábrica.
+        this.editor.uiLayoutText = project.uiLayout || UI_LAYOUT_DEFAULT;
         if (Array.isArray(project.uiHudTargets)) {
           this.editor.hudTargets = new Set(project.uiHudTargets.filter((id) => id === 'questPanel' || id === 'craftPanel'));
         }
         this.editor.refreshUiTab?.();
         this.editor.applyUiHud?.();
       }
-      if (project.customMod) {
-        try { localStorage.setItem('probon.mod.custom', project.customMod); } catch (err) { /* ignorar */ }
-        if (this.mods?.get('custom')) this.mods.reload('custom', project.customMod);
-        else this.mods?.addCustom(project.customMod, 'Mod personalizado');
+      const customMod = typeof project.customMod === 'string' ? project.customMod : '';
+      try {
+        if (customMod) localStorage.setItem('probon.mod.custom', customMod);
+        else localStorage.removeItem('probon.mod.custom');
+      } catch (err) { /* ignorar */ }
+      if (customMod) {
+        if (this.mods?.get('custom')) this.mods.reload('custom', customMod);
+        else this.mods?.addCustom(customMod, 'Mod personalizado');
+      } else if (this.mods?.get('custom')) {
+        // El proyecto no trae mod personalizado: se quita el del anterior.
+        this.mods.removeMod('custom');
       }
-      if (project.pixel) this.gallery.fromJSON(project.pixel);
+      if (project.pixel) {
+        this.gallery.fromJSON(project.pixel);
+      } else if (this._defaultPixel) {
+        try { this.gallery.fromJSON(JSON.parse(JSON.stringify(this._defaultPixel))); } catch (err) { /* galería de fábrica */ }
+      }
       if (project.autotile) {
         this.game.world.autotileRules = normalizeAutotileRules(project.autotile);
         this.editor?.refreshAutotilePanel?.();
@@ -1688,10 +1798,11 @@ export class Studio {
       }
       if (project.graph) {
         this.graph.setState(project.graph);
+      } else {
+        this.graph.setState(createDefaultGraph());
       }
-      if (project.shaderGraph) {
-        this.shaderGraph?.setState(project.shaderGraph);
-      }
+      // Sin shader guardado el proyecto vuelve a la plantilla de fábrica.
+      this.shaderGraph?.setState(project.shaderGraph || null);
       if (Array.isArray(project.atlasImports) && this.editor?.applyAtlasImports) {
         this.editor.applyAtlasImports(project.atlasImports).catch((err) => {
           this.log(`No se pudieron restaurar los atlas externos: ${err.message}`, 'err');

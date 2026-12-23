@@ -51,6 +51,7 @@ export class SampleGame {
     for (const id of Object.keys(this.data.items)) this._registerItemId(id);
     this.questManager = new QuestManager();
     for (const q of DEFAULT_QUESTS) if (!q.mod) this.questManager.add({ ...q });
+    this.projectKey = options.projectKey || PROJECT_KEY;
     this.saveManager = new SaveManager(options.saveKey || 'probon.probony.save');
     this.inventory = {};
     this.hotbarItems = STARTING_HOTBAR.filter((id) => this.data.items[id]);
@@ -807,11 +808,19 @@ export class SampleGame {
     return drop;
   }
 
+  // Al crear el primer proyecto desde el Studio cambian las claves del proyecto
+  // y de la partida sin recargar: el siguiente guardado ya usa las nuevas.
+  useProjectKeys(keys = {}) {
+    if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey));
+    if (keys.projectKey) this.projectKey = String(keys.projectKey);
+    return true;
+  }
+
   // ---------- física del mapa en runtime ----------
   _projectMapPhysics() {
     try {
       if (typeof localStorage === 'undefined') return null;
-      const raw = localStorage.getItem(PROJECT_KEY);
+      const raw = localStorage.getItem(this.projectKey || PROJECT_KEY);
       if (!raw) return null;
       const data = JSON.parse(raw);
       if (!data || data.format !== PROJECT_FORMAT) return null;

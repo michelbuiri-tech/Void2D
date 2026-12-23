@@ -11,6 +11,9 @@ import { drawWorldTrails, drawMinimapTrails } from './ui/trail.js';
 import { icon, hydrateIcons } from './ui/icons.js';
 import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
+import { ProjectStore } from './studio/project-store.js';
+import { ProjectLibrary } from './studio/project-library.js';
+import { ProjectChooser } from './ui/project-chooser.js';
 import { ErrorLocator } from './core/diagnostics.js';
 import { Optimizer } from './core/optimizer.js';
 import { WEATHER_NAMES } from './game/data.js';
@@ -43,6 +46,10 @@ let studio = null;
 let homeHub = null;
 let hubPrevPaused = false;
 let hubPrevBlock = false;
+let projectLibrary = null;
+let projectChooser = null;
+let chooserPrevPaused = false;
+let chooserPrevBlock = false;
 let net = null;
 let netSelectedRoom = 0;
 let gameReady = false;
@@ -245,6 +252,7 @@ function toggleChat() {
   if (!engine) return;
   if (editor?.isOpen() || studio?.isOpen()) return;
   if (homeHub?.isOpen()) closeHomeHub(false);
+  if (projectChooser?.isOpen()) closeProjectChooser(false);
   if (activeModal) closeModal();
   setChatOpen(!chatOpen);
   audio.ui('click');
@@ -424,7 +432,7 @@ function setPauseButton(paused) {
 function syncPauseUi() {
   if (!engine) return;
   const banner = $('pauseBanner');
-  const showManual = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen());
+  const showManual = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen()) && !(projectChooser && projectChooser.isOpen());
   if (banner) banner.classList.toggle('hidden', !showManual);
   setPauseButton(engine.paused);
 }
@@ -437,6 +445,7 @@ function openHomeHub() {
   if (activeModal) closeModal();
   if (editor?.isOpen()) editor.close();
   if (studio?.isOpen()) studio.close();
+  if (projectChooser?.isOpen()) closeProjectChooser(false);
   hubPrevPaused = engine.paused;
   hubPrevBlock = engine.input.blockGameInput;
   engine.setPaused(true);
@@ -457,9 +466,114 @@ function closeHomeHub(resumeGame = false) {
   syncPauseUi();
 }
 
+// Pantalla de proyectos: se muestra al entrar al motor (y desde Inicio →
+// Proyectos) para crear un proyecto nuevo o abrir uno de los guardados.
+function openProjectChooser() {
+  if (!projectChooser || !engine) return;
+  if (projectChooser.isOpen()) return;
+  if (chatOpen) setChatOpen(false);
+  if (activeModal) closeModal();
+  if (editor?.isOpen()) editor.close();
+  if (studio?.isOpen()) studio.close();
+  if (homeHub?.isOpen()) closeHomeHub(false);
+  chooserPrevPaused = engine.paused;
+  chooserPrevBlock = engine.input.blockGameInput;
+  engine.setPaused(true);
+  engine.input.blockGameInput = true;
+  engine.input.clearClicks();
+  projectChooser.open();
+  syncPauseUi();
+}
+
+function closeProjectChooser(resumeGame = false) {
+  if (!projectChooser?.isOpen()) return;
+  projectChooser.close();
+  if (engine) {
+    engine.setPaused(resumeGame ? false : chooserPrevPaused);
+    engine.input.blockGameInput = chooserPrevBlock;
+    engine.input.clearClicks();
+  }
+  syncPauseUi();
+}
+
+// Crear, abrir o borrar proyectos recarga la página para que el mundo, los
+// datos, los mods, el historial y la física empiecen limpios con sus claves.
+function createProjectFromChooser(name) {
+  if (!projectLibrary || !studio) return false;
+  const project = studio.newProjectContent(name);
+  const entry = projectLibrary.create(project, { name: project.name, active: true });
+  if (!entry) {
+    toast(projectLibrary.lastError || 'No se pudo crear el proyecto.');
+    projectChooser?.refresh();
+    audio.ui('close');
+    return false;
+  }
+  audio.ui('click');
+  projectLibrary.setLaunch('studio');
+  location.reload();
+  return true;
+}
+
+function openProjectFromChooser(id) {
+  if (!projectLibrary || !id) return false;
+  if (!projectLibrary.setActive(id)) {
+    toast(projectLibrary.lastError || 'No se pudo abrir el proyecto.');
+    projectChooser?.refresh();
+    return false;
+  }
+  audio.ui('click');
+  projectLibrary.setLaunch('studio');
+  location.reload();
+  return true;
+}
+
+function deleteProjectFromChooser(id) {
+  if (!projectLibrary || !id) return false;
+  const wasActive = projectLibrary.activeId() === id;
+  if (!projectLibrary.remove(id)) {
+    toast(projectLibrary.lastError || 'No se pudo borrar el proyecto.');
+    projectChooser?.refresh();
+    return false;
+  }
+  audio.ui('click');
+  if (wasActive) {
+    // Al borrar el activo se reinicia todo y se aplica el siguiente o se ve la lista.
+    projectLibrary.setLaunch('chooser');
+    location.reload();
+  } else {
+    toast('Proyecto borrado.');
+    projectChooser?.refresh();
+  }
+  return true;
+}
+
+async function importProjectFromChooser(file) {
+  if (!projectLibrary || !file) return false;
+  try {
+    const data = await new ProjectStore().readFile(file);
+    const fallbackName = String(file.name || '').replace(/\.probon$/i, '');
+    const name = String(data.name || fallbackName || 'Proyecto importado').trim().slice(0, 40) || 'Proyecto importado';
+    const entry = projectLibrary.create({ ...data, name }, { name, active: true });
+    if (!entry) {
+      toast(projectLibrary.lastError || 'No se pudo importar el proyecto.');
+      projectChooser?.refresh();
+      return false;
+    }
+    audio.ui('click');
+    projectLibrary.setLaunch('studio');
+    location.reload();
+    return true;
+  } catch (err) {
+    toast(`No se pudo importar el proyecto: ${err.message}`);
+    projectChooser?.refresh();
+    return false;
+  }
+}
+
 function openModal(id, options = {}) {
   if (!engine) return;
   if (homeHub?.isOpen()) closeHomeHub(false);
+  if (projectChooser?.isOpen()) closeProjectChooser(false);
   if (editor && editor.isOpen()) editor.close();
   if (activeModal) closeModal();
   const el = $(id);
@@ -1396,7 +1510,7 @@ function bindUi() {
   });
   $('btnPause')?.addEventListener('click', () => {
     if (!engine) return;
-    if (editor?.isOpen() || homeHub?.isOpen()) return;
+    if (editor?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
     engine.togglePause();
     audio.ui('click');
     syncPauseUi();
@@ -1426,7 +1540,7 @@ function bindUi() {
   });
   $('touchControls')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-touch]');
-    if (!btn || !game || !engine || activeModal || editor?.isOpen() || homeHub?.isOpen()) return;
+    if (!btn || !game || !engine || activeModal || editor?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
     const action = btn.dataset.touch;
     if (action === 'interact') {
       game._interact();
@@ -1497,7 +1611,7 @@ function bindUi() {
     joystick.addEventListener('pointerdown', (e) => {
       if (!engine) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (activeModal || editor?.isOpen() || studio?.isOpen() || homeHub?.isOpen()) return;
+      if (activeModal || editor?.isOpen() || studio?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
       if (joyId !== -1) return;
       e.preventDefault();
       e.stopPropagation();
@@ -1534,14 +1648,14 @@ function bindUi() {
     }
   });
   canvas.addEventListener('wheel', (e) => {
-    if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen()) return;
+    if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
     game.cycleHotbar(Math.sign(e.deltaY));
     audio.ui('click');
     updateHud(game.getHudState());
     e.preventDefault();
   }, { passive: false });
   window.addEventListener('keydown', (e) => {
-    if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen()) return;
+    if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
     if (/^Digit[1-9]$/.test(e.code)) {
@@ -1624,7 +1738,15 @@ async function boot() {
       if (net && net.connected) net.sendWorld(world);
     },
   };
-  game = new SampleGame({ audio, hooks });
+  // Biblioteca de proyectos: el proyecto activo decide las claves de su guardado,
+  // su partida y sus versiones; la primera vez se migra el proyecto antiguo.
+  projectLibrary = new ProjectLibrary();
+  const activeProjectId = projectLibrary.activeId() || '';
+  game = new SampleGame({
+    audio, hooks,
+    saveKey: projectLibrary.saveKey(activeProjectId),
+    projectKey: projectLibrary.projectKey(activeProjectId),
+  });
   setLoading('Cargando mods por capas…', 28);
   await frameWait();
   mods = new ModManager(game);
@@ -1671,6 +1793,7 @@ async function boot() {
   });
   studio = new Studio({
     engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,
+    library: projectLibrary,
     onToast: (m) => toast(m),
     onApplied: (m) => appliedNotice(m),
     onSubtitle: (t, s) => subtitle(t, s),
@@ -1704,6 +1827,15 @@ async function boot() {
     onSave: () => { if (studio) studio.saveAll(); else if (game) game.save(); audio.ui('click'); },
     onSettings: () => { closeHomeHub(false); openSettings(); },
     onMultiplayer: () => { closeHomeHub(false); toggleMultiplayer(); },
+    onProjects: () => { closeHomeHub(false); openProjectChooser(); audio.ui('click'); },
+  });
+  projectChooser = new ProjectChooser({
+    library: projectLibrary,
+    onNew: (name) => createProjectFromChooser(name),
+    onOpen: (id) => openProjectFromChooser(id),
+    onDelete: (id) => deleteProjectFromChooser(id),
+    onHome: () => { closeProjectChooser(false); openHomeHub(); audio.ui('click'); },
+    onImport: (file) => importProjectFromChooser(file),
   });
   engine.addFrameListener((e, dt) => {
     editor.frame(dt);
@@ -1724,14 +1856,19 @@ async function boot() {
   updateHud(game.getHudState());
   syncPauseUi();
   hideLoading();
-  openHomeHub();
+  // El proyecto activo se aplica en silencio; al entrar se ve la lista de
+  // proyectos, salvo que se venga de crear o abrir uno para el Studio.
+  studio?.openActiveProject();
+  const launch = projectLibrary ? projectLibrary.takeLaunch() : '';
+  if (launch === 'studio' && studio) studio.open();
+  else openProjectChooser();
   engine.start();
 }
 
 function updatePauseBannerSafe() {
   const banner = $('pauseBanner');
   if (!banner || !engine) return;
-  const show = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen());
+  const show = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen()) && !(projectChooser && projectChooser.isOpen());
   banner.classList.toggle('hidden', !show);
   const btn = $('btnPause');
   if (btn && document.activeElement !== btn) setPauseButton(engine.paused);

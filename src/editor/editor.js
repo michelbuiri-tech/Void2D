@@ -43,7 +43,7 @@ const UI_ANCHORS = [
   ['center', 'Centro'],
 ];
 
-const UI_LAYOUT_DEFAULT = JSON.stringify({
+export const UI_LAYOUT_DEFAULT = JSON.stringify({
   type: 'image',
   anchor: 'bottom-right',
   offsetX: 0,

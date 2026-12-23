@@ -17,6 +17,13 @@ import { SDFFont } from '../ui/sdf-font.js';
 import { PixelGallery } from '../studio/pixel-gallery.js';
 import { History } from '../studio/history.js';
 import { VersionStore } from '../studio/versions.js';
+import { ProjectStore, PROJECT_KEY } from '../studio/project-store.js';
+import {
+  ProjectLibrary, PROJECTS_KEY, PROJECT_KEY_PREFIX, LEGACY_PROJECT_ID,
+  GAME_SAVE_PREFIX, VERSIONS_PREFIX, LEGACY_GAME_SAVE_KEY, LEGACY_VERSIONS_KEY,
+} from '../studio/project-library.js';
+import { Studio } from '../studio/studio.js';
+import { ProjectChooser } from '../ui/project-chooser.js';
 import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import {
@@ -47,7 +54,7 @@ import {
   trailAlpha, createTrail, pruneTrail, addTrailPoint, drawWorldTrails, drawMinimapTrails,
 } from '../ui/trail.js';
 import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
-import { Editor } from '../editor/editor.js';
+import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -2898,6 +2905,243 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('biblioteca de proyectos: crear, guardar, abrir, borrar y límite', () => {
+    const storage = memoryStorage();
+    const lib = new ProjectLibrary({ storage, session: memoryStorage(), limit: 2 });
+    if (lib.list().length !== 0) return 'la biblioteca nueva debería estar vacía';
+    const p1 = lib.create({ name: 'Uno', data: { items: {} } }, { name: 'Uno' });
+    if (!p1 || !p1.active) return 'no se creó el proyecto';
+    if (lib.activeId() !== p1.id) return 'el proyecto creado no quedó activo';
+    const first = lib.list()[0];
+    if (!first || first.name !== 'Uno' || !first.active) return 'la lista no muestra el proyecto activo';
+    if (!lib.save(p1.id, { name: 'Uno bis', data: { items: { x: { name: 'X' } } } })) return 'no se guardó el proyecto';
+    const loaded1 = lib.load(p1.id);
+    if (!loaded1 || loaded1.name !== 'Uno bis' || !loaded1.data.items.x) return 'no se cargó lo guardado';
+    if (lib.get(p1.id).name !== 'Uno bis') return 'el nombre no se actualizó en la lista';
+    const p2 = lib.create({ name: 'Dos', data: { items: { y: { name: 'Y' } } } }, { name: 'Dos' });
+    if (!p2 || lib.activeId() !== p2.id) return 'el segundo proyecto no quedó activo';
+    const loaded2 = lib.load(p2.id);
+    if (!loaded2 || loaded2.name !== 'Dos' || !loaded2.data.items.y) return 'no se carga el segundo proyecto';
+    if (loaded2.data.items.x) return 'los proyectos comparten el guardado';
+    if (!lib.load(p1.id).data.items.x) return 'el primer proyecto perdió lo guardado';
+    if (lib.create({ name: 'Tres' }, { name: 'Tres' }) !== null) return 'se superó el límite de proyectos';
+    if (!/límite/.test(lib.lastError || '')) return 'no avisa del límite de proyectos';
+    if (!lib.remove(p1.id)) return 'no se borró un proyecto';
+    if (lib.get(p1.id)) return 'el proyecto borrado sigue en la lista';
+    if (lib.activeId() !== p2.id) return 'borrar otro proyecto cambió el activo';
+    storage.setItem(GAME_SAVE_PREFIX + p2.id, '{"v":3}');
+    storage.setItem(VERSIONS_PREFIX + p2.id, '{"versions":[]}');
+    const lib2 = new ProjectLibrary({ storage, session: memoryStorage(), limit: 2 });
+    if (lib2.activeId() !== p2.id) return 'la biblioteca no recuerda el proyecto activo';
+    if (lib2.list().length !== 1 || lib2.list()[0].name !== 'Dos') return 'la biblioteca no recuerda los proyectos';
+    if (lib2.projectKey(p2.id) !== PROJECT_KEY_PREFIX + p2.id) return 'la clave del proyecto no es la suya';
+    if (lib2.saveKey(p2.id) !== GAME_SAVE_PREFIX + p2.id) return 'la partida no es por proyecto';
+    if (lib2.versionsKey(p2.id) !== VERSIONS_PREFIX + p2.id) return 'las versiones no son por proyecto';
+    if (!lib2.remove(p2.id)) return 'no se borró el proyecto activo';
+    if (lib2.activeId() !== '') return 'al borrar el único proyecto debería quedar sin activo';
+    if (storage.getItem(PROJECT_KEY_PREFIX + p2.id) !== null) return 'quedó el guardado del proyecto borrado';
+    if (storage.getItem(GAME_SAVE_PREFIX + p2.id) !== null) return 'quedó la partida del proyecto borrado';
+    if (storage.getItem(VERSIONS_PREFIX + p2.id) !== null) return 'quedaron las versiones del proyecto borrado';
+    return true;
+  });
+
+  test('biblioteca de proyectos: migra el proyecto único anterior', () => {
+    const storage = memoryStorage();
+    storage.setItem(PROJECT_KEY, JSON.stringify({ format: 'probon-project', version: 1, name: 'Antiguo', savedAt: 1234, data: { items: { old: {} } } }));
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const list = lib.list();
+    if (list.length !== 1 || list[0].id !== LEGACY_PROJECT_ID) return 'no se migró el proyecto antiguo';
+    if (list[0].name !== 'Antiguo' || !list[0].legacy || !list[0].active) return 'el proyecto antiguo no quedó activo y marcado';
+    if (lib.activeId() !== LEGACY_PROJECT_ID) return 'el proyecto antiguo no es el activo';
+    if (lib.projectKey(LEGACY_PROJECT_ID) !== PROJECT_KEY) return 'el proyecto antiguo cambió de clave';
+    if (lib.saveKey(LEGACY_PROJECT_ID) !== LEGACY_GAME_SAVE_KEY) return 'la partida antigua cambió de clave';
+    if (lib.versionsKey(LEGACY_PROJECT_ID) !== LEGACY_VERSIONS_KEY) return 'las versiones antiguas cambiaron de clave';
+    const old = lib.load(LEGACY_PROJECT_ID);
+    if (!old || old.name !== 'Antiguo' || !old.data.items.old) return 'no se carga el proyecto antiguo';
+    if (storage.getItem(PROJECT_KEY) === null) return 'se borró el proyecto antiguo original';
+    if (!storage.getItem(PROJECTS_KEY)) return 'no se guardó la lista de proyectos';
+    lib.list();
+    if (lib.list().length !== 1) return 'la migración se duplicó';
+    const fresh = lib.create({ name: 'Nuevo', data: { items: {} } }, { name: 'Nuevo' });
+    if (!fresh || lib.projectKey(fresh.id) !== PROJECT_KEY_PREFIX + fresh.id) return 'el proyecto nuevo no tiene su clave';
+    if (lib.activeId() !== fresh.id) return 'el proyecto nuevo no quedó activo';
+    if (!lib.remove(LEGACY_PROJECT_ID)) return 'no se borró el proyecto antiguo';
+    if (storage.getItem(PROJECT_KEY) !== null) return 'quedó el guardado del proyecto antiguo';
+    if (lib.activeId() !== fresh.id) return 'borrar el antiguo cambió el activo';
+    return true;
+  });
+
+  test('biblioteca de proyectos: aviso de lanzamiento tras recargar', () => {
+    const session = memoryStorage();
+    const lib = new ProjectLibrary({ storage: memoryStorage(), session });
+    if (lib.takeLaunch() !== '') return 'no debería haber aviso al arrancar';
+    lib.setLaunch('studio');
+    if (lib.takeLaunch() !== 'studio') return 'no recuerda abrir el Studio tras recargar';
+    if (lib.takeLaunch() !== '') return 'el aviso de abrir Studio no se limpia';
+    lib.setLaunch('chooser');
+    const lib2 = new ProjectLibrary({ storage: memoryStorage(), session });
+    if (lib2.takeLaunch() !== 'chooser') return 'no recuerda volver a la lista tras recargar';
+    lib.setLaunch('otro');
+    if (lib.takeLaunch() !== '') return 'un aviso desconocido no debería abrir nada';
+    return true;
+  });
+
+  test('proyectos: pantalla de elegir, crear, abrir, borrar e importar', () => {
+    const lib = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    lib.create({ name: 'Casa' }, { name: 'Casa' });
+    lib.create({ name: 'Proyecto 2' }, { name: 'Proyecto 2' });
+    const calls = [];
+    const chooser = new ProjectChooser({
+      library: lib,
+      onNew: (name) => calls.push(`new:${name}`),
+      onOpen: (id) => calls.push(`open:${id}`),
+      onDelete: (id) => calls.push(`delete:${id}`),
+      onHome: () => calls.push('home'),
+      onImport: (file) => calls.push(`import:${file?.name || ''}`),
+    });
+    try {
+      if (!chooser.root || chooser.root.id !== 'projectChooser') return 'la pantalla de proyectos no se creó';
+      chooser.open();
+      if (!chooser.isOpen() || chooser.root.classList.contains('hidden') || !document.getElementById('app')?.classList.contains('chooser-open')) return 'abrir proyectos no mostró la pantalla';
+      const rows = [...chooser.root.querySelectorAll('[data-project]')];
+      if (rows.length !== 2) return `faltan proyectos en la lista (${rows.length})`;
+      const names = rows.map((r) => r.querySelector('.chooser-row-copy strong')?.textContent || '');
+      if (!names.includes('Casa') || !names.includes('Proyecto 2')) return 'la lista no muestra los nombres';
+      const activeRow = rows.find((r) => r.dataset.project === lib.activeId());
+      if (!activeRow || !activeRow.classList.contains('active') || !activeRow.textContent.includes('Activo')) return 'no se marca el proyecto activo';
+      activeRow.querySelector('[data-chooser-open]')?.click();
+      if (!calls.includes(`open:${lib.activeId()}`)) return 'Abrir no avisó el proyecto';
+      // Borrar pide confirmación: un toque avisa, el segundo borra.
+      activeRow.querySelector('[data-chooser-del]')?.click();
+      if (calls.some((c) => c.startsWith('delete:'))) return 'Borrar se ejecutó con un solo toque';
+      const again = chooser.root.querySelector(`[data-project="${lib.activeId()}"] [data-chooser-del]`);
+      if (!again || !again.classList.contains('confirm')) return 'Borrar no pide confirmación';
+      again.click();
+      if (!calls.includes(`delete:${lib.activeId()}`)) return 'Borrar no avisó el proyecto tras confirmar';
+      // Crear: nombre escrito o «Proyecto N» libre.
+      const form = chooser.root.querySelector('#chooserNewForm');
+      const submit = () => {
+        if (form && typeof form.requestSubmit === 'function') form.requestSubmit();
+        else form?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      };
+      chooser.nameInput.value = '';
+      submit();
+      if (!calls.includes('new:Proyecto 3')) return `nombre por defecto inesperado: ${calls.filter((c) => c.startsWith('new:')).join(',')}`;
+      chooser.nameInput.value = 'Nueva aventura';
+      submit();
+      if (!calls.includes('new:Nueva aventura')) return 'Crear no usó el nombre escrito';
+      // Importar: entrega el archivo elegido al motor.
+      const fileInput = chooser.root.querySelector('#chooserImportFile');
+      const fakeFile = new File(['{}'], 'mapa.probon', { type: 'application/json' });
+      Object.defineProperty(fileInput, 'files', { value: [fakeFile], configurable: true });
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+      if (!calls.includes('import:mapa.probon')) return 'Importar no avisó el archivo';
+      chooser.root.querySelector('#chooserHome')?.click();
+      if (!calls.includes('home')) return 'Ir a Inicio no avisó';
+      chooser.close();
+      if (chooser.isOpen() || !chooser.root.classList.contains('hidden') || document.getElementById('app')?.classList.contains('chooser-open')) return 'cerrar proyectos no limpió la pantalla';
+      return true;
+    } finally {
+      chooser.close();
+      chooser.root?.remove();
+      document.getElementById('app')?.classList.remove('chooser-open');
+    }
+  });
+
+  test('studio: proyecto nuevo y aplicar proyecto reinician los valores de fábrica', () => {
+    const calls = [];
+    let prevCustom = null;
+    try { prevCustom = localStorage.getItem('probon.mod.custom'); } catch (err) { prevCustom = null; }
+    const fake = {
+      projectName: 'Viejo',
+      _q: () => null,
+      editor: {
+        uiLayoutText: 'viejo',
+        hudTargets: new Set(['questPanel']),
+        _validateData: (d) => d,
+        refreshUiTab: () => calls.push('ui'),
+        applyUiHud: () => calls.push('hud'),
+        applyMapPhysicsState: () => calls.push('physics'),
+        applyAtlasImports: (list) => { calls.push(`atlas:${list.length}`); return Promise.resolve({ ok: 0, failed: 0 }); },
+      },
+      game: {
+        data: { items: { old: {} }, recipes: {}, buildings: {}, enemies: {} },
+        world: { autotileRules: {}, wangRules: {} },
+        _registerItemId: () => {},
+        _ensureHotbar: () => {},
+        updateQuests: () => {},
+        _hudDirty: false,
+      },
+      mods: {
+        hasCustom: true,
+        get(id) { return id === 'custom' && this.hasCustom ? { id: 'custom' } : null; },
+        removeMod(id) { calls.push(`removeMod:${id}`); this.hasCustom = false; return true; },
+        reload: (id) => { calls.push(`reload:${id}`); return true; },
+        addCustom: () => true,
+      },
+      history: { seed: () => calls.push('seed') },
+      graph: { setState: (s) => calls.push(`graph:${s && Array.isArray(s.nodes) ? s.nodes.length : -1}`) },
+      gallery: { fromJSON: (p) => calls.push(`gallery:${p && p.version ? p.version : 'none'}`) },
+      shaderGraph: { setState: (s) => calls.push(`shader:${s ? 'state' : 'null'}`) },
+      aiBridge: { applyState: () => calls.push('ai') },
+      engineCode: { setCode: (c) => calls.push(`code:${c}`) },
+      ui: null,
+      _defaultPixel: null,
+      _defaultGraph: null,
+      log: () => {},
+      onToast: () => {},
+      onLive: () => {},
+      onApplied: () => {},
+      diagnostics: null,
+      showRight: () => {},
+    };
+    try {
+      const project = Studio.prototype.newProjectContent.call({}, 'Mi juego');
+      if (!project || project.name !== 'Mi juego') return 'el proyecto nuevo no tiene nombre';
+      if (project.uiLayout !== UI_LAYOUT_DEFAULT) return 'el proyecto nuevo no usa el panel UI de fábrica';
+      if (!Array.isArray(project.uiHudTargets) || project.uiHudTargets.length !== 0) return 'el proyecto nuevo trae paneles HUD del anterior';
+      if (!project.data || !project.data.items.wood || project.data.items.old) return 'los datos del proyecto nuevo no son los de fábrica';
+      if (project.customMod !== '') return 'el proyecto nuevo no empieza sin mod';
+      if (!project.graph || !Array.isArray(project.graph.nodes) || !project.graph.nodes.length) return 'el grafo nuevo está vacío';
+      if (!project.pixel || !Array.isArray(project.pixel.layers) || !project.pixel.layers.length) return 'la galería nueva está vacía';
+      if (!project.autotile || !project.wang) return 'faltan reglas de autotiling o Wang';
+      if (!project.mapPhysics || project.mapPhysics.version !== 1 || project.mapPhysics.colliders.length !== 0) return 'falta la física del mapa de fábrica';
+      if (project.seed !== 1337) return 'la semilla nueva no es la de fábrica';
+      if (project.atlasImports.length !== 0 || project.engineCode !== '' || project.shaderGraph !== null) return 'el proyecto nuevo arrastra datos del anterior';
+      const empty = { ...project, uiLayout: '', uiHudTargets: [], customMod: '', graph: null, shaderGraph: null };
+      Studio.prototype.applyProject.call(fake, empty, { silent: true });
+      if (fake.projectName !== 'Mi juego') return 'aplicar el proyecto no actualiza su nombre';
+      if (fake.editor.uiLayoutText !== UI_LAYOUT_DEFAULT) return 'el layout UI vacío no vuelve al de fábrica';
+      if (fake.editor.hudTargets.size !== 0) return 'los paneles HUD no se limpian';
+      if (!fake.game.data.items.wood || fake.game.data.items.old) return 'los datos no se reemplazaron';
+      if (!calls.includes('reload:baya-lunar')) return 'el mod integrado no se reaplica sobre los datos';
+      if (!calls.includes('removeMod:custom')) return 'el mod personalizado anterior no se quita';
+      if (!calls.includes('shader:null')) return 'el shader anterior no se reinicia';
+      if (!calls.includes(`graph:${project.graph.nodes.length}`)) return 'el grafo vacío no vuelve al de fábrica';
+      if (!calls.includes(`gallery:${project.pixel.version || 2}`)) return 'la galería no se restauró';
+      if (!calls.includes('physics')) return 'la física del mapa no se aplicó';
+      if (!calls.includes('code:')) return 'el código del motor no se limpia';
+      if (!calls.includes('atlas:0')) return 'los atlas externos no se limpian';
+      // Abrir el proyecto activo aplica en silencio y reinicia el historial.
+      const flow = [];
+      const openFake = {
+        library: { activeId: () => 'p1', load: () => ({ name: 'Abierto' }), get: () => null },
+        projectId: 'p1',
+        history: { seed: (label) => flow.push(`seed:${label}`) },
+        applyProject: (p, o) => flow.push(`apply:${p.name}:${o && o.silent ? 'silent' : 'loud'}`),
+      };
+      if (Studio.prototype.openActiveProject.call(openFake) !== true) return 'no se abre el proyecto activo';
+      if (flow.join('|') !== 'apply:Abierto:silent|seed:Proyecto abierto') return `flujo inesperado al abrir: ${flow.join('|')}`;
+      if (Studio.prototype.openActiveProject.call({ library: { activeId: () => '' } }) !== false) return 'sin proyecto activo no se abre nada';
+      return true;
+    } finally {
+      try {
+        if (prevCustom === null) localStorage.removeItem('probon.mod.custom');
+        else localStorage.setItem('probon.mod.custom', prevCustom);
+      } catch (err) { /* sin almacenamiento */ }
+    }
+  });
+
   test('inicio: pantalla amigable con botones grandes para todo el motor', () => {
     const calls = [];
     const hub = new HomeHub({
@@ -2908,6 +3152,7 @@ export function runTests(engine = null, game = null) {
       onSave: () => calls.push('save'),
       onSettings: () => calls.push('settings'),
       onMultiplayer: () => calls.push('multiplayer'),
+      onProjects: () => calls.push('projects'),
     });
     try {
       if (!hub.root || hub.root.id !== 'homeHub') return 'la pantalla de Inicio no se creó';
@@ -2918,6 +3163,8 @@ export function runTests(engine = null, game = null) {
         if (!names.includes(need)) return `falta el acceso "${need}"`;
       }
       if (!tiles.every((b) => b.getAttribute('aria-label'))) return 'los accesos no tienen etiqueta';
+      if (!hub.root.querySelector('#hubProjects')) return 'falta el acceso a Proyectos en Inicio';
+      hub.root.querySelector('#hubProjects')?.click();
       hub.root.querySelector('#hubPlay')?.click();
       hub.root.querySelector('[data-hub="mapa"]')?.click();
       hub.root.querySelector('[data-hub="galeria"]')?.click();
@@ -2925,7 +3172,7 @@ export function runTests(engine = null, game = null) {
       hub.root.querySelector('#hubSave')?.click();
       hub.root.querySelector('#hubSettings')?.click();
       hub.root.querySelector('#hubMultiplayer')?.click();
-      if (calls.join(',') !== 'play,editor:mapa,studio:gallery,shader,save,settings,multiplayer') return `acciones de Inicio inesperadas: ${calls.join(',')}`;
+      if (calls.join(',') !== 'projects,play,editor:mapa,studio:gallery,shader,save,settings,multiplayer') return `acciones de Inicio inesperadas: ${calls.join(',')}`;
       hub.open();
       if (!hub.isOpen() || hub.root.classList.contains('hidden') || !document.getElementById('app')?.classList.contains('hub-open')) return 'abrir Inicio no mostró la pantalla';
       hub.close();
