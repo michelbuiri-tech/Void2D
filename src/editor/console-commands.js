@@ -94,6 +94,7 @@ export const CONSOLE_COMMANDS = [
   { name: 'seed', args: '', desc: 'Muestra la semilla y los chunks cargados.', topics: ['mundo', 'semilla'] },
   { name: 'profile', args: '', desc: 'Muestra FPS, frame medio/p95, memoria, drawCalls y sistemas.', topics: ['perfil', 'rendimiento'] },
   { name: 'fps', args: '[segundos]', desc: 'Mide FPS durante N segundos (1..30) o muestra los actuales.', topics: ['rendimiento', 'medir'] },
+  { name: 'loadtest', args: '[salas] [segundos]', desc: 'Prueba de carga del servidor: salas simuladas a 60 Hz con clientes, joints y snapshots (frame medio, p95, memoria y salas activas).', topics: ['carga', 'rendimiento', 'servidor', 'multijugador', 'salas'] },
   { name: 'inspect', args: '[id]', desc: 'Muestra los componentes ECS de una entidad.', topics: ['entidad', 'ecs', 'inspector'] },
   {
     name: 'ent',

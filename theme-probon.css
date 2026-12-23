@@ -312,6 +312,8 @@ input[type="range"] { min-height: 32px; }
 .net-room-name { color: var(--pb-ink); }
 .net-room-meta { color: var(--pb-muted); }
 .net-room-info { border: 1.5px solid var(--pb-line-2); background: rgba(20, 36, 51, 0.7); border-radius: 12px; color: var(--pb-ink); }
+.net-loadtest-result { display: flex; flex-direction: column; gap: 4px; padding: 9px 11px; font-size: 12px; line-height: 1.45; }
+.net-loadtest-line { color: var(--pb-ink-2); font-variant-numeric: tabular-nums; }
 .net-roster { display: flex; flex-direction: column; gap: 5px; padding: 6px; min-height: 44px; max-height: 190px; overflow-y: auto; }
 .net-roster-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 9px; border-radius: 11px; border: 1.5px solid var(--pb-line); background: rgba(20, 36, 51, 0.55); }
 .net-roster-row.blocked { border-style: dashed; opacity: 0.85; }

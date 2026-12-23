@@ -49,6 +49,12 @@ import {
   NET_SIM_MAX_LAG_MS, NET_SIM_MAX_LOSS, parseNetLag, parseNetLoss, netSimText,
 } from '../net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
+import {
+  LOAD_TEST_BUDGET_MS, LOAD_TEST_CLIENTS_PER_ROOM, LOAD_TEST_DEFAULT_ROOMS, LOAD_TEST_DEFAULT_SECONDS,
+  LOAD_TEST_MAX_SECONDS, LOAD_TEST_MAX_ROOMS, normalizeLoadTestRequest, parseLoadTestCommand,
+  createLoadTestSimulation, stepLoadTestSimulation, recordLoadTestFrame, summarizeLoadTest,
+  loadTestResultLine, loadTestPanelLines,
+} from '../net/load-test.js';
 import { cleanPlayerName, playerNameKey, isPlayerBanned, nextOwnerId, makeRoster } from '../net/room-roster.js';
 import {
   ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_AUTOSAVE_MS,
@@ -3773,6 +3779,95 @@ export function runTests(engine = null, game = null) {
     Editor.prototype._log.call(fakeLog, '> give wood 2', '');
     Editor.prototype._log.call(fakeLog, 'Dados 5 Madera.', 'ok');
     if (panel.length !== 1 || panel[0].kind !== 'ok' || !panel[0].text.includes('Dados 5 Madera')) return 'el resultado no llegó al panel Multijugador';
+    return true;
+  });
+
+  test('prueba de carga: 32 salas simuladas a 60 Hz, resultados y consola', () => {
+    // Petición por defecto: 32 salas a 60 Hz durante 3 s; límites y valores raros.
+    const def = normalizeLoadTestRequest({});
+    if (def.rooms !== LOAD_TEST_DEFAULT_ROOMS || def.rooms !== 32 || def.seconds !== LOAD_TEST_DEFAULT_SECONDS || def.seconds !== 3) return `valores por defecto inesperados: ${def.rooms} salas, ${def.seconds} s`;
+    if (def.clientsPerRoom !== LOAD_TEST_CLIENTS_PER_ROOM) return 'la petición no fijó los clientes por sala';
+    const big = normalizeLoadTestRequest({ rooms: 99, seconds: 99 });
+    if (big.rooms !== LOAD_TEST_MAX_ROOMS || big.rooms !== 32 || big.seconds !== LOAD_TEST_MAX_SECONDS || big.seconds !== 15) return 'la petición no limitó salas y segundos';
+    const small = normalizeLoadTestRequest({ rooms: 0, seconds: 0 });
+    if (small.rooms !== 1 || small.seconds !== 1) return `la petición no subió al mínimo: ${small.rooms}/${small.seconds}`;
+    const weird = normalizeLoadTestRequest({ rooms: 'x', seconds: '' });
+    if (weird.rooms !== 32 || weird.seconds !== 3) return 'la petición no usó los valores por defecto con datos inválidos';
+    const parsed = parseLoadTestCommand('', '');
+    if (!parsed.ok || parsed.request.rooms !== 32 || parsed.request.seconds !== 3) return 'loadtest sin argumentos no usa 32 salas y 3 s';
+    const parsed2 = parseLoadTestCommand('16', '2,5');
+    if (!parsed2.ok || parsed2.request.rooms !== 16 || parsed2.request.seconds !== 2.5) return 'loadtest no aceptó salas y segundos válidos';
+    for (const bad of [['0', ''], ['33', ''], ['32', '99'], ['32', '0'], ['x', '']]) {
+      const p = parseLoadTestCommand(bad[0], bad[1]);
+      if (p.ok || !p.error.includes('Uso: loadtest')) return `loadtest aceptó argumentos inválidos: ${bad.join(' ')}`;
+    }
+    // Simulación: salas con clientes, joints y snapshots; los joints se enlazan y avanzan.
+    const sim = createLoadTestSimulation({ rooms: 2, seconds: 1 });
+    if (sim.rooms.length !== 2 || sim.activeRooms !== 2 || sim.clients !== 8) return `la simulación no creó 2 salas con 4 clientes: ${sim.rooms.length}/${sim.clients}`;
+    if (sim.joints < 2 || sim.rooms[0].mapSim.joints.length < 1) return 'la simulación no creó joints';
+    stepLoadTestSimulation(sim, 0);
+    const room = sim.rooms[0];
+    if (room.tick !== 1) return 'la simulación no avanzó el tick de la sala';
+    if (room.mapSim.runtime.bindings.size !== room.mapSim.joints.length) return `los joints no se enlazaron: ${room.mapSim.runtime.bindings.size}/${room.mapSim.joints.length}`;
+    const created = stepLoadTestSimulation(sim, 70);
+    if (created !== 8 || sim.snapshots !== 8 || sim.snapshotBytes <= 0) return `los snapshots no se generaron a 15 Hz: ${created}/${sim.snapshots}`;
+    recordLoadTestFrame(sim, 1.5);
+    recordLoadTestFrame(sim, 2.5);
+    const result = summarizeLoadTest(sim, { memoryMB: 64.7, elapsedMs: 1000 });
+    if (!result.withinBudget) return 'un frame de 2 ms se marcó fuera del presupuesto de 60 Hz';
+    if (result.rooms !== 2 || result.activeRooms !== 2 || result.clients !== 8 || result.joints !== sim.joints) return 'el resumen no conservó salas, clientes o joints';
+    if (Math.abs(result.frameAvg - 2) > 1e-6 || Math.abs(result.frameP95 - 2.5) > 1e-6) return `frame medio/p95 incorrectos: ${result.frameAvg}/${result.frameP95}`;
+    if (Math.abs(result.memoryMB - 64.7) > 1e-6) return `memoria incorrecta: ${result.memoryMB}`;
+    if (result.snapshots !== 8 || result.budgetMs !== LOAD_TEST_BUDGET_MS) return 'el resumen no guardó snapshots o presupuesto';
+    const line = loadTestResultLine(result);
+    for (const needle of ['2/2 salas activas', 'frame medio 2.00 ms', 'p95 2.50 ms', 'memoria 64.7 MB', 'dentro del presupuesto']) {
+      if (!line.includes(needle)) return `el texto de consola no incluye «${needle}»: ${line}`;
+    }
+    const panelText = loadTestPanelLines(result).join(' | ');
+    for (const needle of ['Frame medio: 2.00 ms · p95 2.50 ms', 'Memoria: 64.7 MB', 'Salas activas: 2/2', 'Dentro del presupuesto de 60 Hz']) {
+      if (!panelText.includes(needle)) return `el panel no incluye «${needle}»: ${panelText}`;
+    }
+    const overSim = createLoadTestSimulation({ rooms: 2, seconds: 1 });
+    recordLoadTestFrame(overSim, 20);
+    const over = summarizeLoadTest(overSim, { memoryMB: 10, elapsedMs: 1000 });
+    if (over.withinBudget) return 'un frame de 20 ms pasó como dentro del presupuesto';
+    if (!loadTestResultLine(over).includes('supera el presupuesto')) return 'el texto no avisa cuando se supera el presupuesto';
+    if (!loadTestPanelLines(over).join(' ').includes('Fuera del presupuesto')) return 'el panel no avisa cuando se supera el presupuesto';
+    // Consola: lanza la prueba, muestra el resultado y lo envía al panel.
+    const logs = [];
+    const requests = [];
+    const panelResults = [];
+    const fake = Object.assign(Object.create(Editor.prototype), {
+      consoleLog: [],
+      game: { _hudDirty: false },
+      loadTestRunner: (req) => { requests.push(req); return result; },
+      onLoadTestResult: (r) => panelResults.push(r),
+      _log(text, type) { logs.push({ text, type }); },
+      _renderConsoleLog() {},
+    });
+    const run = (line) => Editor.prototype.executeCommand.call(fake, line);
+    run('loadtest 4 2');
+    if (!requests.length || requests[0].rooms !== 4 || requests[0].seconds !== 2) return 'loadtest no pidió las salas y segundos indicados';
+    if (!logs.some((l) => l.text.includes('Prueba de carga lanzada: 4 salas × 2 s a 60 Hz'))) return 'loadtest no anunció la prueba';
+    if (!logs.some((l) => l.text.includes('Prueba de carga: 2/2 salas activas') && l.text.includes('frame medio 2.00 ms') && l.text.includes('p95 2.50 ms') && l.text.includes('memoria 64.7 MB') && l.text.includes('dentro del presupuesto'))) return 'loadtest no mostró frame medio, p95, memoria y salas activas';
+    if (panelResults.length !== 1 || panelResults[0] !== result) return 'el resultado de loadtest no llegó al panel Multijugador';
+    const beforeBad = logs.length;
+    run('loadtest 0');
+    run('loadtest 33');
+    run('loadtest 32 99');
+    run('loadtest 32 3 extra');
+    if (!logs.slice(beforeBad).some((l) => l.type === 'err' && l.text.includes('Uso: loadtest'))) return 'loadtest no validó sus argumentos en la consola';
+    const badEditor = Object.assign(Object.create(Editor.prototype), {
+      consoleLog: [],
+      game: { _hudDirty: false },
+      loadTestRunner: () => { throw new Error('sin servidor'); },
+      _log(text, type) { logs.push({ text, type }); },
+      _renderConsoleLog() {},
+    });
+    Editor.prototype.executeCommand.call(badEditor, 'loadtest');
+    if (!logs.some((l) => l.type === 'err' && l.text.includes('La prueba de carga falló: sin servidor'))) return 'loadtest no avisó del error del servidor';
+    if (!CONSOLE_COMMANDS.some((c) => c.name === 'loadtest')) return 'falta el comando loadtest en el catálogo';
+    if (!helpLines('carga').some((l) => l.startsWith('loadtest '))) return 'help no encuentra loadtest por tema';
     return true;
   });
 

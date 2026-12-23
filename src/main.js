@@ -22,6 +22,12 @@ import { WEATHER_NAMES } from './game/data.js';
 import { ACTION_LABELS } from './core/input.js';
 import { NetClient } from './net/client.js';
 import { netSimText } from './net/protocol.js';
+import {
+  LOAD_TEST_DEFAULT_ROOMS, LOAD_TEST_DEFAULT_SECONDS, LOAD_TEST_MAX_ROOMS,
+  LOAD_TEST_MIN_SECONDS, LOAD_TEST_MAX_SECONDS,
+  loadTestPanelLines, loadTestResultLine, normalizeLoadTestRequest,
+} from './net/load-test.js';
+import { runLoadTest as runLoadTestHttp } from './net/load-test-client.js';
 import { syncForcedLandscape, initForcedLandscape, localPointer, localBottom, isForcedLandscape } from './ui/orientation.js';
 
 const $ = (id) => document.getElementById(id);
@@ -54,6 +60,7 @@ let chooserPrevPaused = false;
 let chooserPrevBlock = false;
 let net = null;
 let netSelectedRoom = 0;
+let netLoadTest = { running: false, request: null, result: null, error: '', startedAt: 0 };
 let gameReady = false;
 let blankTesting = false;
 let suppressStudioReturn = false;
@@ -1519,6 +1526,44 @@ function syncNetSimUi() {
   el.classList.toggle('hidden', !text);
 }
 
+// Prueba de carga del servidor: el panel Multijugador lanza el trabajo por
+// HTTP y muestra el frame medio, p95, memoria y salas activas; el resultado
+// también llega cuando se lanza desde la consola del editor.
+function renderLoadTestPanel() {
+  const status = $('netLoadStatus');
+  const resultEl = $('netLoadResult');
+  const button = $('netLoadRun');
+  if (button) button.disabled = !!netLoadTest.running;
+  if (status) {
+    if (netLoadTest.running) {
+      status.textContent = `Ejecutando ${netLoadTest.request?.rooms || LOAD_TEST_DEFAULT_ROOMS} salas…`;
+      status.className = 'badge warn';
+    } else if (netLoadTest.error) {
+      status.textContent = 'Error';
+      status.className = 'badge err';
+    } else if (netLoadTest.result) {
+      status.textContent = netLoadTest.result.withinBudget ? 'Dentro del presupuesto' : 'Supera el presupuesto';
+      status.className = netLoadTest.result.withinBudget ? 'badge' : 'badge err';
+    } else {
+      status.textContent = 'Sin ejecutar';
+      status.className = 'badge warn';
+    }
+  }
+  if (!resultEl) return;
+  resultEl.innerHTML = '';
+  if (netLoadTest.error) { resultEl.textContent = netLoadTest.error; return; }
+  if (netLoadTest.result) {
+    for (const line of loadTestPanelLines(netLoadTest.result)) {
+      const row = document.createElement('div');
+      row.className = 'net-loadtest-line';
+      row.textContent = line;
+      resultEl.appendChild(row);
+    }
+    return;
+  }
+  resultEl.textContent = netLoadTest.running ? 'Prueba en marcha en el servidor…' : 'Sin resultados todavía.';
+}
+
 function buildMultiplayer() {
   const body = $('multiplayerBody');
   if (!body) return;
@@ -1577,6 +1622,15 @@ function buildMultiplayer() {
       <div id="netVoiceStatus" class="net-room-info">Micrófono: sin comprobar (mantén pulsado Hablar).</div>
       <div id="netVoiceList" class="log-list">Sin jugadores remotos.</div>
     </div>
+    <div class="net-section-title">Prueba de carga</div>
+    <p class="muted">Abre salas simuladas a 60 Hz con sus clientes, joints y snapshots en un hilo aparte del servidor, sin bloquear ni tocar las salas reales. Muestra el frame medio, el p95, la memoria y las salas activas.</p>
+    <div class="field-row"><label>Salas</label><input type="number" id="netLoadRooms" min="1" max="${LOAD_TEST_MAX_ROOMS}" step="1" value="${netLoadTest.request?.rooms || LOAD_TEST_DEFAULT_ROOMS}"></div>
+    <div class="field-row"><label>Segundos</label><input type="number" id="netLoadSeconds" min="${LOAD_TEST_MIN_SECONDS}" max="${LOAD_TEST_MAX_SECONDS}" step="1" value="${netLoadTest.request?.seconds || LOAD_TEST_DEFAULT_SECONDS}"></div>
+    <div class="tool-row">
+      <button type="button" class="btn accent small" id="netLoadRun" data-focusable>Lanzar prueba de carga</button>
+      <span id="netLoadStatus" class="badge warn">Sin ejecutar</span>
+    </div>
+    <div id="netLoadResult" class="net-room-info net-loadtest-result">Sin resultados todavía.</div>
     <div class="net-section-title">Consola</div>
     <div id="netConsoleLog" class="log-list" style="max-height:90px">Sin comandos todavía.</div>
     <p class="muted" id="netPhysics">Física del mapa: sin definiciones recibidas.</p>
@@ -1626,6 +1680,27 @@ function buildMultiplayer() {
     if (!net.deleteRoomSave()) { toast('No se pudo borrar el guardado de la sala.'); return; }
     audio.ui('click');
   });
+  $('netLoadRun')?.addEventListener('click', async () => {
+    if (netLoadTest.running) return;
+    const request = normalizeLoadTestRequest({
+      rooms: $('netLoadRooms')?.value,
+      seconds: $('netLoadSeconds')?.value,
+    });
+    const startedAt = Date.now();
+    netLoadTest = { running: true, request, result: null, error: '', startedAt };
+    renderLoadTestPanel();
+    audio.ui('click');
+    try {
+      const result = await runLoadTestHttp(request);
+      netLoadTest = { running: false, request, result, error: '', startedAt };
+    } catch (err) {
+      const msg = String(err?.message || err || 'error desconocido').replace(/\.$/, '');
+      netLoadTest = { running: false, request, result: null, error: `La prueba de carga falló: ${msg}.`, startedAt };
+    }
+    if (activeModal?.id === 'multiplayerPanel') renderLoadTestPanel();
+    const text = netLoadTest.error || loadTestResultLine(netLoadTest.result);
+    if (text) pushNetConsole(text, netLoadTest.error ? 'err' : 'ok');
+  });
   $('netRoomList')?.addEventListener('click', (e) => {
     const row = e.target.closest('button[data-room]');
     if (!row) return;
@@ -1672,6 +1747,7 @@ function buildMultiplayer() {
   syncRoomUi();
   syncVoiceUi();
   syncNetSimUi();
+  renderLoadTestPanel();
   renderNetConsole();
   if (net.connected) net.requestRooms();
 }
@@ -2091,6 +2167,14 @@ async function boot() {
     getStudio: () => studio,
     getLibrary: () => projectLibrary,
     onConsoleResult: (text, kind) => pushNetConsole(text, kind),
+    onLoadTestResult: (result) => {
+      if (!result) return;
+      netLoadTest = {
+        running: false, request: netLoadTest.request, result, error: '',
+        startedAt: netLoadTest.startedAt || Date.now(),
+      };
+      if (activeModal?.id === 'multiplayerPanel') renderLoadTestPanel();
+    },
   });
   studio = new Studio({
     engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,

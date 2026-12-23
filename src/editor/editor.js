@@ -20,6 +20,8 @@ import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '
 import { icon } from '../ui/icons.js';
 import { localPointer, localDelta } from '../ui/orientation.js';
 import { runNetSimCommand } from '../net/client.js';
+import { loadTestResultLine, parseLoadTestCommand } from '../net/load-test.js';
+import { runLoadTest as runLoadTestHttp } from '../net/load-test-client.js';
 import {
   AUDIO_CHANNEL_LABELS, CONSOLE_TAB_IDS, TILE_SUGGESTIONS, commandUsage,
   completeConsoleInput, consoleSuggestions, helpLines, loadConsoleHistory, parseTileName,
@@ -129,6 +131,9 @@ export class Editor {
     this.getLibrary = typeof options.getLibrary === 'function' ? options.getLibrary : null;
     // Resultados de la consola que se muestran también en el panel Multijugador.
     this.onConsoleResult = typeof options.onConsoleResult === 'function' ? options.onConsoleResult : null;
+    // Ejecutor de la prueba de carga y aviso al panel Multijugador con su resultado.
+    this.loadTestRunner = typeof options.loadTestRunner === 'function' ? options.loadTestRunner : null;
+    this.onLoadTestResult = typeof options.onLoadTestResult === 'function' ? options.onLoadTestResult : null;
     // Ejecutor de pruebas de la consola; se puede sustituir en las pruebas.
     this.testRunner = typeof options.testRunner === 'function' ? options.testRunner : runTests;
     this.root = document.getElementById('editorDrawer');
@@ -2843,6 +2848,11 @@ export class Editor {
       case 'physics':
         this._consolePhysics(arg, ok, err);
         break;
+      case 'loadtest': {
+        if (parts.length > 3) { err(`Uso: ${usage('loadtest')}`); break; }
+        this._consoleLoadTest(arg(1), arg(2), ok, err);
+        break;
+      }
       case 'volume':
         this._consoleVolume(words, ok, err);
         break;
@@ -2870,6 +2880,36 @@ export class Editor {
         err(`Comando desconocido: ${cmd}. Escribe 'help' para buscar comandos.`);
     }
     this.game._hudDirty = true;
+  }
+
+  // Prueba de carga: lanza el trabajo en el servidor (hilo aparte) y muestra
+  // el resultado en la consola y en el panel Multijugador.
+  _consoleLoadTest(roomsRaw, secondsRaw, ok, err) {
+    const parsed = parseLoadTestCommand(roomsRaw, secondsRaw);
+    if (!parsed.ok) { err(parsed.error || `Uso: ${commandUsage('loadtest')}`); return null; }
+    const request = parsed.request;
+    const runner = typeof this.loadTestRunner === 'function' ? this.loadTestRunner : runLoadTestHttp;
+    ok(`Prueba de carga lanzada: ${request.rooms} salas × ${request.seconds} s a 60 Hz…`);
+    const done = (result) => {
+      if (!result || !Number.isFinite(Number(result.frameAvg))) {
+        err('La prueba de carga terminó sin resultado.');
+        return null;
+      }
+      ok(loadTestResultLine(result));
+      if (typeof this.onLoadTestResult === 'function') {
+        try { this.onLoadTestResult(result); } catch (e) { /* un panel roto no rompe la consola */ }
+      }
+      return result;
+    };
+    const fail = (e) => {
+      const msg = String(e?.message || e || 'error desconocido').replace(/\.$/, '');
+      err(`La prueba de carga falló: ${msg}.`);
+      return null;
+    };
+    let pending;
+    try { pending = runner(request); } catch (e) { return fail(e); }
+    if (pending && typeof pending.then === 'function') return pending.then(done, fail);
+    return done(pending);
   }
 
   // Normaliza texto para comparar nombres de proyecto, pestañas, canales o propiedades.

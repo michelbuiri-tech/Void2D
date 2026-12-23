@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { Worker } from 'node:worker_threads';
 import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
 import { normalizeMapPhysics } from './src/core/map-defs.js';
 import {
@@ -15,6 +16,7 @@ import {
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 import { normalizeRoomWorld, roomWorldKey, ROOM_AUTOSAVE_MS } from './src/net/room-world.js';
 import { cleanPlayerName, isPlayerBanned, nextOwnerId, makeRoster } from './src/net/room-roster.js';
+import { normalizeLoadTestRequest, loadTestResultLine } from './src/net/load-test.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8080;
@@ -937,10 +939,10 @@ function readJsonBody(req, limit = 262144) {
         const text = Buffer.concat(chunks).toString('utf8');
         resolve(text ? JSON.parse(text) : {});
       } catch (err) {
-        reject(new Error('JSON inválido en la petición de IA.'));
+        reject(new Error('JSON inválido en la petición.'));
       }
     });
-    req.on('error', () => reject(new Error('No se pudo leer la petición de IA.')));
+    req.on('error', () => reject(new Error('No se pudo leer la petición.')));
   });
 }
 
@@ -1034,6 +1036,121 @@ async function handleAiApi(req, res, pathname, url) {
   }
 }
 
+// Prueba de carga: simula salas a 60 Hz en un hilo de trabajo aparte para no
+// bloquear el bucle principal ni tocar las salas reales. Se lanza por HTTP y
+// se consulta su estado o su último resultado; sólo hay un trabajo a la vez.
+const loadTest = {
+  running: false, request: null, result: null, error: '',
+  startedAt: 0, finishedAt: 0, worker: null, watchdog: null,
+};
+
+function loadTestStatePayload() {
+  const now = Date.now();
+  const running = loadTest.running;
+  const state = running ? 'running' : loadTest.error ? 'error' : loadTest.result ? 'done' : 'idle';
+  return {
+    ok: true,
+    state, running,
+    request: loadTest.request,
+    result: loadTest.result,
+    error: loadTest.error,
+    startedAt: loadTest.startedAt,
+    finishedAt: loadTest.finishedAt,
+    elapsedMs: running ? Math.max(0, now - loadTest.startedAt) : (loadTest.finishedAt ? Math.max(0, loadTest.finishedAt - loadTest.startedAt) : 0),
+  };
+}
+
+function startLoadTestJob(raw) {
+  if (loadTest.running) return { ok: false, status: 409, error: 'Ya hay una prueba de carga en marcha.' };
+  const request = normalizeLoadTestRequest(raw);
+  const startedAt = Date.now();
+  loadTest.running = true;
+  loadTest.request = { rooms: request.rooms, seconds: request.seconds };
+  loadTest.result = null;
+  loadTest.error = '';
+  loadTest.startedAt = startedAt;
+  loadTest.finishedAt = 0;
+  let worker;
+  try {
+    worker = new Worker(new URL('./loadtest-worker.mjs', import.meta.url), {
+      workerData: { rooms: request.rooms, seconds: request.seconds },
+    });
+  } catch (err) {
+    loadTest.running = false;
+    loadTest.finishedAt = Date.now();
+    loadTest.error = `No se pudo iniciar el hilo de la prueba de carga: ${err?.message || err}.`;
+    return { ok: false, status: 500, error: loadTest.error };
+  }
+  loadTest.worker = worker;
+  let settled = false;
+  const finish = (patch) => {
+    if (settled) return;
+    settled = true;
+    if (loadTest.watchdog) { clearTimeout(loadTest.watchdog); loadTest.watchdog = null; }
+    loadTest.running = false;
+    loadTest.worker = null;
+    loadTest.finishedAt = Date.now();
+    if (patch.result) {
+      const result = { ...patch.result, startedAt, finishedAt: loadTest.finishedAt };
+      loadTest.result = result;
+      loadTest.error = '';
+      console.log(`[probon] ${loadTestResultLine(result)}`);
+    } else {
+      loadTest.result = null;
+      loadTest.error = String(patch.error || 'La prueba de carga falló.');
+      console.error(`[probon] ${loadTest.error}`);
+    }
+    try { worker.terminate(); } catch (err) { /* ya terminado */ }
+  };
+  worker.on('message', (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'done' && msg.result) finish({ result: msg.result });
+    else if (msg.t === 'error') finish({ error: msg.error || 'La prueba de carga falló en el hilo de trabajo.' });
+  });
+  worker.on('error', (err) => finish({ error: `La prueba de carga falló: ${err?.message || err}.` }));
+  worker.on('exit', (code) => {
+    if (!settled) finish({ error: `La prueba de carga terminó sin resultado (código ${code}).` });
+  });
+  loadTest.watchdog = setTimeout(() => {
+    if (!settled) finish({ error: 'La prueba de carga superó el tiempo límite.' });
+  }, Math.max(15000, (request.seconds + 10) * 1000));
+  if (loadTest.watchdog.unref) loadTest.watchdog.unref();
+  return { ok: true, status: 202, state: loadTestStatePayload() };
+}
+
+async function handleLoadTestApi(req, res, pathname, url) {
+  if (req.method === 'GET') {
+    const run = String(url?.searchParams?.get('run') || '').toLowerCase();
+    if (run && run !== '0' && run !== 'false' && run !== 'off') {
+      const params = {
+        rooms: url.searchParams.get('rooms') ?? undefined,
+        seconds: url.searchParams.get('seconds') ?? undefined,
+      };
+      const started = startLoadTestJob(params);
+      if (!started.ok) {
+        sendApi(res, started.status, { ...loadTestStatePayload(), ok: false, error: started.error });
+        return;
+      }
+      sendApi(res, 202, started.state);
+      return;
+    }
+    sendApi(res, 200, loadTestStatePayload());
+    return;
+  }
+  if (req.method !== 'POST') {
+    sendApi(res, 405, { ok: false, error: 'Usa GET o POST en /api/loadtest.' });
+    return;
+  }
+  let body;
+  try { body = await readJsonBody(req); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+  const started = startLoadTestJob(body || {});
+  if (!started.ok) {
+    sendApi(res, started.status, { ...loadTestStatePayload(), ok: false, error: started.error });
+    return;
+  }
+  sendApi(res, 202, started.state);
+}
+
 const server = http.createServer((req, res) => {
   let pathname;
   let parsedUrl;
@@ -1046,6 +1163,12 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/ai') {
     handleAiApi(req, res, pathname, parsedUrl).catch((err) => {
       try { sendApi(res, 500, { ok: false, error: err?.message || 'Error interno del puente IA.' }); } catch (e) { /* ignorar */ }
+    });
+    return;
+  }
+  if (pathname === '/api/loadtest') {
+    handleLoadTestApi(req, res, pathname, parsedUrl).catch((err) => {
+      try { sendApi(res, 500, { ok: false, error: err?.message || 'Error interno de la prueba de carga.' }); } catch (e) { /* ignorar */ }
     });
     return;
   }
