@@ -111,6 +111,7 @@ export class Editor {
     this.focus = options.focus;
     this.diagnostics = options.diagnostics || null;
     this.onToast = options.onToast || (() => {});
+    this.onApplied = options.onApplied || (() => {});
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
     this.onHome = options.onHome || null;
@@ -1785,6 +1786,7 @@ export class Editor {
       }
       if (status) status.textContent = ok ? 'Aplicado en caliente. El mod está activo.' : `Error: ${updated?.error || 'no se pudo cargar'}`;
       this.onToast(ok ? `Mod recargado: ${m.name}` : `Error en ${m.name}: ${updated?.error}`);
+      if (ok) this.onApplied?.(`Mod recargado: ${m.name}`);
       if (info) info.textContent = `${updated.file} · capa ${updated.layer} · ${updated.enabled ? 'activo' : 'inactivo'}`;
       this.audio?.ui(ok ? 'click' : 'error');
     });

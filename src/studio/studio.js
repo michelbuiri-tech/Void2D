@@ -52,6 +52,7 @@ export class Studio {
     this.diagnostics = options.diagnostics || null;
     this.optimizer = options.optimizer || null;
     this.onToast = options.onToast || (() => {});
+    this.onApplied = options.onApplied || (() => {});
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
     this.onHome = options.onHome || null;
@@ -468,7 +469,11 @@ export class Studio {
   _recordHistory(label, domain = 'general', coalesceKey = '') {
     if (!this.history) return false;
     const options = coalesceKey ? { coalesceKey, withinMs: 900 } : {};
-    return this.history.record(String(label || 'Cambio'), domain, options);
+    const text = String(label || 'Cambio');
+    const ok = this.history.record(text, domain, options);
+    // El cambio ya está aplicado al mundo y a la vista: aviso visible.
+    if (ok) this.onApplied?.(text, domain);
+    return ok;
   }
 
   _applyHistoryMap(map) {
@@ -634,6 +639,7 @@ export class Studio {
     if (!done) { this.onToast('Nada que deshacer.'); return false; }
     this.log(`Deshecho: ${done.label} (${done.domain}).`, 'warn');
     this.onToast(`Deshecho: ${done.label}.`);
+    this.onApplied?.(`Deshecho: ${done.label}`, done.domain);
     if (this.openState) this.onLive();
     return true;
   }
@@ -643,6 +649,7 @@ export class Studio {
     if (!done) { this.onToast('Nada que rehacer.'); return false; }
     this.log(`Rehecho: ${done.label} (${done.domain}).`, 'ok');
     this.onToast(`Rehecho: ${done.label}.`);
+    this.onApplied?.(`Rehecho: ${done.label}`, done.domain);
     if (this.openState) this.onLive();
     return true;
   }
@@ -1286,7 +1293,11 @@ export class Studio {
         const err = entry.results.length - ok;
         setBridgeStatus(entry.results.length ? `Ejecutadas ${ok} orden(es)${err ? `, ${err} error(es)` : ''}.` : 'Respuesta leída sin órdenes para ejecutar.');
         this.onToast(entry.results.length ? `IA externa: ${ok} orden(es) aplicada(s).` : 'IA externa: sin cambios.');
-        if (ok) this._recordHistory(`IA externa: ${ok} orden${ok === 1 ? '' : 'es'}`, 'ia');
+        if (ok) {
+          const label = `IA externa: ${ok} orden${ok === 1 ? '' : 'es'}`;
+          const recorded = this._recordHistory(label, 'ia');
+          if (!recorded) this.onApplied?.(label, 'ia');
+        }
       } catch (err) {
         setBridgeStatus(`Error en la respuesta: ${err.message}`);
         this.onToast(`IA externa: ${err.message}`);
@@ -1309,7 +1320,11 @@ export class Studio {
         const ok = entry.results.filter((r) => r.ok).length;
         setBridgeStatus(`IA conectada: ${ok} orden(es) aplicada(s).`);
         this.onToast(`IA externa: ${ok} orden(es) aplicada(s).`);
-        if (ok) this._recordHistory(`IA externa: ${ok} orden${ok === 1 ? '' : 'es'}`, 'ia');
+        if (ok) {
+          const label = `IA externa: ${ok} orden${ok === 1 ? '' : 'es'}`;
+          const recorded = this._recordHistory(label, 'ia');
+          if (!recorded) this.onApplied?.(label, 'ia');
+        }
       } catch (err) {
         bPrompt.value = this.aiBridge.buildPrompt(bRole.value, task, provider);
         setBridgeStatus(`${err.message} Prompt manual listo para copiar.`);
@@ -1343,6 +1358,7 @@ export class Studio {
         if (res.value && res.value !== 'undefined' && res.value !== 'null') parts.push(`resultado: ${res.value}`);
         if (codeStatus) codeStatus.textContent = `ok · ${parts.join(' · ')}.`;
         this.onToast(res.hooks?.length ? `Código del motor ejecutado · ${res.hooks.length} evento(s) activos.` : 'Código del motor ejecutado.');
+        this.onApplied?.('Código del motor ejecutado', 'código');
         for (const ev of res.hooks || []) this.log(`Código del motor · on("${ev}") activo.`, 'ok');
         this.onLive();
       } else {
@@ -1390,7 +1406,11 @@ export class Studio {
     this._renderAiMessages();
     const input = this._q('#studioAiInput');
     if (input) input.focus();
-    this._recordHistory(`IA: ${String(text).trim().slice(0, 40)}`, 'ia');
+    const changed = Array.isArray(res.actions) && res.actions.length > 0;
+    const label = `IA: ${String(text).trim().slice(0, 40)}`;
+    const recorded = this._recordHistory(label, 'ia');
+    // La IA local aplica al instante aunque el historial no cambie (p. ej. clima).
+    if (changed && !recorded) this.onApplied?.(label, 'ia');
     this.onLive();
   }
 
@@ -1674,6 +1694,7 @@ export class Studio {
       if (!options.silent) {
         this.log(`Proyecto cargado: ${this.projectName}.`, 'ok');
         this.onToast('Proyecto cargado: grafo, galería, datos, UI, fuentes SDF, shader 2D, código del motor y mods.');
+        this.onApplied?.(`Proyecto cargado: ${this.projectName}`, 'proyecto');
         // Cargar o importar un proyecto completo reinicia la línea base del historial.
         this.history?.seed('Proyecto cargado');
       }

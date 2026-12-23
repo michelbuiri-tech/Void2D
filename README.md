@@ -8,9 +8,9 @@ Probon es un motor 2D determinista y un conjunto de herramientas para crear jueg
 - En local: `node server.mjs` (Node 22) y abre `http://localhost:8080`.
 - No hay dependencias npm ni paso de build: todo es JavaScript ES Modules y WebGL2.
 
-## Inicio y uso fácil (estilo Godot, verde y negro)
+## Inicio y uso fácil (identidad Probon: hueso y resina)
 
-Al abrir la app aparece la pantalla **Inicio**, con un aspecto sobrio y profesional al estilo de Godot: fondo oscuro, paneles planos y acentos verde apagado, sin emojis. Cada botón lleva un icono de línea (`src/ui/icons.js`) y su nombre, para entrar a todo sin buscar entre menús:
+Al abrir la app aparece la pantalla **Inicio**, con un aspecto sobrio y profesional de identidad propia («Hueso y resina»): fondo de pizarra profunda, paneles elevados, texto hueso, teclas de resina ámbar con canto duro, jade para lo que está en vivo y coral para peligro, sin emojis. Cada botón lleva un icono de línea (`src/ui/icons.js`) y su nombre, para entrar a todo sin buscar entre menús:
 
 - **Jugar**: entra directo al mundo. Debajo hay doce accesos en tarjetas horizontales con icono de línea: Mapa, Datos, Rig, Animación, UI, Partículas, Física, Galería, Shader, IA, Versiones y Scripts; y al pie Guardar, Ajustes y Amigos.
 - **Todo se ve sin deslizar la página**: la interfaz ocupa exactamente la pantalla (sin scroll ni zoom del navegador; los campos usan 16px en móvil para que iOS no amplíe la página al escribir) y cada panel tiene su propio scroll interno si hace falta.
@@ -18,7 +18,7 @@ Al abrir la app aparece la pantalla **Inicio**, con un aspecto sobrio y profesio
 - **Controles claros**: barra del juego con iconos de línea (Inicio, Crear, Guardar, Pausa, Ajustes, Amigos), Diario/Vida/Energía/Hambre con iconos y barras más gruesas, botones táctiles grandes con icono y texto (Usar, Construir, Crafteo, Atacar), joystick más grande y hotbar en dos filas (5 + 4) siempre visible.
 - **Editor y Studio cómodos**: pestañas del editor en cuadrícula con icono y nombre (Mapa, Datos, Rig, Animación, UI, Partículas, Física, Script, Importar, Consola, Perfil, Inspector), secciones en tarjetas, controles y textos más grandes, y labels legibles en todos los paneles.
 
-Todo el aspecto visual se define en `theme-godot.css`, que se carga después de `styles.css` y sustituye colores, botones, paneles, HUD y ventanas por la paleta verde y negra sin tocar la disposición ni los tamaños de la interfaz.
+Todo el aspecto visual de Probon se define en `theme-probon.css`, que se carga después de `styles.css` y `theme-godot.css`: paleta propia (pizarra, hueso, ámbar, jade y coral), tipografía redondeada, iconos de trazo de 2 px, teclas con canto duro y paneles con esquina cortada, con las mismas reglas en Inicio, editor, Studio, galería, historial, HUD y multijugador. En teléfono las teclas miden 44-48 px, las pestañas del editor se ven todas en dos filas y las acciones del Studio se reparten en dos filas sin cortarse. Cada cambio aplicado en vivo (mapa, datos, UI, tema, shader, galería, código del motor o mod) se ve al instante en el proyecto sin reiniciar y muestra el aviso «En vivo» bajo la barra con lo que se aplicó.
 
 ## Controles del juego de ejemplo
 
@@ -185,7 +185,7 @@ eval = 2 + 3 * 4
 ## Estructura
 
 ```text
-index.html, styles.css, theme-godot.css, icon.svg, manifest.webmanifest
+index.html, styles.css, theme-godot.css, theme-probon.css, icon.svg, manifest.webmanifest
 src/main.js                  aplicación, HUD, paneles y arranque
 src/engine.js                orquestador de runtime
 src/core/                    ECS, chunks, física, colliders, sensores, zonas y joints del mapa en runtime, pathfinding, guardado, profiler, scripting base, optimizador y localizador de errores

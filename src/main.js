@@ -50,6 +50,7 @@ const chatBubbleEls = new Map();
 const playerLabelEls = new Map();
 let activeModal = null;
 let toastTimer = 0;
+let liveAppliedTimer = 0;
 let subtitleTimer = 0;
 let hudState = null;
 let lastHudDraw = 0;
@@ -117,6 +118,39 @@ function toast(message) {
   el.classList.add('show');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+}
+
+// Aviso visible de lo que se aplicó en vivo (mapa, datos, UI, shader, galería,
+// texto o estilo): se coloca bajo la barra visible y se va solo.
+function appliedNotice(label) {
+  const el = $('liveApplied'), txt = $('liveAppliedText');
+  if (!el || !txt) return;
+  const text = String(label || 'Cambio aplicado').trim();
+  if (!text) return;
+  txt.textContent = text;
+  // En el Studio se muestra sobre el borde inferior del viewport (sin tapar la
+  // barra ni el dock); en el juego, bajo la barra superior; en el editor, arriba.
+  let top = 12;
+  const studioEl = $('studio');
+  if (studioEl && !studioEl.classList.contains('hidden')) {
+    const vp = studioEl.querySelector('.studio-viewport');
+    const vr = vp ? vp.getBoundingClientRect() : null;
+    if (vr && vr.height > 0 && vr.width > 0) top = Math.max(12, Math.round(vr.bottom - 42));
+  } else {
+    const topbar = $('topbar');
+    if (topbar) {
+      const r = topbar.getBoundingClientRect();
+      if (r.height > 0 && r.width > 0) top = Math.round(r.bottom + 8);
+    }
+  }
+  el.style.top = `${top}px`;
+  el.classList.remove('hidden');
+  el.classList.remove('show');
+  void el.offsetWidth;
+  el.classList.add('show');
+  el.dataset.at = String(Date.now());
+  clearTimeout(liveAppliedTimer);
+  liveAppliedTimer = setTimeout(() => { el.classList.remove('show'); }, 2200);
 }
 
 function subtitle(text, seconds = 2.5) {
@@ -1603,6 +1637,7 @@ async function boot() {
   editor = new Editor({
     engine, game, mods, audio, ui, focus, diagnostics,
     onToast: (m) => toast(m),
+    onApplied: (m) => appliedNotice(m),
     onSubtitle: (t, s) => subtitle(t, s),
     onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
@@ -1611,6 +1646,7 @@ async function boot() {
   studio = new Studio({
     engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,
     onToast: (m) => toast(m),
+    onApplied: (m) => appliedNotice(m),
     onSubtitle: (t, s) => subtitle(t, s),
     onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
