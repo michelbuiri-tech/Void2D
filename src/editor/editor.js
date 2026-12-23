@@ -1726,6 +1726,15 @@ export class Editor {
 
   // ---------- Script / Mods ----------
   _buildScriptTab() {
+    if (!this.mods) {
+      this.bodyEl.innerHTML = `
+        <div class="editor-section">
+          <h3>Script / Mods</h3>
+          <p class="muted">Este proyecto 2D vacío no carga mods ni el mundo de la colonia. Crea un proyecto «Colonia de ejemplo» para programar mods por capas.</p>
+        </div>`;
+      this._updateScriptSuggestions = () => {};
+      return;
+    }
     const mods = this.mods.list();
     if (!mods.some((m) => m.id === this.currentModId)) this.currentModId = mods[0]?.id || '';
     const mod = this.mods.get(this.currentModId);
@@ -1853,6 +1862,24 @@ export class Editor {
     try { return JSON.parse(JSON.stringify(this.atlasImports || [])); } catch (err) { return []; }
   }
 
+  // Nombres de los frames importados que ya están en el atlas en vivo: los usa
+  // la escena 2D vacía para ofrecer los sprites que se pueden colocar.
+  getImportedFrameNames() {
+    const names = [];
+    const seen = new Set();
+    const frames = this.engine?.atlas?.frames || null;
+    const sheets = (this.atlasImports || []).filter((rec) => rec.kind !== 'grid' || this.readyGridSheets.has(rec));
+    for (const rec of sheets) {
+      for (const name of rec.frameNames || []) {
+        if (seen.has(name)) continue;
+        if (frames && !frames[name]) continue;
+        seen.add(name);
+        names.push(name);
+      }
+    }
+    return names;
+  }
+
   _registerAtlasRecord(record, image) {
     const res = importAtlasSheet(record.kind || 'aseprite', record.jsonText, image, this.engine, this.game);
     record.frameNames = res.names;
@@ -1867,6 +1894,7 @@ export class Editor {
     const sheets = (this.atlasImports || []).filter((rec) => rec.kind !== 'grid' || this.readyGridSheets.has(rec));
     this.getStudio?.()?.gallery?.setGridSheets(this.engine.atlas, sheets.filter((rec) => rec.kind === 'grid'),
       (name) => this._spawnImportedSprite(name));
+    this.getStudio?.()?.refreshBlankScene?.();
     const select = this.bodyEl?.querySelector('#importFrameSelect');
     const summary = this.bodyEl?.querySelector('#importAtlasSummary');
     const spawn = this.bodyEl?.querySelector('#importSpawn');
@@ -1914,6 +1942,18 @@ export class Editor {
     if (!this.engine.atlas.frames || !this.engine.atlas.frames[frameName]) {
       this.onToast(`El frame "${frameName}" aún no está en el atlas; reimporta el PNG.`);
       return false;
+    }
+    // En un proyecto 2D vacío el sprite se coloca en la escena editable.
+    if (this.game.mode === 'blank' && typeof this.game.addSceneSprite === 'function') {
+      const rec = this.game.addSceneSprite(frameName);
+      if (!rec) {
+        this.onToast(`No se pudo colocar "${frameName}" en la escena 2D.`);
+        return false;
+      }
+      this.game._hudDirty = true;
+      this.getStudio?.()?.refreshBlankScene?.();
+      this.onToast(`Sprite "${frameName}" colocado en la escena 2D.`);
+      return true;
     }
     let pt = { tx: 0, ty: 0 };
     try {
@@ -2571,6 +2611,10 @@ export class Editor {
     // La confirmación de borrado (project delete) solo vale para la misma línea.
     if (this.consoleConfirm && this.consoleConfirm.line !== trimmed) this.consoleConfirm = null;
     if (trimmed.startsWith('=')) {
+      if (!this.mods || typeof this.mods.runREPL !== 'function') {
+        this._log('El REPL no está disponible en este proyecto 2D vacío.', 'err');
+        return;
+      }
       try {
         const v = this.mods.runREPL(trimmed.slice(1));
         this._log(`= ${fmt(v)}`, 'ok');
@@ -2672,10 +2716,13 @@ export class Editor {
         break;
       }
       case 'mods': {
-        ok(this.mods.list().map((m) => `${m.id} (capa ${m.layer}, ${m.enabled ? 'activo' : 'inactivo'}${m.error ? ', error: ' + m.error : ''})`).join(' · '));
+        ok(this.mods
+          ? this.mods.list().map((m) => `${m.id} (capa ${m.layer}, ${m.enabled ? 'activo' : 'inactivo'}${m.error ? ', error: ' + m.error : ''})`).join(' · ')
+          : 'Sin mods en el proyecto 2D vacío.');
         break;
       }
       case 'reload_script': {
+        if (!this.mods) { err('El proyecto 2D vacío no carga mods.'); break; }
         const id = arg(1) || BUILTIN_MOD_ID;
         const okr = this.mods.reload(id);
         if (okr) ok(`Script recargado: ${id}`); else err(`Error al recargar ${id}: ${this.mods.get(id)?.error || 'no existe'}`);
@@ -2815,6 +2862,7 @@ export class Editor {
       case 'eval': {
         const code = rest(1);
         if (!code) { err(`Uso: ${usage('eval')}`); break; }
+        if (!this.mods || typeof this.mods.runREPL !== 'function') { err('El REPL no está disponible en este proyecto 2D vacío.'); break; }
         try { ok(fmt(this.mods.runREPL(code))); } catch (e) { err(e.message); }
         break;
       }

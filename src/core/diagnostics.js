@@ -118,7 +118,8 @@ export class ErrorLocator {
     }
     if (engine.lastError) push('error', String(engine.lastError).split('\n')[0], 'motor', 'Revisa el sistema que aparece en la pila.');
     if (game) {
-      if (!game.playerId || !game.ecs.alive[game.playerId]) push('error', 'El jugador no tiene entidad viva.', 'juego', 'Reinicia la partida o pulsa Run.');
+      const blank = game.mode === 'blank';
+      if (!blank && (!game.playerId || !game.ecs.alive[game.playerId])) push('error', 'El jugador no tiene entidad viva.', 'juego', 'Reinicia la partida o pulsa Run.');
       if (game.saveManager?.lastError) push('warn', `Guardado: ${game.saveManager.lastError}`, 'guardado', 'Revisa el espacio de localStorage o usa Exportar.');
       const ecs = game.ecs;
       if (ecs && game.engine) {
@@ -145,8 +146,8 @@ export class ErrorLocator {
       }
       if (game.engine) {
         const loaded = game.engine.stream.stats.loaded;
-        if (loaded === 0) push('warn', 'No hay chunks cargados alrededor del jugador.', 'chunks', 'Pulsa Run o teleporta al jugador a una zona válida.');
-        if (game.engine.stream.stats.pending > 64) push('warn', `Hay ${game.engine.stream.stats.pending} chunks pendientes en la cola.`, 'chunks', 'El optimizador puede reducir el radio de streaming.');
+        if (!blank && loaded === 0) push('warn', 'No hay chunks cargados alrededor del jugador.', 'chunks', 'Pulsa Run o teleporta al jugador a una zona válida.');
+        if (!blank && game.engine.stream.stats.pending > 64) push('warn', `Hay ${game.engine.stream.stats.pending} chunks pendientes en la cola.`, 'chunks', 'El optimizador puede reducir el radio de streaming.');
       }
     }
     if (mods) {

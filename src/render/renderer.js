@@ -705,6 +705,32 @@ export class Renderer {
     );
   }
 
+  // Dibuja el fondo del proyecto 2D vacío: un color plano y una cuadrícula de
+  // referencia que se mueve con la cámara. No consulta el mundo procedural.
+  drawBlankBackdrop(background = [0.01, 0.03, 0.05]) {
+    const cam = this.camera;
+    const zoom = cam.zoom;
+    const bg = this.atlas.frames.blank_bg || this.atlas.frame('missing');
+    const scale = (Math.max(this.cssWidth, this.cssHeight) * 1.25) / (bg.w * zoom) + 2;
+    this._quad(bg, cam.x, cam.y, scale, 0, 0, 0,
+      background[0], background[1], background[2], 1, 0, 0, 0, 0, 1, bg.h * zoom, 0);
+    const grid = this.atlas.frames.blank_grid;
+    if (!grid) { this.visibleTileCount++; return; }
+    const pxPerTile = TILE_PX * zoom;
+    const halfW = this.cssWidth / 2 / pxPerTile + 1;
+    const halfH = this.cssHeight / 2 / pxPerTile + 1;
+    const minTx = Math.floor(cam.x - halfW);
+    const maxTx = Math.ceil(cam.x + halfW);
+    const minTy = Math.floor(cam.y - halfH);
+    const maxTy = Math.ceil(cam.y + halfH);
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        this._quad(grid, tx, ty, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, grid.h * zoom, 0);
+        this.visibleTileCount++;
+      }
+    }
+  }
+
   drawTiles(world, time) {
     const cam = this.camera;
     const pxPerTile = TILE_PX * cam.zoom;

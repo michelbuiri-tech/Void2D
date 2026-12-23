@@ -19,6 +19,10 @@ import { icon } from '../ui/icons.js';
 import { UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 import { createData } from '../game/data.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
+import { defaultBlankScene } from '../game/blank.js';
+import {
+  normalizeProjectMode, PROJECT_MODE_BLANK, PROJECT_MODE_COLONY,
+} from './project-mode.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
@@ -61,12 +65,15 @@ export class Studio {
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
     this.onHome = options.onHome || null;
+    this.onPlay = typeof options.onPlay === 'function' ? options.onPlay : null;
+    this.onModeImport = typeof options.onModeImport === 'function' ? options.onModeImport : null;
     this.library = options.library || new ProjectLibrary();
     this.projects = this.library.list();
     this.projectId = this.library.activeId() || '';
     this.store = new ProjectStore({ key: this.library.projectKey(this.projectId), storage: this.library.storage });
     this.openState = false;
-    this.rightTab = 'ia';
+    this.rightTab = this.game?.mode === PROJECT_MODE_BLANK ? 'escena' : 'ia';
+    this.blankFrameChoice = '';
     this.mobileGraph = false;
     this.viewportEl = null;
     this._vpKey = 'full';
@@ -125,6 +132,11 @@ export class Studio {
     });
     this._bindEditorHistory();
     this.history.seed('Inicio');
+    if (this.game?.mode === PROJECT_MODE_BLANK) {
+      this.game.onSceneChange = () => {
+        if (this.openState && this.rightTab === 'escena') this.showRight('escena');
+      };
+    }
     this._createDom();
     this._bindHistoryKeys();
     this._onHistoryChange();
@@ -149,13 +161,15 @@ export class Studio {
 
   // Contenido limpio de un proyecto nuevo: datos, UI, grafo, galería y física
   // de fábrica, sin restos del proyecto que estuviera abierto.
-  newProjectContent(name = '') {
+  newProjectContent(name = '', mode = PROJECT_MODE_COLONY) {
     const clean = String(name || '').trim().slice(0, 40) || 'Proyecto';
+    const projectMode = normalizeProjectMode(mode);
     let pixel = null;
     try { pixel = JSON.parse(JSON.stringify(this._defaultPixel || this.gallery?.toJSON?.() || null)); } catch (err) { pixel = null; }
     if (!pixel) { try { pixel = new PixelGallery({}).toJSON(); } catch (err) { pixel = null; } }
     return {
       name: clean,
+      mode: projectMode,
       seed: 1337,
       data: createData(),
       uiLayout: UI_LAYOUT_DEFAULT,
@@ -171,6 +185,7 @@ export class Studio {
       autotile: defaultAutotileRules(),
       wang: defaultWangRules(),
       mapPhysics: { version: 1, colliders: [], joints: [] },
+      blankScene: projectMode === PROJECT_MODE_BLANK ? defaultBlankScene() : null,
     };
   }
 
@@ -196,6 +211,12 @@ export class Studio {
   }
 
   _q(sel) { return this.root?.querySelector(sel) || null; }
+
+  isBlankProject() { return this.game?.mode === PROJECT_MODE_BLANK; }
+
+  _rightTabs() {
+    return this.isBlankProject() ? [['escena', 'Escena'], ...RIGHT_TABS] : RIGHT_TABS;
+  }
 
   _createDom() {
     const root = document.createElement('div');
@@ -237,7 +258,9 @@ export class Studio {
       </header>
       <div class="studio-body">
         <nav class="studio-mobile-dock" id="studioMobileDock" aria-label="Secciones del Studio">
-          <button type="button" data-mobile-graph data-focusable><span aria-hidden="true">${icon('sitemap')}</span><small>Escena</small></button>
+          ${this.isBlankProject()
+            ? `<button type="button" data-right="escena" data-focusable><span aria-hidden="true">${icon('layout')}</span><small>Escena</small></button>`
+            : `<button type="button" data-mobile-graph data-focusable><span aria-hidden="true">${icon('sitemap')}</span><small>Escena</small></button>`}
           <button type="button" data-right="ia" data-focusable><span aria-hidden="true">${icon('cpu')}</span><small>IA</small></button>
           <button type="button" data-right="inspector" data-focusable><span aria-hidden="true">${icon('search')}</span><small>Inspector</small></button>
           <button type="button" data-right="gallery" data-focusable><span aria-hidden="true">${icon('image')}</span><small>Galería</small></button>
@@ -258,7 +281,7 @@ export class Studio {
         </main>
         <aside class="studio-dock studio-right" aria-label="Inspector, IA, galería y diagnóstico">
           <nav class="studio-right-tabs" id="studioRightTabs" aria-label="Paneles del Studio">
-            ${RIGHT_TABS.map(([id, name]) => `<button type="button" data-right="${id}" data-focusable>${name}</button>`).join('')}
+            ${this._rightTabs().map(([id, name]) => `<button type="button" data-right="${id}" data-focusable>${name}</button>`).join('')}
           </nav>
           <div id="studioRightBody" class="studio-right-body"></div>
         </aside>
@@ -289,14 +312,23 @@ export class Studio {
     root.querySelector('#studioImport')?.addEventListener('click', () => root.querySelector('#studioProjectFile')?.click());
     root.querySelector('#studioOptimize')?.addEventListener('click', () => { this.optimizeNow(); });
     root.querySelector('#studioShader')?.addEventListener('click', () => this.openShader());
-    root.querySelector('#studioPlay')?.addEventListener('click', () => this.close());
+    root.querySelector('#studioPlay')?.addEventListener('click', () => {
+      if (this.isBlankProject() && typeof this.onPlay === 'function') this.onPlay();
+      else this.close();
+    });
     const file = root.querySelector('#studioProjectFile');
     if (file) file.addEventListener('change', async () => {
       const f = file.files && file.files[0];
       if (!f) return;
       try {
         const data = await this.store.readFile(f);
-        this.applyProject(data);
+        const nextMode = normalizeProjectMode(data?.mode);
+        const curMode = normalizeProjectMode(this.game?.mode);
+        if (nextMode !== curMode && typeof this.onModeImport === 'function') {
+          this.onModeImport(data);
+        } else {
+          this.applyProject(data);
+        }
       } catch (err) {
         this.onToast(`No se pudo importar el proyecto: ${err.message}`);
         this.log(`Importación fallida: ${err.message}`, 'err');
@@ -451,14 +483,15 @@ export class Studio {
   }
 
   showRight(tab) {
-    if (!RIGHT_TABS.some(([id]) => id === tab)) return;
+    if (!this._rightTabs().some(([id]) => id === tab)) return;
     this.rightTab = tab;
     this.mobileGraph = false;
     this._refreshRightTabs();
     const body = this._q('#studioRightBody');
     if (!body) return;
     body.innerHTML = '';
-    if (tab === 'ia') this._renderAi(body);
+    if (tab === 'escena') this._renderBlankScene(body);
+    else if (tab === 'ia') this._renderAi(body);
     else if (tab === 'inspector') this._renderInspector(body);
     else if (tab === 'gallery') {
       this.gallery.mount(body, { onSaveProject: () => this.saveAll() });
@@ -467,6 +500,118 @@ export class Studio {
     else if (tab === 'errors') this._renderErrors(body);
     else if (tab === 'optimizer') this._renderOptimizer(body);
     this._fitViewport();
+  }
+
+  refreshBlankScene() {
+    if (this.openState && this.rightTab === 'escena' && this.isBlankProject()) this.showRight('escena');
+  }
+
+  _renderBlankScene(body) {
+    if (!this.isBlankProject() || !body) return;
+    const game = this.game;
+    const scene = game.getScene ? game.getScene() : { sprites: [], controlledId: '' };
+    const atlas = this.engine?.atlas;
+    const imported = this.editor?.getImportedFrameNames ? this.editor.getImportedFrameNames() : [];
+    const frames = imported.filter((name) => atlas?.frames && atlas.frames[name]);
+    if (!frames.includes(this.blankFrameChoice)) this.blankFrameChoice = frames[0] || '';
+    const sprites = Array.isArray(scene.sprites) ? scene.sprites : [];
+    const controlled = scene.controlledId || sprites[0]?.id || '';
+    const cam = scene.camera && typeof scene.camera === 'object' ? scene.camera : { x: 0, y: 0, zoom: 1.5 };
+    const rows = sprites.map((rec) => {
+      const isCtrl = rec.id === controlled;
+      return `
+        <div class="blank-sprite-row${isCtrl ? ' controlled' : ''}" data-blank-sprite="${esc(rec.id)}">
+          <div class="blank-sprite-copy">
+            <strong>${esc(rec.name)}</strong>
+            <small>${esc(rec.frame)}${isCtrl ? ' · se mueve al probar' : ''}</small>
+          </div>
+          <div class="blank-sprite-fields">
+            <label>X<input type="number" step="0.25" value="${Number(rec.x).toFixed(2)}" data-blank-x="${esc(rec.id)}" aria-label="X de ${esc(rec.name)}"></label>
+            <label>Y<input type="number" step="0.25" value="${Number(rec.y).toFixed(2)}" data-blank-y="${esc(rec.id)}" aria-label="Y de ${esc(rec.name)}"></label>
+          </div>
+          <div class="tool-row">
+            <button type="button" class="btn ghost small${isCtrl ? ' active' : ''}" data-blank-control="${esc(rec.id)}" data-focusable aria-pressed="${isCtrl ? 'true' : 'false'}">${isCtrl ? 'Controlado' : 'Mover al probar'}</button>
+            <button type="button" class="btn ghost small" data-blank-remove="${esc(rec.id)}" data-focusable aria-label="Quitar ${esc(rec.name)}">${icon('trash')}<span>Quitar</span></button>
+          </div>
+        </div>`;
+    }).join('');
+    body.innerHTML = `
+      <div class="studio-panel-head">
+        <div><strong>ESCENA 2D</strong><small>escena inicial · fondo y cámara</small></div>
+        <span class="badge">2D vacío</span>
+      </div>
+      <p class="muted blank-scene-meta">Fondo ${esc(scene.background || '#0b2033')} · cámara (${Number(cam.x || 0).toFixed(1)}, ${Number(cam.y || 0).toFixed(1)}) · zoom ${Number(cam.zoom || 1.5).toFixed(2)}×</p>
+      <div class="studio-insp-section blank-scene-section">
+        <h3>Colocar sprite importado</h3>
+        <div class="field-row"><label for="blankFrameSel">Frame</label>
+          <select id="blankFrameSel" ${frames.length ? '' : 'disabled'}>
+            ${frames.length ? frames.map((name) => `<option value="${esc(name)}"${name === this.blankFrameChoice ? ' selected' : ''}>${esc(name)}</option>`).join('') : '<option value="">Sin frames importados</option>'}
+          </select>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="blankAddSprite" data-focusable ${frames.length ? '' : 'disabled'}>Colocar sprite</button>
+          <button type="button" class="btn ghost small" id="blankImportFrames" data-focusable>Importar PNG</button>
+        </div>
+        <p class="muted">${frames.length ? 'Elige un frame de la hoja PNG importada y colócalo en la escena. También puedes crearlo desde Herramientas → Importar.' : 'Importa una hoja PNG (cuadrícula, Aseprite o TexturePacker) para tener frames que colocar.'}</p>
+      </div>
+      <div class="studio-insp-section blank-scene-section">
+        <h3>Sprites de la escena (${sprites.length})</h3>
+        <div class="blank-sprite-list">${rows || '<p class="muted">Aún no hay sprites. Importa una hoja PNG y coloca uno.</p>'}</div>
+      </div>
+      <div class="studio-insp-section blank-scene-section">
+        <div class="tool-row">
+          <button type="button" class="btn accent" id="blankTestBtn" data-focusable ${sprites.length ? '' : 'disabled'}>${icon('play')}<span>Probar escena</span></button>
+        </div>
+        <p class="muted">Al probar, mueve el sprite controlado con WASD, flechas, mando o el joystick táctil. Después vuelve a editar para colocarlo en otra posición; la escena guardada no cambia al probar.</p>
+      </div>
+    `;
+    const sel = body.querySelector('#blankFrameSel');
+    sel?.addEventListener('change', () => { this.blankFrameChoice = sel.value; });
+    body.querySelector('#blankAddSprite')?.addEventListener('click', () => {
+      const frame = this.blankFrameChoice || frames[0] || '';
+      if (!frame) { this.onToast('Importa primero una hoja PNG.'); return; }
+      const rec = game.addSceneSprite(frame);
+      if (!rec) { this.onToast('No se pudo colocar el sprite en la escena.'); return; }
+      this.onToast(`Sprite "${frame}" colocado en la escena.`);
+      this.audio?.ui('click');
+      this.onLive();
+    });
+    body.querySelector('#blankImportFrames')?.addEventListener('click', () => {
+      this.audio?.ui('click');
+      this.openClassic('importar');
+    });
+    body.querySelector('#blankTestBtn')?.addEventListener('click', () => {
+      if (typeof this.onPlay === 'function') this.onPlay();
+      else this.close();
+    });
+    for (const btn of body.querySelectorAll('[data-blank-control]')) {
+      btn.addEventListener('click', () => {
+        game.setControlledSprite(btn.dataset.blankControl);
+        this.audio?.ui('click');
+        this.onLive();
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-remove]')) {
+      btn.addEventListener('click', () => {
+        game.removeSceneSprite(btn.dataset.blankRemove);
+        this.onToast('Sprite quitado de la escena.');
+        this.audio?.ui('click');
+        this.onLive();
+      });
+    }
+    const applyPos = (input) => {
+      const id = input.dataset.blankX ? input.dataset.blankX : input.dataset.blankY;
+      const xI = body.querySelector(`[data-blank-x="${id}"]`);
+      const yI = body.querySelector(`[data-blank-y="${id}"]`);
+      const x = parseFloat(xI?.value);
+      const y = parseFloat(yI?.value);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      game.updateSceneSprite(id, { x, y });
+      this.onLive();
+    };
+    for (const input of body.querySelectorAll('[data-blank-x],[data-blank-y]')) {
+      input.addEventListener('change', () => applyPos(input));
+    }
   }
 
   _onGraphSelect(node) {
@@ -1047,7 +1192,12 @@ export class Studio {
     const ab = this._q('#studioAiBadge');
     if (ab) { ab.textContent = this.ai.enabled ? 'IA activa' : 'IA pausada'; ab.className = `pill${this.ai.enabled ? ' good' : ''}`; }
     set('studioGraphInfo', `${this.graph.nodes.size} nodos · ${this.graph.edges.length} conexiones`);
-    set('studioViewportInfo', `${Math.round(this.engine.fps || 60)} FPS · ${this.engine.renderer?.drawCalls || 0} draw calls · ${this.engine.stream?.stats.loaded || 0} chunks`);
+    if (this.isBlankProject()) {
+      const sprites = this.game.scene?.sprites?.length || 0;
+      set('studioViewportInfo', `escena 2D · ${sprites} sprite${sprites === 1 ? '' : 's'} · ${Math.round(this.engine.fps || 60)} FPS · ${this.engine.renderer?.drawCalls || 0} draw calls`);
+    } else {
+      set('studioViewportInfo', `${Math.round(this.engine.fps || 60)} FPS · ${this.engine.renderer?.drawCalls || 0} draw calls · ${this.engine.stream?.stats.loaded || 0} chunks`);
+    }
     if (this.rightTab === 'inspector' && this.openState) {
       // refresco ligero del inspector sin tocar el foco de los inputs
       const live = this._q('#studioInspectorLive');
@@ -1111,7 +1261,10 @@ export class Studio {
     const g = this.game, e = this.engine, a = this.audio;
     if (node.kind === 'player') {
       add('Ir al jugador', () => { const p = g._entityTile(g.playerId); e.camera.x = p.tx + 0.5; e.camera.y = p.ty + 0.5; this.onToast('Cámara centrada en el jugador.'); });
-      add('Vida al máximo', () => { const h = g.ecs.component('health'); h.hp[g.playerId] = h.maxHp[g.playerId]; g._hudDirty = true; this.onToast('Vida restaurada.'); });
+      add('Vida al máximo', () => {
+        if (!g.ecs?.hasComponent?.('health')) { this.onToast('Este proyecto no tiene componente de salud.'); return; }
+        const h = g.ecs.component('health'); h.hp[g.playerId] = h.maxHp[g.playerId]; g._hudDirty = true; this.onToast('Vida restaurada.');
+      });
       add('Energía y hambre 100', () => { g.playerEnergy = 100; g.playerHunger = 100; g._hudDirty = true; this.onToast('Energía y hambre restauradas.'); });
     } else if (node.kind === 'world') {
       add('Centrar cámara', () => { const p = g._entityTile(g.playerId); e.camera.x = p.tx + 0.5; e.camera.y = p.ty + 0.5; });
@@ -1650,8 +1803,10 @@ export class Studio {
     try { data = JSON.parse(JSON.stringify(this.game.data)); } catch (err) { data = null; }
     let customMod = '';
     try { customMod = localStorage.getItem('probon.mod.custom') || ''; } catch (err) { customMod = ''; }
-    return {
+    const mode = normalizeProjectMode(this.game?.mode);
+    const project = {
       name: this.projectName || 'Probon',
+      mode,
       seed: this.engine.seed,
       data,
       uiLayout: this.editor?.uiLayoutText || '',
@@ -1668,6 +1823,11 @@ export class Studio {
       wang: JSON.parse(JSON.stringify(this.game.world.wangRules || defaultWangRules())),
       mapPhysics: this.editor?.getMapPhysicsState?.() || { version: 1, colliders: [], joints: [] },
     };
+    if (mode === PROJECT_MODE_BLANK) {
+      project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
+      project.customMod = '';
+    }
+    return project;
   }
 
   saveAll() {
@@ -1675,7 +1835,7 @@ export class Studio {
     const project = this.buildProject();
     // Si aún no hay proyecto en la biblioteca, el primer guardado lo crea.
     if (!this.projectId) {
-      const entry = this.library.create(project, { name: project.name, active: true });
+      const entry = this.library.create(project, { name: project.name, active: true, mode: project.mode });
       if (!entry) {
         const err = this.library.lastError || 'No se pudo crear el proyecto.';
         this.log(`No se pudo guardar el proyecto: ${err}`, 'err');
@@ -1731,6 +1891,10 @@ export class Studio {
   applyProject(project, options = {}) {
     if (!project || typeof project !== 'object') return;
     try {
+      const currentMode = normalizeProjectMode(this.game?.mode);
+      const entryMode = this.library?.get?.(this.projectId)?.mode;
+      const projectMode = normalizeProjectMode(project.mode ?? entryMode ?? currentMode);
+      const blank = currentMode === PROJECT_MODE_BLANK;
       if (project.name) {
         this.projectName = project.name;
         const inp = this._q('#studioProjectName');
@@ -1770,17 +1934,19 @@ export class Studio {
         this.editor.refreshUiTab?.();
         this.editor.applyUiHud?.();
       }
-      const customMod = typeof project.customMod === 'string' ? project.customMod : '';
-      try {
-        if (customMod) localStorage.setItem('probon.mod.custom', customMod);
-        else localStorage.removeItem('probon.mod.custom');
-      } catch (err) { /* ignorar */ }
-      if (customMod) {
-        if (this.mods?.get('custom')) this.mods.reload('custom', customMod);
-        else this.mods?.addCustom(customMod, 'Mod personalizado');
-      } else if (this.mods?.get('custom')) {
-        // El proyecto no trae mod personalizado: se quita el del anterior.
-        this.mods.removeMod('custom');
+      if (this.mods) {
+        const customMod = typeof project.customMod === 'string' ? project.customMod : '';
+        try {
+          if (customMod) localStorage.setItem('probon.mod.custom', customMod);
+          else localStorage.removeItem('probon.mod.custom');
+        } catch (err) { /* ignorar */ }
+        if (customMod) {
+          if (this.mods.get('custom')) this.mods.reload('custom', customMod);
+          else this.mods.addCustom(customMod, 'Mod personalizado');
+        } else if (this.mods.get('custom')) {
+          // El proyecto no trae mod personalizado: se quita el del anterior.
+          this.mods.removeMod('custom');
+        }
       }
       if (project.pixel) {
         this.gallery.fromJSON(project.pixel);
@@ -1793,6 +1959,10 @@ export class Studio {
       }
       this.game.world.wangRules = project.wang ? normalizeWangRules(project.wang) : defaultWangRules();
       this.editor?.refreshWangPanel?.();
+      if (blank && typeof this.game.applyScene === 'function') {
+        const scene = project.blankScene || project.scene;
+        this.game.applyScene(scene || defaultBlankScene());
+      }
       if (project.mapPhysics && this.editor?.applyMapPhysicsState) {
         this.editor.applyMapPhysicsState(project.mapPhysics);
       }
@@ -1816,7 +1986,9 @@ export class Studio {
       this.game._hudDirty = true;
       if (!options.silent) {
         this.log(`Proyecto cargado: ${this.projectName}.`, 'ok');
-        this.onToast('Proyecto cargado: grafo, galería, datos, UI, fuentes SDF, shader 2D, código del motor y mods.');
+        this.onToast(blank
+          ? 'Proyecto 2D vacío cargado: escena, sprites importados, galería y atlas.'
+          : 'Proyecto cargado: grafo, galería, datos, UI, fuentes SDF, shader 2D, código del motor y mods.');
         this.onApplied?.(`Proyecto cargado: ${this.projectName}`, 'proyecto');
         // Cargar o importar un proyecto completo reinicia la línea base del historial.
         this.history?.seed('Proyecto cargado');

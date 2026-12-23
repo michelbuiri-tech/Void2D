@@ -2,6 +2,7 @@
 // paneles, editor, ajustes, multijugador y accesibilidad.
 import { Engine } from './engine.js';
 import { SampleGame } from './game/sample.js';
+import { BlankGame } from './game/blank.js';
 import { ModManager } from './mods/mods.js';
 import { AudioSystem } from './audio/audio.js';
 import { UISystem, FocusNavigator } from './ui/ui.js';
@@ -13,6 +14,7 @@ import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
 import { ProjectStore } from './studio/project-store.js';
 import { ProjectLibrary } from './studio/project-library.js';
+import { normalizeProjectMode, PROJECT_MODE_BLANK } from './studio/project-mode.js';
 import { ProjectChooser } from './ui/project-chooser.js';
 import { ErrorLocator } from './core/diagnostics.js';
 import { Optimizer } from './core/optimizer.js';
@@ -53,6 +55,9 @@ let chooserPrevBlock = false;
 let net = null;
 let netSelectedRoom = 0;
 let gameReady = false;
+let blankTesting = false;
+let suppressStudioReturn = false;
+let blankHudTimer = 0;
 let chatOpen = false;
 const chatBubbleEls = new Map();
 const playerLabelEls = new Map();
@@ -474,9 +479,10 @@ function syncPauseUi() {
 function openHomeHub() {
   if (!homeHub || !engine) return;
   if (homeHub.isOpen()) return;
+  if (blankTesting) exitBlankTest(false);
   if (chatOpen) setChatOpen(false);
   if (activeModal) closeModal();
-  if (editor?.isOpen()) editor.close();
+  closeEditorSilently();
   if (studio?.isOpen()) studio.close();
   if (projectChooser?.isOpen()) closeProjectChooser(false);
   hubPrevPaused = engine.paused;
@@ -504,9 +510,10 @@ function closeHomeHub(resumeGame = false) {
 function openProjectChooser() {
   if (!projectChooser || !engine) return;
   if (projectChooser.isOpen()) return;
+  if (blankTesting) exitBlankTest(false);
   if (chatOpen) setChatOpen(false);
   if (activeModal) closeModal();
-  if (editor?.isOpen()) editor.close();
+  closeEditorSilently();
   if (studio?.isOpen()) studio.close();
   if (homeHub?.isOpen()) closeHomeHub(false);
   chooserPrevPaused = engine.paused;
@@ -531,10 +538,11 @@ function closeProjectChooser(resumeGame = false) {
 
 // Crear, abrir o borrar proyectos recarga la página para que el mundo, los
 // datos, los mods, el historial y la física empiecen limpios con sus claves.
-function createProjectFromChooser(name) {
+function createProjectFromChooser(name, mode) {
   if (!projectLibrary || !studio) return false;
-  const project = studio.newProjectContent(name);
-  const entry = projectLibrary.create(project, { name: project.name, active: true });
+  const projectMode = normalizeProjectMode(mode);
+  const project = studio.newProjectContent(name, projectMode);
+  const entry = projectLibrary.create(project, { name: project.name, active: true, mode: projectMode });
   if (!entry) {
     toast(projectLibrary.lastError || 'No se pudo crear el proyecto.');
     projectChooser?.refresh();
@@ -586,7 +594,8 @@ async function importProjectFromChooser(file) {
     const data = await new ProjectStore().readFile(file);
     const fallbackName = String(file.name || '').replace(/\.probon$/i, '');
     const name = String(data.name || fallbackName || 'Proyecto importado').trim().slice(0, 40) || 'Proyecto importado';
-    const entry = projectLibrary.create({ ...data, name }, { name, active: true });
+    const mode = normalizeProjectMode(data.mode);
+    const entry = projectLibrary.create({ ...data, name, mode }, { name, active: true, mode });
     if (!entry) {
       toast(projectLibrary.lastError || 'No se pudo importar el proyecto.');
       projectChooser?.refresh();
@@ -603,11 +612,110 @@ async function importProjectFromChooser(file) {
   }
 }
 
+function isBlankProject() {
+  return !!(game && game.mode === PROJECT_MODE_BLANK);
+}
+
+// Cierra el editor sin reabrir Studio encima (para abrir Inicio, Proyectos o
+// un panel modal). El botón Listo del editor sí vuelve a Studio en 2D vacío.
+function closeEditorSilently() {
+  if (!editor || !editor.isOpen()) return;
+  suppressStudioReturn = true;
+  try { editor.close(); } finally { suppressStudioReturn = false; }
+}
+
+function handleEditorClosed() {
+  if (engine) engine.input.clearClicks();
+  syncPauseUi();
+  if (suppressStudioReturn) return;
+  if (isBlankProject() && studio && !studio.isOpen() && !homeHub?.isOpen() && !projectChooser?.isOpen() && !activeModal) {
+    studio.rightTab = 'escena';
+    studio.open();
+  }
+}
+
+// Importar un .probon desde Studio con otro modo (colonia ↔ 2D vacío): se
+// guarda como proyecto nuevo con su modo y se recarga el runtime adecuado.
+function importProjectWithMode(data) {
+  if (!projectLibrary || !data) return false;
+  const name = String(data.name || 'Proyecto importado').trim().slice(0, 40) || 'Proyecto importado';
+  const mode = normalizeProjectMode(data.mode);
+  const entry = projectLibrary.create({ ...data, name, mode }, { name, active: true, mode });
+  if (!entry) {
+    toast(projectLibrary.lastError || 'No se pudo importar el proyecto.');
+    return false;
+  }
+  audio.ui('click');
+  projectLibrary.setLaunch('studio');
+  location.reload();
+  return true;
+}
+
+// Prueba de la escena 2D vacía: cierra Studio, activa el modo prueba del
+// BlankGame (movimiento con teclado, mando o joystick táctil) y muestra la
+// barra para volver a editar.
+function playBlankScene() {
+  if (!game || !isBlankProject()) return false;
+  if (typeof game.controlledSprite !== 'function' || !game.controlledSprite()) {
+    toast('Importa un sprite y colócalo en la escena para probar.');
+    return false;
+  }
+  if (studio?.isOpen()) studio.close();
+  closeEditorSilently();
+  if (homeHub?.isOpen()) closeHomeHub(false);
+  if (projectChooser?.isOpen()) closeProjectChooser(false);
+  if (activeModal) closeModal();
+  if (chatOpen) setChatOpen(false);
+  if (typeof game.startTest !== 'function' || !game.startTest()) {
+    toast('No se pudo iniciar la prueba de la escena.');
+    return false;
+  }
+  blankTesting = true;
+  engine.setPaused(false);
+  engine.input.blockGameInput = false;
+  engine.input.down.clear();
+  engine.input.touchMove.active = false;
+  engine.input.clearClicks();
+  app.classList.add('blank-testing');
+  $('blankTestBar')?.classList.remove('hidden');
+  syncPauseUi();
+  audio.ui('open');
+  return true;
+}
+
+// Vuelve de la prueba a la edición: detiene el movimiento de prueba, restaura
+// la escena guardada y reabre Studio en la escena 2D (o solo sale si
+// reopenStudio es false).
+function exitBlankTest(reopenStudio = true) {
+  if (!isBlankProject()) return false;
+  if (blankTesting) {
+    blankTesting = false;
+    if (typeof game.stopTest === 'function') game.stopTest();
+  }
+  app.classList.remove('blank-testing');
+  $('blankTestBar')?.classList.add('hidden');
+  if (engine) {
+    engine.input.down.clear();
+    engine.input.touchMove.active = false;
+    engine.input.clearClicks();
+    engine.setPaused(false);
+    engine.input.blockGameInput = true;
+  }
+  if (reopenStudio && studio) {
+    studio.rightTab = 'escena';
+    studio.open();
+  } else {
+    syncPauseUi();
+  }
+  audio.ui('close');
+  return true;
+}
+
 function openModal(id, options = {}) {
   if (!engine) return;
   if (homeHub?.isOpen()) closeHomeHub(false);
   if (projectChooser?.isOpen()) closeProjectChooser(false);
-  if (editor && editor.isOpen()) editor.close();
+  if (editor && editor.isOpen()) closeEditorSilently();
   if (activeModal) closeModal();
   const el = $(id);
   if (!el) return;
@@ -1611,6 +1719,11 @@ function bindUi() {
   $('btnEditor')?.addEventListener('click', () => {
     if (!engine) return;
     if (activeModal) closeModal();
+    if (blankTesting) {
+      exitBlankTest(true);
+      audio.ui('click');
+      return;
+    }
     if (studio?.isOpen()) studio.close();
     else {
       if (editor?.isOpen()) editor.close();
@@ -1662,9 +1775,17 @@ function bindUi() {
   });
   $('btnSave')?.addEventListener('click', () => {
     if (!game) return;
-    game.save();
+    if (isBlankProject()) {
+      if (studio) studio.saveAll();
+      else game.save();
+    } else {
+      game.save();
+    }
     audio.ui('click');
-    updateHud(game.getHudState());
+    if (!isBlankProject()) updateHud(game.getHudState());
+  });
+  $('blankEditBtn')?.addEventListener('click', () => {
+    exitBlankTest(true);
   });
   $('btnPause')?.addEventListener('click', () => {
     if (!engine) return;
@@ -1814,6 +1935,11 @@ function bindUi() {
   }, { passive: false });
   window.addEventListener('keydown', (e) => {
     if (!game || activeModal || editor?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
+    if (e.key === 'Escape' && blankTesting) {
+      e.preventDefault();
+      exitBlankTest(true);
+      return;
+    }
     const tag = e.target?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target?.isContentEditable) return;
     if (/^Digit[1-9]$/.test(e.code)) {
@@ -1897,23 +2023,37 @@ async function boot() {
     },
   };
   // Biblioteca de proyectos: el proyecto activo decide las claves de su guardado,
-  // su partida y sus versiones; la primera vez se migra el proyecto antiguo.
+  // su partida, sus versiones y su modo (colonia de ejemplo o escena 2D vacía).
   projectLibrary = new ProjectLibrary();
   const activeProjectId = projectLibrary.activeId() || '';
-  game = new SampleGame({
-    audio, hooks,
-    saveKey: projectLibrary.saveKey(activeProjectId),
-    projectKey: projectLibrary.projectKey(activeProjectId),
-  });
-  setLoading('Cargando mods por capas…', 28);
-  await frameWait();
-  mods = new ModManager(game);
-  mods.loadBuiltin();
-  try {
-    const custom = localStorage.getItem(CUSTOM_MOD_KEY);
-    if (custom) mods.addCustom(custom, 'Mod personalizado');
-  } catch (err) { /* sin almacenamiento: seguimos con el mod integrado */ }
-
+  const activeEntry = activeProjectId ? projectLibrary.get(activeProjectId) : null;
+  const projectMode = normalizeProjectMode(activeEntry?.mode);
+  const blankProject = projectMode === PROJECT_MODE_BLANK;
+  app.classList.toggle('blank-mode', blankProject);
+  if (blankProject) {
+    // 2D vacío: sin SampleGame, mundo procedural, HUD, misiones ni mods.
+    game = new BlankGame({
+      audio, hooks,
+      saveKey: projectLibrary.saveKey(activeProjectId),
+      projectKey: projectLibrary.projectKey(activeProjectId),
+    });
+    mods = null;
+  } else {
+    game = new SampleGame({
+      audio, hooks,
+      saveKey: projectLibrary.saveKey(activeProjectId),
+      projectKey: projectLibrary.projectKey(activeProjectId),
+    });
+    setLoading('Cargando mods por capas…', 28);
+    await frameWait();
+    mods = new ModManager(game);
+    mods.loadBuiltin();
+    try {
+      const custom = localStorage.getItem(CUSTOM_MOD_KEY);
+      if (custom) mods.addCustom(custom, 'Mod personalizado');
+    } catch (err) { /* sin almacenamiento: seguimos con el mod integrado */ }
+  }
+  if (blankProject) setLoading('Preparando escena 2D vacía…', 40);
   setLoading('Creando atlas, shaders y renderizador WebGL2…', 45);
   await frameWait();
   try {
@@ -1925,7 +2065,7 @@ async function boot() {
     if (s) s.style.color = '#ffb0b0';
     return;
   }
-  setLoading('Iniciando mundo procedural por chunks…', 64);
+  setLoading(blankProject ? 'Preparando escena y cámara…' : 'Iniciando mundo procedural por chunks…', 64);
   await frameWait();
   engine.resize();
   measureTopbar();
@@ -1938,7 +2078,7 @@ async function boot() {
   }
   engine.input.setBindings(settings.bindings);
   engine.renderer.setQuality(settings.quality);
-  engine.addSystem('mods', (e, dt) => { mods.emit('tick', { dt, engine: e, game }); });
+  if (mods) engine.addSystem('mods', (e, dt) => { mods.emit('tick', { dt, engine: e, game }); });
 
   editor = new Editor({
     engine, game, mods, audio, ui, focus, diagnostics,
@@ -1946,7 +2086,7 @@ async function boot() {
     onApplied: (m) => appliedNotice(m),
     onSubtitle: (t, s) => subtitle(t, s),
     onHome: () => openHomeHub(),
-    onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
+    onClose: () => handleEditorClosed(),
     getNet: () => ensureNet(),
     getStudio: () => studio,
     getLibrary: () => projectLibrary,
@@ -1960,9 +2100,23 @@ async function boot() {
     onSubtitle: (t, s) => subtitle(t, s),
     onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
+    onPlay: () => playBlankScene(),
+    onModeImport: (data) => importProjectWithMode(data),
   });
   homeHub = new HomeHub({
-    onPlay: () => { closeHomeHub(true); if (game) updateHud(game.getHudState()); audio.ui('click'); },
+    onPlay: () => {
+      if (isBlankProject()) {
+        closeHomeHub(false);
+        if (!playBlankScene() && studio) {
+          studio.rightTab = 'escena';
+          studio.open();
+        }
+      } else {
+        closeHomeHub(true);
+        if (game) updateHud(game.getHudState());
+      }
+      audio.ui('click');
+    },
     onEditor: (tab) => {
       closeHomeHub(false);
       if (!editor) return;
@@ -1992,7 +2146,7 @@ async function boot() {
   });
   projectChooser = new ProjectChooser({
     library: projectLibrary,
-    onNew: (name) => createProjectFromChooser(name),
+    onNew: (name, mode) => createProjectFromChooser(name, mode),
     onOpen: (id) => openProjectFromChooser(id),
     onDelete: (id) => deleteProjectFromChooser(id),
     onHome: () => { closeProjectChooser(false); openHomeHub(); audio.ui('click'); },
@@ -2009,9 +2163,16 @@ async function boot() {
     updatePlayerLabels();
     updatePlayerTrails();
     updateMinimapPlayers();
+    if (isBlankProject() && gameReady) {
+      blankHudTimer -= dt;
+      if (blankHudTimer <= 0) {
+        blankHudTimer = 0.25;
+        updateHud(game.getHudState());
+      }
+    }
   });
   handleViewportChange();
-  setLoading('Listo · colonia de Probon', 100);
+  setLoading(blankProject ? 'Listo · escena 2D vacía' : 'Listo · colonia de Probon', 100);
   await frameWait();
   gameReady = true;
   updateHud(game.getHudState());

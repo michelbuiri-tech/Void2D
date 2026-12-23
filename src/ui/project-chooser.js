@@ -2,6 +2,7 @@
 // proyectos guardados en el dispositivo y se puede crear uno nuevo, abrir o
 // borrar otro, importar un .probon o ir a Inicio con el proyecto activo.
 import { icon } from './icons.js';
+import { projectModeLabel, normalizeProjectMode, PROJECT_MODE_BLANK } from '../studio/project-mode.js';
 
 function esc(v) {
   return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -30,6 +31,7 @@ export class ProjectChooser {
     this.projects = [];
     this.activeId = '';
     this.confirmDelete = '';
+    this.mode = PROJECT_MODE_BLANK;
     this.form = null;
     this.nameInput = null;
     this.listEl = null;
@@ -54,6 +56,10 @@ export class ProjectChooser {
         </header>
         <form class="chooser-new" id="chooserNewForm" autocomplete="off">
           <label for="chooserNewName">Nuevo proyecto</label>
+          <div class="chooser-modes" role="group" aria-label="Tipo de proyecto nuevo">
+            <button type="button" class="chooser-mode" data-chooser-mode="blank" data-focusable aria-pressed="true"><strong>2D vacío</strong><small>Escena, fondo y cámara</small></button>
+            <button type="button" class="chooser-mode" data-chooser-mode="colony" data-focusable aria-pressed="false"><strong>Colonia de ejemplo</strong><small>Mundo, HUD y misiones</small></button>
+          </div>
           <div class="chooser-new-row">
             <input id="chooserNewName" type="text" maxlength="40" placeholder="Nombre del proyecto" spellcheck="false" autocapitalize="sentences" enterkeyhint="done">
             <button type="submit" class="btn accent chooser-create" id="chooserCreate" data-focusable><span class="ico" aria-hidden="true">${icon('plus')}</span><span>Crear</span></button>
@@ -82,6 +88,10 @@ export class ProjectChooser {
       e.preventDefault();
       this._create();
     });
+    this._setMode(this.mode);
+    for (const b of root.querySelectorAll('[data-chooser-mode]')) {
+      b.addEventListener('click', () => this._setMode(b.dataset.chooserMode));
+    }
     this.listEl?.addEventListener('click', (e) => {
       const openBtn = e.target.closest('[data-chooser-open]');
       if (openBtn) {
@@ -126,10 +136,17 @@ export class ProjectChooser {
     return `Proyecto ${Math.max(max, this.projects.length) + 1}`;
   }
 
+  _setMode(mode) {
+    this.mode = normalizeProjectMode(mode);
+    for (const b of this.root?.querySelectorAll('[data-chooser-mode]') || []) {
+      b.setAttribute('aria-pressed', b.dataset.chooserMode === this.mode ? 'true' : 'false');
+    }
+  }
+
   _create() {
     if (!this.nameInput) return;
     const typed = String(this.nameInput.value || '').trim().slice(0, 40);
-    this.onNew(typed || this.defaultName());
+    this.onNew(typed || this.defaultName(), this.mode);
   }
 
   _rowHtml(p) {
@@ -142,7 +159,7 @@ export class ProjectChooser {
         <span class="chooser-row-icon" aria-hidden="true">${icon('folder')}</span>
         <div class="chooser-row-copy">
           <strong>${name}</strong>
-          <small>${esc(savedLabel(p.savedAt))}${active ? ' · <b class="chooser-badge">Activo</b>' : ''}</small>
+          <small>${esc(savedLabel(p.savedAt))} · ${esc(projectModeLabel(p.mode))}${active ? ' · <b class="chooser-badge">Activo</b>' : ''}</small>
         </div>
         <div class="chooser-row-actions">
           <button type="button" class="btn accent chooser-open-btn" data-chooser-open="${id}" data-focusable aria-label="Abrir ${name}">Abrir</button>

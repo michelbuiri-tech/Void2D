@@ -3,6 +3,7 @@
 // proyecto en 'probon.project.v1'; la primera vez se pasa a la lista sin
 // borrar el original, que se sigue usando como proyecto antiguo.
 import { ProjectStore, PROJECT_KEY, PROJECT_FORMAT } from './project-store.js';
+import { normalizeProjectMode, PROJECT_MODE_COLONY } from './project-mode.js';
 
 export const PROJECTS_KEY = 'probon.projects.v1';
 export const PROJECTS_FORMAT = 'probon-projects';
@@ -55,6 +56,8 @@ export class ProjectLibrary {
       createdAt,
       savedAt,
       legacy: p.legacy === true,
+      // Los proyectos anteriores a este campo son la colonia de ejemplo.
+      mode: normalizeProjectMode(p.mode),
     };
   }
 
@@ -86,7 +89,8 @@ export class ProjectLibrary {
         savedAt: Date.now(),
         activeId: activeId || '',
         projects: (projects || []).map((p) => ({
-          id: p.id, name: p.name, createdAt: p.createdAt, savedAt: p.savedAt, legacy: p.legacy === true,
+          id: p.id, name: p.name, createdAt: p.createdAt, savedAt: p.savedAt,
+          legacy: p.legacy === true, mode: normalizeProjectMode(p.mode),
         })),
       };
       this.storage.setItem(PROJECTS_KEY, JSON.stringify(payload));
@@ -130,6 +134,7 @@ export class ProjectLibrary {
       createdAt: savedAt,
       savedAt,
       legacy: true,
+      mode: normalizeProjectMode(legacy.mode),
     };
     this._writeIndex([entry], entry.id);
     return { projects: [entry], activeId: entry.id };
@@ -199,16 +204,17 @@ export class ProjectLibrary {
       return null;
     }
     const name = cleanName(options.name) || cleanName(project && project.name) || 'Proyecto';
+    const mode = normalizeProjectMode(options.mode ?? (project && project.mode));
     const id = this._newId();
     const key = PROJECT_KEY_PREFIX + id;
     const store = new ProjectStore({ key, storage: this.storage });
-    const saved = store.save({ ...(project || {}), name });
+    const saved = store.save({ ...(project || {}), name, mode });
     if (!saved) {
       this.lastError = store.lastError || 'No se pudo guardar el proyecto.';
       return null;
     }
     const now = Date.now();
-    const entry = { id, name, createdAt: now, savedAt: now, legacy: false };
+    const entry = { id, name, createdAt: now, savedAt: now, legacy: false, mode };
     const next = [...idx.projects, entry];
     const active = options.active === false ? idx.activeId : id;
     if (!this._writeIndex(next, active)) {
@@ -231,14 +237,18 @@ export class ProjectLibrary {
       return null;
     }
     const name = cleanName(project && project.name) || entry.name;
+    const mode = project && project.mode !== undefined
+      ? normalizeProjectMode(project.mode)
+      : normalizeProjectMode(entry.mode);
     const key = entry.legacy ? PROJECT_KEY : PROJECT_KEY_PREFIX + id;
     const store = new ProjectStore({ key, storage: this.storage });
-    const saved = store.save({ ...(project || {}), name });
+    const saved = store.save({ ...(project || {}), name, mode });
     if (!saved) {
       this.lastError = store.lastError || 'No se pudo guardar el proyecto.';
       return null;
     }
     entry.name = name;
+    entry.mode = mode;
     entry.savedAt = Date.now();
     this._writeIndex(idx.projects, idx.activeId);
     this.lastError = null;
@@ -259,6 +269,7 @@ export class ProjectLibrary {
       this.lastError = store.lastError || 'No se pudo cargar el proyecto.';
       return null;
     }
+    if (project.mode === undefined) project.mode = normalizeProjectMode(entry.mode ?? PROJECT_MODE_COLONY);
     this.lastError = null;
     return project;
   }

@@ -813,6 +813,18 @@ export function createAtlas() {
   add('fx_spark', 8, 8, 4, 4, (c) => drawParticle(c, 'spark'));
   add('shadow', 80, 28, 40, 14, (c) => drawShadow(c));
 
+  // Fondo neutro del proyecto 2D vacío: color plano y cuadrícula tenue.
+  add('blank_bg', 8, 8, 4, 4, (c) => fill(c, 0, 0, 8, 8, '#ffffff'));
+  add('blank_grid', 32, 32, 0, 0, (c) => {
+    c.clearRect(0, 0, 32, 32);
+    c.fillStyle = 'rgba(255,255,255,0.12)';
+    c.fillRect(0, 0, 32, 1);
+    c.fillRect(0, 0, 1, 32);
+    c.fillStyle = 'rgba(255,255,255,0.045)';
+    c.fillRect(16, 0, 1, 32);
+    c.fillRect(0, 16, 32, 1);
+  });
+
   // Fallback visible si falta un frame.
   add('missing', 16, 16, 0, 0, (c) => {
     for (let y = 0; y < 16; y += 4) for (let x = 0; x < 16; x += 4) {

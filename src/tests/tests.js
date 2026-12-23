@@ -33,6 +33,10 @@ import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import {
   SampleGame, SPECTATE_BLEND_S, SPECTATE_ZOOM_MIN, SPECTATE_ZOOM_MAX, SPECTATE_ZOOM_STEP,
 } from '../game/sample.js';
+import { BlankGame, defaultBlankScene, normalizeBlankScene, BLANK_MOVE_SPEED, BLANK_BACKGROUND_DEFAULT } from '../game/blank.js';
+import {
+  PROJECT_MODE_BLANK, PROJECT_MODE_COLONY, normalizeProjectMode, projectModeLabel,
+} from '../studio/project-mode.js';
 import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP, normTurn } from '../core/fixed.js';
@@ -3183,7 +3187,7 @@ export function runTests(engine = null, game = null) {
     const calls = [];
     const chooser = new ProjectChooser({
       library: lib,
-      onNew: (name) => calls.push(`new:${name}`),
+      onNew: (name, mode) => calls.push(`new:${name}:${mode}`),
       onOpen: (id) => calls.push(`open:${id}`),
       onDelete: (id) => calls.push(`delete:${id}`),
       onHome: () => calls.push('home'),
@@ -3197,6 +3201,7 @@ export function runTests(engine = null, game = null) {
       if (rows.length !== 2) return `faltan proyectos en la lista (${rows.length})`;
       const names = rows.map((r) => r.querySelector('.chooser-row-copy strong')?.textContent || '');
       if (!names.includes('Casa') || !names.includes('Proyecto 2')) return 'la lista no muestra los nombres';
+      if (!rows.every((r) => r.textContent.includes('Colonia de ejemplo'))) return 'los proyectos anteriores no se muestran como colonia de ejemplo';
       const activeRow = rows.find((r) => r.dataset.project === lib.activeId());
       if (!activeRow || !activeRow.classList.contains('active') || !activeRow.textContent.includes('Activo')) return 'no se marca el proyecto activo';
       activeRow.querySelector('[data-chooser-open]')?.click();
@@ -3208,6 +3213,12 @@ export function runTests(engine = null, game = null) {
       if (!again || !again.classList.contains('confirm')) return 'Borrar no pide confirmación';
       again.click();
       if (!calls.includes(`delete:${lib.activeId()}`)) return 'Borrar no avisó el proyecto tras confirmar';
+      // Tipos de proyecto: 2D vacío (por defecto) y Colonia de ejemplo.
+      const modes = [...chooser.root.querySelectorAll('[data-chooser-mode]')];
+      if (modes.length !== 2) return `faltan los tipos de proyecto (${modes.length})`;
+      const modeText = modes.map((b) => b.textContent).join(' ');
+      if (!modeText.includes('2D vacío') || !modeText.includes('Colonia de ejemplo')) return 'los tipos de proyecto no se nombran';
+      if (modes[0].getAttribute('aria-pressed') !== 'true' || modes[1].getAttribute('aria-pressed') !== 'false') return 'el tipo 2D vacío no es el inicial';
       // Crear: nombre escrito o «Proyecto N» libre.
       const form = chooser.root.querySelector('#chooserNewForm');
       const submit = () => {
@@ -3216,10 +3227,12 @@ export function runTests(engine = null, game = null) {
       };
       chooser.nameInput.value = '';
       submit();
-      if (!calls.includes('new:Proyecto 3')) return `nombre por defecto inesperado: ${calls.filter((c) => c.startsWith('new:')).join(',')}`;
+      if (!calls.includes('new:Proyecto 3:blank')) return `nombre por defecto inesperado: ${calls.filter((c) => c.startsWith('new:')).join(',')}`;
+      modes[1].click();
+      if (modes[1].getAttribute('aria-pressed') !== 'true' || modes[0].getAttribute('aria-pressed') !== 'false') return 'elegir Colonia no marcó el tipo';
       chooser.nameInput.value = 'Nueva aventura';
       submit();
-      if (!calls.includes('new:Nueva aventura')) return 'Crear no usó el nombre escrito';
+      if (!calls.includes('new:Nueva aventura:colony')) return 'Crear no usó el nombre o el tipo escrito';
       // Importar: entrega el archivo elegido al motor.
       const fileInput = chooser.root.querySelector('#chooserImportFile');
       const fakeFile = new File(['{}'], 'mapa.probon', { type: 'application/json' });
@@ -3330,6 +3343,218 @@ export function runTests(engine = null, game = null) {
         else localStorage.setItem('probon.mod.custom', prevCustom);
       } catch (err) { /* sin almacenamiento */ }
     }
+  });
+
+  test('proyectos: el modo 2D vacío o colonia se conserva al guardar y cargar', () => {
+    if (normalizeProjectMode('blank') !== PROJECT_MODE_BLANK) return 'el modo blank no se reconoce';
+    if (normalizeProjectMode(undefined) !== PROJECT_MODE_COLONY) return 'un modo ausente debe ser colonia';
+    if (normalizeProjectMode('otro') !== PROJECT_MODE_COLONY) return 'un modo desconocido debe ser colonia';
+    if (projectModeLabel('blank') !== '2D vacío' || projectModeLabel(undefined) !== 'Colonia de ejemplo') return 'las etiquetas de modo no coinciden';
+    // El contenido nuevo de Studio guarda el modo y una escena inicial solo en 2D vacío.
+    const colony = Studio.prototype.newProjectContent.call({}, 'Colonia');
+    if (colony.mode !== PROJECT_MODE_COLONY || colony.blankScene !== null) return 'el proyecto de colonia no debe traer escena vacía';
+    const blank = Studio.prototype.newProjectContent.call({}, 'Vacío', PROJECT_MODE_BLANK);
+    if (blank.mode !== PROJECT_MODE_BLANK) return 'el proyecto 2D vacío no guarda su modo';
+    if (!blank.blankScene || blank.blankScene.background !== BLANK_BACKGROUND_DEFAULT || blank.blankScene.camera.zoom !== 1.5) return 'el proyecto 2D vacío no trae fondo y cámara iniciales';
+    if (!Array.isArray(blank.blankScene.sprites) || blank.blankScene.sprites.length !== 0) return 'la escena inicial debe empezar sin sprites';
+    // La biblioteca conserva el modo al crear, guardar y recargar.
+    const storage = memoryStorage();
+    const session = memoryStorage();
+    const lib = new ProjectLibrary({ storage, session });
+    const entry = lib.create(blank, { name: 'Vacío', mode: PROJECT_MODE_BLANK });
+    if (!entry || entry.mode !== PROJECT_MODE_BLANK) return 'la biblioteca no guardó el modo del proyecto nuevo';
+    const loaded = lib.load(entry.id);
+    if (loaded.mode !== PROJECT_MODE_BLANK || !loaded.blankScene) return 'el proyecto 2D vacío no conserva modo y escena al cargar';
+    const lib2 = new ProjectLibrary({ storage, session: memoryStorage() });
+    if (lib2.list()[0].mode !== PROJECT_MODE_BLANK) return 'la lista no conserva el modo tras recargar';
+    if (lib2.load(entry.id).mode !== PROJECT_MODE_BLANK) return 'el proyecto no conserva el modo tras recargar';
+    if (!lib2.save(entry.id, loaded) || lib2.load(entry.id).mode !== PROJECT_MODE_BLANK) return 'guardar no conserva el modo';
+    // Un proyecto anterior sin modo se abre como colonia y mantiene sus claves.
+    const storageOld = memoryStorage();
+    storageOld.setItem(PROJECTS_KEY, JSON.stringify({
+      format: 'probon-projects', version: 1, activeId: 'old', savedAt: 1,
+      projects: [{ id: 'old', name: 'Antiguo', createdAt: 1, savedAt: 1 }],
+    }));
+    storageOld.setItem(PROJECT_KEY_PREFIX + 'old', JSON.stringify({ format: 'probon-project', version: 1, name: 'Antiguo', data: { items: {} } }));
+    const oldLib = new ProjectLibrary({ storage: storageOld, session: memoryStorage() });
+    if (oldLib.list()[0].mode !== PROJECT_MODE_COLONY) return 'un proyecto anterior debe abrirse como colonia';
+    if (oldLib.load('old').mode !== PROJECT_MODE_COLONY) return 'el contenido anterior debe ser colonia';
+    if (oldLib.saveKey('old') !== GAME_SAVE_PREFIX + 'old') return 'un proyecto anterior cambió su clave de partida';
+    if (oldLib.projectKey('old') !== PROJECT_KEY_PREFIX + 'old') return 'un proyecto anterior cambió su clave de proyecto';
+    // Aplicar y construir un proyecto 2D vacío conserva el modo y la escena con sprites.
+    const scene = {
+      version: 1, name: 'Escena con sprite', background: '#123456',
+      camera: { x: 1, y: 2, zoom: 2 },
+      sprites: [{ id: 'hero', name: 'Héroe', frame: 'hoja_0_0', x: 1.5, y: 2.5 }],
+      controlledId: 'hero',
+    };
+    const calls = [];
+    const fakeBlank = {
+      projectName: 'Vacío',
+      projectId: 'p',
+      library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
+      _q: () => null,
+      editor: {
+        uiLayoutText: '', hudTargets: new Set(),
+        refreshUiTab() {}, applyUiHud() {},
+        applyAtlasImports: (list) => { calls.push(`atlas:${list.length}`); return Promise.resolve({ ok: 0, failed: 0 }); },
+      },
+      game: {
+        mode: PROJECT_MODE_BLANK,
+        data: { items: {}, recipes: {}, buildings: {}, enemies: {} },
+        _registerItemId() {}, _ensureHotbar() {}, updateQuests() {}, _hudDirty: false,
+        world: { autotileRules: {}, wangRules: {} },
+        applyScene: (s) => calls.push(`scene:${s.name}:${s.sprites.length}`),
+        getScene: () => scene,
+      },
+      mods: null,
+      history: { seed: () => {} },
+      graph: { setState() {}, getState: () => ({ nodes: [], edges: [] }) },
+      gallery: { fromJSON() {}, toJSON: () => blank.pixel },
+      shaderGraph: { setState() {}, getState: () => null },
+      aiBridge: { applyState() {}, getState: () => null },
+      engineCode: { setCode() {}, getCode: () => '' },
+      engine: { seed: 1337 },
+      ui: null,
+      diagnostics: null,
+      log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
+    };
+    Studio.prototype.applyProject.call(fakeBlank, {
+      name: 'Vacío', mode: PROJECT_MODE_BLANK, data: fakeBlank.game.data,
+      uiLayout: '', graph: null, pixel: null, atlasImports: ['x'],
+      blankScene: scene,
+    }, { silent: true });
+    if (!calls.includes('scene:Escena con sprite:1')) return 'aplicar un proyecto 2D vacío no carga su escena';
+    if (!calls.includes('atlas:1')) return 'aplicar el proyecto no restaura sus atlas importados';
+    const built = Studio.prototype.buildProject.call(fakeBlank);
+    if (built.mode !== PROJECT_MODE_BLANK) return 'el proyecto construido no conserva el modo 2D vacío';
+    if (!built.blankScene || built.blankScene.sprites.length !== 1 || built.blankScene.sprites[0].frame !== 'hoja_0_0') return 'el proyecto construido no conserva el sprite de la escena';
+    if (built.customMod !== '') return 'el proyecto 2D vacío no debe exportar mods';
+    return true;
+  });
+
+  test('juego 2D vacío: escena, sprites importados, prueba y vuelta a editar', () => {
+    const makeEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11, w: 16, h: 16 }, foe: { id: 12, w: 16, h: 16 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const systems = {};
+      const draws = { bg: 0, sprites: 0 };
+      const engine = {
+        world: new World(1337),
+        ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: { vec: { x: 0, y: 0 }, moveVector() { return this.vec; }, blockGameInput: false },
+        renderer: {
+          setOccluderCheck() {},
+          beginFrame() {},
+          drawBlankBackdrop() { draws.bg++; },
+          drawECSSprites() { draws.sprites++; },
+          endFrame() {},
+        },
+        addSystem(name, fn) { systems[name] = fn; return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({
+            transform: { x, y },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing'), ...(opts.components || {}) },
+          });
+        },
+      };
+      return { engine, systems, draws, ecs };
+    };
+    const base = makeEngine();
+    const blank = new BlankGame({ saveKey: 'probon.test.blank' });
+    const saves = [];
+    blank.saveManager = { load: () => null, save: (data) => { saves.push(data); return true; }, lastError: null };
+    blank.setup(base.engine);
+    if (blank.mode !== PROJECT_MODE_BLANK || !blank.ready) return 'el juego 2D vacío no arranca en modo blank';
+    if (blank.questManager || blank.colonistIds.length !== 0) return 'el juego 2D vacío no debe crear la colonia ni sus misiones';
+    if (blank.scene.background !== BLANK_BACKGROUND_DEFAULT || blank.scene.sprites.length !== 0) return 'la escena inicial no tiene fondo y cámara sin sprites';
+    const s1 = blank.addSceneSprite('hero');
+    if (!s1 || blank.scene.sprites.length !== 1 || blank.scene.controlledId !== s1.id) return 'no se pudo colocar el primer sprite en la escena';
+    if (blank.playerId !== blank._entities.get(s1.id)) return 'el sprite controlado no es la entidad de la escena';
+    if (blank.addSceneSprite('missing') !== null) return 'se colocó un sprite con un frame inexistente';
+    const s2 = blank.addSceneSprite('foe', { x: 3, y: 4 });
+    if (!s2 || blank.scene.sprites.length !== 2) return 'no se pudo colocar el segundo sprite';
+    if (!blank.updateSceneSprite(s1.id, { x: 2, y: 1 }) || blank.scene.sprites[0].x !== 2 || blank.scene.sprites[0].y !== 1) return 'mover un sprite en edición no cambió la escena';
+    if (!blank.updateSceneSprite(s2.id, { frame: 'hero' }) || blank.scene.sprites[1].frame !== 'hero') return 'cambiar el frame de un sprite no se guardó';
+    if (blank.updateSceneSprite(s2.id, { frame: 'missing' }) !== null) return 'se aceptó un frame inexistente al editar';
+    if (!blank.setControlledSprite(s2.id) || blank.controlledSprite().id !== s2.id) return 'no se pudo elegir el sprite controlado';
+    if (!blank.setControlledSprite(s1.id)) return 'no se pudo volver a elegir el primer sprite';
+    blank.frame(base.engine, 1 / 60);
+    if (!base.draws.bg || !base.draws.sprites) return 'la escena 2D vacía no dibuja fondo y sprites';
+    // Probar con teclado/joystick: el sistema fijo mueve la posición de prueba y
+    // el sprite del ECS la refleja sin tocar la escena guardada.
+    if (!blank.startTest() || !blank.testing) return 'no se inició la prueba de la escena';
+    base.engine.input.vec = { x: 1, y: 0 };
+    base.systems.escena2d(base.engine, 1 / 60);
+    const moved = blank.testPosition(s1.id);
+    if (!moved || Math.abs(moved.x - (2 + BLANK_MOVE_SPEED / 60)) > 0.01) return `la prueba no movió el sprite: ${moved ? moved.x : 'sin posición'}`;
+    base.engine.input.vec = { x: 0, y: 0 };
+    blank.frame(base.engine, 1 / 60);
+    const ent = blank._entities.get(s1.id);
+    const tr = base.ecs.component('transform');
+    if (tr.x[ent] !== Math.round(moved.x * FP)) return 'el ECS no reflejó la posición de prueba';
+    if (blank.scene.sprites[0].x !== 2) return 'probar la escena no debe modificar la escena guardada';
+    if (!blank.stopTest() || blank.testing) return 'no se detuvo la prueba';
+    blank.frame(base.engine, 1 / 60);
+    if (tr.x[ent] !== Math.round(2 * FP) || tr.y[ent] !== Math.round(1 * FP)) return 'volver a editar no restauró la posición guardada';
+    if (blank.testPosition(s1.id) !== null) return 'detener la prueba no limpió la posición temporal';
+    if (!blank.removeSceneSprite(s2.id) || blank.scene.sprites.length !== 1) return 'no se pudo quitar un sprite de la escena';
+    if (blank.addSceneSprite('hero', { x: 5, y: 6 }) === null) return 'no se pudo volver a colocar un sprite tras quitar otro';
+    // Serializar y recuperar la escena y el modo.
+    if (!blank.save() || !saves.length) return 'el proyecto 2D vacío no se guardó';
+    const saved = saves[saves.length - 1];
+    if (saved.mode !== PROJECT_MODE_BLANK || !saved.scene || saved.scene.sprites.length !== 2) return 'el guardado no conserva el modo y los sprites';
+    if (saved.scene.sprites[0].frame !== 'hero' || saved.scene.controlledId !== s1.id) return 'el guardado no conserva frames ni sprite controlado';
+    const restored = new BlankGame({ saveKey: 'probon.test.blank.restore' });
+    restored.saveManager = { load: () => saved, save: () => true, lastError: null };
+    const base2 = makeEngine();
+    restored.setup(base2.engine);
+    if (restored.scene.sprites.length !== 2 || restored.scene.sprites[0].x !== 2) return 'al cargar el juego 2D vacío no se recuperó la escena';
+    if (restored.scene.controlledId !== s1.id || restored.playerId !== restored._entities.get(s1.id)) return 'al cargar no se recuperó el sprite controlado';
+    // La normalización de escenas rechaza datos inválidos y limita cámara/color.
+    const norm = normalizeBlankScene({
+      name: 'Escena', background: '#abc', camera: { x: 'x', y: 4, zoom: 99 },
+      sprites: [
+        { id: 'a b', frame: 'hero', x: 2, y: 3 },
+        { id: 'a b', frame: 'foe', x: 4, y: 5 },
+        { frame: '' },
+      ],
+      controlledId: 'no-existe',
+    });
+    if (norm.background !== '#aabbcc' || norm.camera.zoom !== 4 || norm.camera.y !== 4) return 'la normalización de escena no ajusta fondo y cámara';
+    if (norm.sprites.length !== 2 || norm.sprites[0].id === norm.sprites[1].id) return 'la normalización no corrige identificadores duplicados';
+    if (norm.controlledId !== norm.sprites[0].id) return 'sin sprite controlado válido debe usarse el primero';
+    if (normalizeBlankScene(null).background !== BLANK_BACKGROUND_DEFAULT || defaultBlankScene().camera.zoom !== 1.5) return 'la escena inicial por defecto no coincide';
+    // El editor expone los frames importados y los coloca en la escena vacía.
+    const gridReady = { kind: 'grid', frameNames: ['hero', 'sin-atlas'] };
+    const gridOld = { kind: 'grid', frameNames: ['otro'] };
+    const edImp = {
+      atlasImports: [gridReady, gridOld],
+      readyGridSheets: new WeakSet([gridReady]),
+      engine: { atlas: { frames: { hero: { id: 11 }, otro: { id: 13 } } } },
+    };
+    const imported = Editor.prototype.getImportedFrameNames.call(edImp);
+    if (imported.length !== 1 || imported[0] !== 'hero') return `el editor no lista bien los frames importados: ${imported.join(',')}`;
+    const added = [];
+    const edSpawn = {
+      engine: { atlas: { frames: { hero: { id: 11 } }, frameId: () => 11 } },
+      game: { mode: PROJECT_MODE_BLANK, _hudDirty: false, addSceneSprite: (name) => { added.push(name); return { id: 'sprite_1', frame: name }; } },
+      getStudio: () => ({ refreshBlankScene: () => added.push('refresh') }),
+      onToast: (m) => added.push(`toast:${m}`),
+    };
+    if (!Editor.prototype._spawnImportedSprite.call(edSpawn, 'hero') || !added.includes('hero') || !added.includes('refresh')) return 'el sprite importado no se coloca en la escena 2D vacía';
+    return true;
   });
 
   test('consola: ayuda con búsqueda, autocompletado e historial persistente', () => {
@@ -3788,6 +4013,7 @@ export function runTests(engine = null, game = null) {
 
   test('juego: catálogo, recetas y arranque', () => {
     if (!game) return true; // el núcleo puede probarse sin juego
+    if (game.mode === 'blank') return true; // el proyecto 2D vacío no usa SampleGame
     if (!game.data || !game.data.items || !game.data.recipes) return 'catálogo ausente';
     if (!game.ready) return 'el juego no está listo';
     if (!game.playerId || !game.ecs.alive[game.playerId]) return 'jugador ausente';

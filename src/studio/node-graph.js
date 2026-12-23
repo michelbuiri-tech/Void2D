@@ -388,18 +388,19 @@ export class NodeGraph {
     if (engine && game) {
       const st = game.ecs?.stats?.() || { alive: 0 };
       const chunks = engine.stream?.stats?.loaded || 0;
-      const p = game.ecs?.alive?.[game.playerId] ? game._entityTile(game.playerId) : { tx: 0, ty: 0 };
-      const hp = game.ecs?.component('health');
-      const hpv = game.ecs?.alive?.[game.playerId] ? hp.hp[game.playerId] : 0;
+      const hasPlayer = !!(game.ecs?.alive?.[game.playerId]);
+      const p = hasPlayer && typeof game._entityTile === 'function' ? game._entityTile(game.playerId) : { tx: 0, ty: 0 };
+      const hp = game.ecs?.hasComponent?.('health') ? game.ecs.component('health') : null;
+      const hpv = hasPlayer && hp ? hp.hp[game.playerId] : 0;
       set('world', `${chunks} chunks · seed ${engine.seed}`);
       set('player', `(${p.tx}, ${p.ty}) · vida ${hpv} · energía ${Math.round(game.playerEnergy || 0)}`);
       set('camera', `zoom ${engine.camera.zoom.toFixed(2)} · (${engine.camera.x.toFixed(1)}, ${engine.camera.y.toFixed(1)})`);
       set('render', `${engine.renderer.visibleSpriteCount || 0} sprites · ${engine.renderer.drawCalls || 0} dc`);
       set('ecs', `${st.alive} entidades · ${st.components} comp.`);
       set('colonists', `${game.colonistIds?.length || 0} colonos · ${game.stockpile?.wood || 0} madera`);
-      const enemies = game.ecs ? game.ecs.query(['enemy']).length : 0;
+      const enemies = game.ecs && game.ecs.hasComponent?.('enemy') ? game.ecs.query(['enemy']).length : 0;
       set('enemies', `${enemies} limos · ${game.kills?.slime || 0} bajas`);
-      const col = game.ecs ? game.ecs.query(['collider']).length : 0;
+      const col = game.ecs && game.ecs.hasComponent?.('collider') ? game.ecs.query(['collider']).length : 0;
       set('physics', `${col} colliders · ${game.buildings?.size || 0} edificios`);
       set('audio', `${audio?.musicEnabled ? 'música on' : 'música off'} · ${audio?.sfxEnabled ? 'sfx on' : 'sfx off'}`);
       set('ai', `${aiEnabled ? 'vinculada al grafo' : 'pausada'} · ${this.nodes.size} nodos`);
