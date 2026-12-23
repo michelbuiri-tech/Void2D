@@ -27,7 +27,8 @@ on("tick", fn() {
 const COMMON_COMPLETIONS = [
   'defineItem', 'defineRecipe', 'addQuest', 'on', 'fn', 'let', 'if', 'return',
   'game', 'game.timeOfDay', 'game.playerEnergy', 'game.playerHunger',
-  'game.countItem', 'game.day', 'game.weather', 'min', 'max', 'len', 'print',
+  'game.countItem', 'game.day', 'game.weather', 'player', 'player.x', 'player.y',
+  'world', 'world.getTile', 'min', 'max', 'len', 'print',
 ];
 
 export class ModManager {
@@ -40,12 +41,55 @@ export class ModManager {
     this.hostBase = {};
   }
 
+  // Jugador del SampleGame expuesto a ProbonScript (mods y REPL): posición en
+  // casillas, vida, energía, hambre, nivel y experiencia, todo en vivo.
+  _playerTile() {
+    const game = this.game;
+    try {
+      if (game && typeof game._entityTile === 'function' && game.ecs && game.ecs.alive && game.ecs.alive[game.playerId]) {
+        return game._entityTile(game.playerId);
+      }
+    } catch (err) { /* jugador aún no listo */ }
+    return { tx: 0, ty: 0 };
+  }
+
+  _playerHealth() {
+    const game = this.game;
+    try {
+      const ecs = game && game.ecs;
+      if (ecs && ecs.alive && ecs.alive[game.playerId] && ecs.hasComponent && ecs.hasComponent('health')) {
+        const c = ecs.component('health');
+        return { hp: Number(c.hp[game.playerId]) || 0, maxHp: Number(c.maxHp[game.playerId]) || 0 };
+      }
+    } catch (err) { /* sin salud todavía */ }
+    return { hp: 0, maxHp: 0 };
+  }
+
+  _scriptPlayer() {
+    const game = this.game;
+    const manager = this;
+    return {
+      get id() { return (game && game.playerId) || 0; },
+      get x() { return manager._playerTile().tx; },
+      get y() { return manager._playerTile().ty; },
+      get hp() { return manager._playerHealth().hp; },
+      get maxHp() { return manager._playerHealth().maxHp; },
+      get energy() { return Math.round(Number(game && game.playerEnergy) || 0); },
+      get hunger() { return Math.round(Number(game && game.playerHunger) || 0); },
+      get level() { return Number(game && game.playerLevel) || 1; },
+      get exp() { return Math.max(0, Math.trunc(Number(game && game.playerExp) || 0)); },
+    };
+  }
+
   _hostFor(mod) {
     const game = this.game;
     const manager = this;
     const host = {
       filename: mod.file,
       game,
+      // player devuelve un objeto con getters en vivo; world es el mundo actual.
+      get player() { return manager._scriptPlayer(); },
+      get world() { return game && game.world ? game.world : null; },
       defineItem: (...args) => {
         const result = game.defineModItem(...args);
         if (result === false) {

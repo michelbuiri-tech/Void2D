@@ -1,12 +1,13 @@
 // Pruebas automáticas del núcleo de Probon. Se pueden ejecutar desde la
 // consola del editor con el comando "test".
 import { ECS } from '../core/ecs.js';
-import { generateChunkTiles, spawnTile, TILE_COUNT, Tile } from '../core/worldgen.js';
+import { generateChunkTiles, spawnTile, baseTileAt, TILE_COUNT, Tile } from '../core/worldgen.js';
 import { World } from '../core/chunks.js';
 import { normalizeWangRules, wangFrameForGrid } from '../core/wang.js';
 import { findSmoothedPath } from '../core/pathfinding.js';
 import { Skeleton, createDefaultSkeleton } from '../animation/skeleton.js';
 import { ScriptRuntime } from '../scripting/probon-script.js';
+import { ModManager } from '../mods/mods.js';
 import { SaveManager } from '../core/save.js';
 import { UISystem } from '../ui/ui.js';
 import { createDefaultShaderGraph, compileShaderGraph, ShaderGraph } from '../studio/shader-graph.js';
@@ -58,7 +59,8 @@ import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
 import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 import {
   CONSOLE_COMMANDS, CONSOLE_HISTORY_LIMIT, commandUsage, completeConsoleInput, consoleSuggestions,
-  helpLines, loadConsoleHistory, pushConsoleHistory, saveConsoleHistory, searchConsoleCommands, splitConsoleArgs,
+  helpLines, loadConsoleHistory, parseTileName, pushConsoleHistory, saveConsoleHistory,
+  searchConsoleCommands, splitConsoleArgs,
 } from '../editor/console-commands.js';
 
 function memoryStorage() {
@@ -3270,20 +3272,43 @@ export function runTests(engine = null, game = null) {
     if (!salas.includes('room') || !salas.includes('kick') || !salas.includes('ban')) return `la búsqueda de salas no encontró sus comandos: ${salas.join(',')}`;
     if (!searchConsoleCommands('fps').some((c) => c.name === 'fps')) return 'la búsqueda no encontró fps';
     if (!searchConsoleCommands('expulsar').some((c) => c.name === 'kick')) return 'la búsqueda por tema no encontró expulsar';
-    if (helpLines('').length !== CONSOLE_COMMANDS.length) return 'help sin búsqueda no lista todos los comandos';
+    const totalUsos = CONSOLE_COMMANDS.reduce((n, c) => n + (Array.isArray(c.usages) && c.usages.length ? c.usages.length : 1), 0);
+    if (helpLines('').length !== totalUsos) return 'help sin búsqueda no lista todos los usos de los comandos';
+    const roomHelp = helpLines('room');
+    if (roomHelp.length !== 4) return `help room debe dar una línea por uso: ${roomHelp.length}`;
+    for (const use of ['room list', 'room create <nombre>', 'room join <id>', 'room leave']) {
+      if (!roomHelp.some((l) => l.startsWith(use))) return `help room no muestra «${use}» en su línea`;
+    }
+    if (!commandUsage('room').includes('room list') || !commandUsage('room').includes('room leave')) return 'el uso de room no reúne todos sus usos';
+    for (const name of ['project', 'undo', 'redo', 'tab', 'shot', 'ent', 'map', 'player', 'volume', 'mute']) {
+      if (!CONSOLE_COMMANDS.some((c) => c.name === name)) return `falta el comando ${name} en el catálogo`;
+    }
+    if (parseTileName('agua') !== Tile.Water || parseTileName('suelo_de_madera') !== Tile.WoodFloor || parseTileName('7') !== Tile.Path || parseTileName('zzz') !== -1) return 'los nombres de tile no se resuelven';
     if (!helpLines('zzzz').some((l) => l.includes('Sin resultados'))) return 'help sin coincidencias no avisa';
     if (!commandUsage('room').includes('room create') || !commandUsage('kick').includes('kick <jugador>')) return 'el uso de los comandos no se explica';
     // Argumentos con comillas para nombres con espacios.
     const args = splitConsoleArgs('room create "Sala A" 4 "clave secreta"');
     if (args.length !== 5 || args[2] !== 'Sala A' || args[4] !== 'clave secreta') return `los argumentos con comillas no se separaron: ${args.join('|')}`;
     // Autocompletado de comandos y de sus argumentos.
-    const ctx = { items: ['wood', 'stone'], rooms: ['4', '9'], players: ['Ana', 'Beto'], sensors: ['presionar'], tests: [] };
+    const ctx = { items: ['wood', 'stone'], rooms: ['4', '9'], players: ['Ana', 'Beto'], sensors: ['presionar'], tests: [], projects: ['Sala A'], entities: ['14', '15'] };
     if (consoleSuggestions('gi', ctx)[0] !== 'give') return 'el autocompletado no sugiere give';
     if (completeConsoleInput('gi', ctx) !== 'give') return 'Tab no completó give';
     if (completeConsoleInput('give wo', ctx) !== 'give wood') return 'Tab no completó el ítem';
     if (completeConsoleInput('weather r', ctx) !== 'weather rain') return 'Tab no completó el clima';
     if (completeConsoleInput('kick B', ctx) !== 'kick Beto') return 'Tab no completó el jugador';
     if (completeConsoleInput('help sa', ctx) !== 'help save') return 'Tab no completó la búsqueda de ayuda';
+    if (completeConsoleInput('proj', ctx) !== 'project') return 'Tab no completó project';
+    if (completeConsoleInput('project op', ctx) !== 'project open') return 'Tab no completó la suborden de project';
+    if (completeConsoleInput('project open Sa', ctx) !== 'project open Sala A') return 'Tab no completó el nombre del proyecto';
+    if (completeConsoleInput('tab d', ctx) !== 'tab datos') return 'Tab no completó la pestaña';
+    if (completeConsoleInput('ent l', ctx) !== 'ent list') return 'Tab no completó ent list';
+    if (completeConsoleInput('ent spawn c', ctx) !== 'ent spawn colono') return 'Tab no completó el tipo de entidad';
+    if (completeConsoleInput('ent get 1', ctx) !== 'ent get 14') return 'Tab no completó el id de entidad';
+    if (completeConsoleInput('map t', ctx) !== 'map tile') return 'Tab no completó map tile';
+    if (completeConsoleInput('map tile 4 6 ag', ctx) !== 'map tile 4 6 agua') return 'Tab no completó el tile';
+    if (completeConsoleInput('map fill 2 2 3 3 ar', ctx) !== 'map fill 2 2 3 3 arena') return 'Tab no completó el tile de fill';
+    if (completeConsoleInput('player h', ctx) !== 'player hp') return 'Tab no completó player hp';
+    if (completeConsoleInput('volume mu', ctx) !== 'volume musica') return 'Tab no completó el canal de volumen';
     if (completeConsoleInput('', ctx) !== '') return 'Tab sobre vacío no debe cambiar el texto';
     if (consoleSuggestions('zzz', ctx).length !== 0) return 'el autocompletado inventó sugerencias';
     // Historial persistente en el almacén, con tope y sin repetir seguidos.
@@ -3299,6 +3324,23 @@ export function runTests(engine = null, game = null) {
     saveConsoleHistory(storage, h);
     if (loadConsoleHistory(storage, 5).length !== 5) return 'el historial no respetó el tope al leer';
     if (loadConsoleHistory(null).length !== 0) return 'sin almacén el historial debe quedar vacío';
+    // REPL: el punto y coma es opcional y tiene player, world y game.
+    const fakeGame = {
+      playerId: 5, playerEnergy: 80, playerHunger: 70, playerLevel: 2, playerExp: 150,
+      ecs: { alive: { 5: 1 }, hasComponent: () => false },
+      _entityTile: () => ({ tx: 4, ty: 6 }),
+      world: { getTile: () => 3 },
+    };
+    const mods = new ModManager(fakeGame);
+    if (mods.runREPL('2 + 3 * 4') !== 14) return 'el REPL sin punto y coma no da 14';
+    if (mods.runREPL('= 2 + 3 * 4') !== 14) return 'el REPL con = y sin punto y coma no da 14';
+    if (mods.runREPL('2 + 3 * 4;') !== 14) return 'el REPL con punto y coma no da 14';
+    if (mods.runREPL('let a = 5\na * 2') !== 10) return 'el REPL no acepta varias líneas sin punto y coma';
+    if (mods.runREPL('player.x;') !== 4 || mods.runREPL('player.y;') !== 6) return 'el REPL no expone player.x/player.y';
+    if (mods.runREPL('player.id;') !== 5 || mods.runREPL('player.energy;') !== 80 || mods.runREPL('player.hunger;') !== 70) return 'el REPL no expone los datos del jugador';
+    if (mods.runREPL('player.level;') !== 2 || mods.runREPL('player.exp;') !== 150) return 'el REPL no expone nivel y experiencia';
+    if (mods.runREPL('world.getTile(0, 0);') !== 3) return 'el REPL no expone world';
+    if (mods.runREPL('game.playerEnergy;') !== 80) return 'el REPL no expone game';
     return true;
   });
 
@@ -3440,6 +3482,198 @@ export function runTests(engine = null, game = null) {
     Editor.prototype._log.call(fakeLog, '> give wood 2', '');
     Editor.prototype._log.call(fakeLog, 'Dados 5 Madera.', 'ok');
     if (panel.length !== 1 || panel[0].kind !== 'ok' || !panel[0].text.includes('Dados 5 Madera')) return 'el resultado no llegó al panel Multijugador';
+    return true;
+  });
+
+  test('consola: proyecto, editor, entidades, mapa, jugador, sonido y REPL', () => {
+    // --- Proyectos: biblioteca real en memoria y Studio simulado ---
+    const lib = new ProjectLibrary({ storage: memoryStorage() });
+    const pa = lib.create({ name: 'Alfa', data: { items: {} } }, { name: 'Alfa', active: true });
+    const pb = lib.create({ name: 'Beta', data: { items: {} } }, { name: 'Beta', active: false });
+    if (!pa || !pb) return 'no se crearon los proyectos de prueba';
+    const studioCalls = [];
+    let studioOpen = 0;
+    let historyUndo = true;
+    const studioStub = {
+      projectName: '',
+      projects: [],
+      history: { seed: (label) => studioCalls.push(`seed:${label}`) },
+      _bindProject: (id) => studioCalls.push(`bind:${id}`),
+      newProjectContent: (name) => {
+        studioCalls.push(`new:${name}`);
+        return { name, data: { items: {} } };
+      },
+      applyProject: (project, opts) => studioCalls.push(`apply:${project.name}:${opts && opts.silent ? 'silent' : 'live'}`),
+      openActiveProject: () => { studioOpen++; studioCalls.push('openActive'); return true; },
+      saveAll: () => { studioCalls.push('saveAll'); return true; },
+      onLive: () => studioCalls.push('live'),
+      undo: () => { studioCalls.push('undo'); return historyUndo; },
+      redo: () => { studioCalls.push('redo'); return true; },
+    };
+    // --- Entidades: ECS real con componentes del juego ---
+    const ecs = new ECS(32);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    ecs.defineComponent('health', { hp: ['i32', 100], maxHp: ['i32', 100] });
+    ecs.defineComponent('collider', { solid: ['u8', 0] });
+    ecs.defineComponent('actor', { kind: ['u8', 0] });
+    ecs.defineComponent('colonist', { role: ['u8', 0] });
+    ecs.defineComponent('enemy', { kind: ['u8', 0] });
+    ecs.defineComponent('building', { kind: ['u8', 0], opened: ['u8', 0] });
+    ecs.defineComponent('resource', { kind: ['u8', 0], tx: ['i32', 0], ty: ['i32', 0] });
+    const playerId = ecs.create({
+      transform: { x: Math.round(5.5 * FP), y: Math.round(7.5 * FP) },
+      health: { hp: 90, maxHp: 100 }, sprite: { frame: 1 }, collider: { solid: 0 }, actor: { kind: 0 },
+    });
+    const colonoId = ecs.create({
+      transform: { x: Math.round(9.5 * FP), y: Math.round(3.5 * FP) },
+      health: { hp: 60, maxHp: 60 }, colonist: { role: 0 }, sprite: { frame: 1 }, collider: { solid: 0 },
+    });
+    const limoId = ecs.create({
+      transform: { x: Math.round(12.5 * FP), y: Math.round(2.5 * FP) },
+      health: { hp: 30, maxHp: 30 }, enemy: { kind: 0 }, sprite: { frame: 0 },
+    });
+    const world = new World(1337);
+    world.ensureChunk(0, 0);
+    world.setTile(20, 22, Tile.Grass);
+    const makeChunk = (tx, ty) => world.ensureChunk(Math.floor(tx / 32), Math.floor(ty / 32));
+    const spawnedLimits = [];
+    const game = {
+      ecs, playerId, playerEnergy: 80, playerHunger: 75, playerExp: 0, playerLevel: 1,
+      data: { items: { wood: { name: 'Madera' } }, enemies: { slime: { hp: 30, radius: 0.28 } }, buildings: {} },
+      world, occupancy: new Set(), removedResources: new Set(), buildings: new Map(),
+      colonistIds: [colonoId], colonistNames: new Map([[colonoId, 'Mika']]),
+      elderId: 0, flashEntities: new Set(), inspectedId: 0, _hudDirty: false,
+      _entityTile(id) { const t = ecs.component('transform'); return { tx: Math.floor(t.x[id] / FP), ty: Math.floor(t.y[id] / FP) }; },
+      _findFreeTileNear(tx, ty) { return { tx: tx + 1, ty: ty + 1 }; },
+      _createColonist(x, y) {
+        const id = ecs.create({ transform: { x, y }, health: { hp: 60, maxHp: 60 }, colonist: { role: 0 }, sprite: { frame: 1 } });
+        game.colonistIds.push(id);
+        return id;
+      },
+      _spawnEnemyNearPlayer() { return 777; },
+      _spawnEnemyAt(tx, ty) { spawnedLimits.push(`${tx},${ty}`); return 888; },
+      _removeBuilding(id) { game.buildings.delete(id); ecs.destroy(id); },
+      _removeResourceEntity(id) { ecs.destroy(id); return { tx: 0, ty: 0 }; },
+      addPlayerExp(n) { return SampleGame.prototype.addPlayerExp.call(this, n); },
+      _syncPlayerLevel() { return SampleGame.prototype._syncPlayerLevel.call(this); },
+      save() { return true; },
+    };
+    const audioCalls = [];
+    const audioStub = {
+      volumes: { master: 0.78, music: 0.55, sfx: 0.82, ui: 0.55, ambient: 0.5 },
+      setVolume(kind, v) { audioCalls.push(`${kind}=${v}`); this.volumes[kind] = v; },
+    };
+    const engine = {
+      ecs, fps: 60, canvas: null, frameListeners: [],
+      atlas: { frames: { player_down0: { id: 3 }, slime0: { id: 4 } }, frameId: (name) => (name === 'slime0' ? 4 : 3) },
+      stream: { primeSync: (tx, ty) => { makeChunk(tx, ty); return []; } },
+      addFrameListener(fn) { this.frameListeners.push(fn); return this; },
+    };
+    const modsStub = {
+      runREPL: (code) => new ScriptRuntime({
+        player: { get x() { return 5; }, get y() { return 7; } }, world, game,
+      }).runREPL(code),
+    };
+    const ed = Object.create(Editor.prototype);
+    ed.engine = engine; ed.game = game; ed.mods = modsStub; ed.audio = audioStub;
+    ed.getStudio = () => studioStub; ed.getLibrary = () => lib;
+    ed.consoleLog = []; ed.consoleHistory = []; ed.consoleIndex = null; ed.fpsMeasure = null;
+    ed.consoleConfirm = null; ed.consoleMuted = false; ed.consoleMuteVolume = null;
+    ed.tabButtons = []; ed.openState = false; ed.tab = 'mapa';
+    ed.onToast = () => {};
+    ed.onMapEdit = (info) => { studioCalls.push(`mapa:${info.tool}:${info.action || ''}`); };
+    ed._consoleStorage = () => null;
+    const ran = (line, needle) => {
+      const from = ed.consoleLog.length;
+      Editor.prototype.executeCommand.call(ed, line);
+      return ed.consoleLog.slice(from).some((l) => l.text.includes(needle));
+    };
+    const lastType = () => (ed.consoleLog[ed.consoleLog.length - 1] || {}).type;
+    const lastText = () => (ed.consoleLog[ed.consoleLog.length - 1] || {}).text || '';
+    if (!ran('project list', 'Proyectos (2)') || !ran('project list', 'Alfa')) return 'project list no mostró los proyectos guardados';
+    if (!ran('project new "Gamma"', 'Proyecto «Gamma» creado y activo') || !lib.list().some((p) => p.name === 'Gamma')) return 'project new no creó el proyecto';
+    if (!studioCalls.includes('apply:Gamma:silent')) return 'project new no aplicó el contenido del proyecto';
+    if (!ran('project open Beta', 'Proyecto «Beta» abierto') || lib.activeId() !== pb.id) return 'project open no abrió ni activó Beta';
+    if (studioOpen !== 1 || !studioCalls.includes('openActive')) return 'project open no pidió abrir el proyecto activo en Studio';
+    if (!ran('project save', 'Proyecto y partida guardados') || !studioCalls.some((c) => c === 'saveAll')) return 'project save no guardó proyecto y partida';
+    if (!ran('project delete Gamma', 'Repite')) return 'project delete no pidió confirmación';
+    if (!ran('tab datos', 'Pestaña abierta') || !ran('project delete Gamma', 'Repite')) return 'project delete no volvió a pedir confirmación tras otra orden';
+    if (!ran('project delete Gamma', 'Proyecto «Gamma» borrado') || lib.list().some((p) => p.name === 'Gamma')) return 'project delete no borró tras confirmar';
+    if (!ran('project delete Nadie', 'No hay ningún proyecto')) return 'project delete no avisó si el proyecto no existe';
+    // Editor: deshacer/rehacer global, pestañas y captura PNG en el siguiente frame.
+    if (!ran('undo', 'Cambio deshecho') || !studioCalls.includes('undo')) return 'undo no deshizo el último cambio';
+    if (!ran('redo', 'Cambio rehecho') || !studioCalls.includes('redo')) return 'redo no rehízo el último cambio';
+    historyUndo = false;
+    if (!ran('undo', 'Nada que deshacer') || lastType() !== 'err') return 'undo no avisó cuando no había nada que deshacer';
+    if (!ran('tab datos', 'Pestaña abierta') || ed.tab !== 'datos') return 'tab no abrió la pestaña datos';
+    if (!ran('tab animacion', 'Animación') || ed.tab !== 'anim') return 'tab no aceptó el alias animacion';
+    if (!ran('tab zzz', 'Pestaña desconocida')) return 'tab no avisó de una pestaña desconocida';
+    if (typeof document !== 'undefined') {
+      let shotUrl = '';
+      const canvasStub = { toDataURL: (type) => { shotUrl = type; return 'data:image/png;base64,' + 'A'.repeat(64); } };
+      engine.canvas = canvasStub;
+      const origCreate = document.createElement;
+      let shotClick = false;
+      document.createElement = function (tag) {
+        const el = origCreate.call(document, tag);
+        if (tag === 'a') el.click = () => { shotClick = true; };
+        return el;
+      };
+      try {
+        if (!ran('shot mi captura', 'Capturando el siguiente frame')) return 'shot no anunció la captura';
+        if (engine.frameListeners.length !== 1) return 'shot no dejó el listener del frame';
+        engine.frameListeners[0]();
+        if (shotUrl !== 'image/png' || !shotClick) return 'shot no descargó el PNG del canvas';
+        if (!ed.consoleLog.some((l) => l.text.includes('Captura guardada: mi-captura.png'))) return 'shot no confirmó el archivo guardado';
+        if (engine.frameListeners.length !== 0) return 'shot no quitó el listener de un solo uso';
+      } finally {
+        document.createElement = origCreate;
+      }
+      engine.canvas = null;
+    }
+    // Entidades: listar, consultar, cambiar y quitar; spawn en casilla o cerca.
+    if (!ran(`ent list colono`, `${colonoId} · colono`)) return 'ent list colono no listó al colono';
+    if (!ran('ent list nada', 'Tipo desconocido')) return 'ent list no avisó del tipo desconocido';
+    if (!ran('ent get ' + colonoId, 'colonist(')) return 'ent get no describió los componentes';
+    if (!ran('ent set ' + colonoId + ' vida 40', 'vida = 40/60') || ecs.component('health').hp[colonoId] !== 40) return 'ent set vida no cambió la salud';
+    if (!ran('ent set ' + colonoId + ' x 14', 'x = 14') || ecs.component('transform').x[colonoId] !== Math.round(14 * FP)) return 'ent set x no movió la entidad';
+    if (!ran('ent set ' + colonoId + ' solid 1', 'sólido = sí') || ecs.component('collider').solid[colonoId] !== 1) return 'ent set solid no cambió el collider';
+    if (!ran('ent set ' + colonoId + ' energy 55', 'La energía es del jugador')) return 'ent set energía no avisó de que es del jugador';
+    if (!ran('ent set ' + limoId + ' frame slime0', 'frame = slime0') || ecs.component('sprite').frame[limoId] !== 4) return 'ent set frame no cambió el sprite';
+    if (!ran('ent set ' + limoId + ' frame nadie', 'Frame desconocido')) return 'ent set frame no avisó del frame desconocido';
+    if (!ran('ent spawn colono 20 22', 'Colono creado') || !game.colonistIds.length) return 'ent spawn colono no creó el colono en su casilla';
+    if (!ran('ent spawn limo 4 6', 'Limo creado: 888 en (4,6)') || !spawnedLimits.includes('4,6')) return 'ent spawn limo no respetó la casilla';
+    if (!ran('ent spawn zzz', 'Tipo desconocido')) return 'ent spawn no avisó del tipo desconocido';
+    if (!ran('ent remove ' + colonoId, 'quitado') || ecs.alive[colonoId]) return 'ent remove no quitó al colono';
+    if (!ran('ent remove ' + playerId, 'No se puede quitar al jugador')) return 'ent remove no protegió al jugador';
+    // Mapa: pintar tile, rellenar un área limitada y borrar al procedural.
+    if (!ran('map tile 4 6 agua', 'Tile (4,6) = Agua') || world.getTile(4, 6) !== Tile.Water) return 'map tile no pintó agua en (4,6)';
+    if (!ran('map tile 4 6 desconocido', 'Tile desconocido')) return 'map tile no avisó del tile desconocido';
+    if (!ran('map fill 2 2 3 3 arena', 'Rellenadas 4 casillas')) return 'map fill no rellenó el área';
+    if (world.getTile(2, 2) !== Tile.Sand || world.getTile(3, 3) !== Tile.Sand) return 'map fill no pintó todo el área';
+    if (!ran('map erase 4 6', 'regenerada') || world.getTile(4, 6) !== baseTileAt(1337, 4, 6)) return 'map erase no volvió al tile procedural';
+    if (!ran('map fill 0 0 100 100 arena', 'demasiado grande')) return 'map fill no limitó el área';
+    if (!studioCalls.some((c) => c === 'mapa:console:tile') || !studioCalls.some((c) => c === 'mapa:console:erase')) return 'los cambios del mapa no avisaron al historial';
+    // Jugador: vida, posición, nivel y experiencia.
+    if (!ran('player get', 'vida 90/100') || !ran('player get', 'posición (5,7)') || !ran('player get', 'nivel 1 · exp 0')) return 'player get no mostró vida, posición, nivel y exp';
+    if (!ran('player hp 42', 'Vida del jugador: 42/100') || ecs.component('health').hp[playerId] !== 42) return 'player hp no cambió la vida';
+    if (!ran('player hp 999', 'Vida del jugador: 100/100')) return 'player hp no limitó la vida al máximo';
+    if (!ran('player exp 120', 'nivel 2') || game.playerExp !== 120 || game.playerLevel !== 2) return 'player exp no subió de nivel';
+    if (!ran('player exp -50', '→ 70 · nivel 1') || game.playerExp !== 70 || game.playerLevel !== 1) return 'player exp no quitó experiencia ni recalculó el nivel';
+    if (!ran('player exp', 'Falta la experiencia')) return 'player exp no avisó al faltar el valor';
+    if (!ran('player hp nope', 'Falta la vida')) return 'player hp no avisó de un valor inválido';
+    // Sonido: volumen por canal y silencio de ida y vuelta.
+    if (!ran('volume musica 0.5', 'Volumen de música: 0.50') || audioStub.volumes.music !== 0.5) return 'volume no ajustó la música';
+    if (!ran('volume efectos 2', 'fuera de rango')) return 'volume no validó el rango 0..1';
+    if (!ran('volume zzz 0.5', 'Canal desconocido')) return 'volume no validó el canal';
+    if (!ran('mute', 'Sonido silenciado') || audioStub.volumes.master !== 0 || !ed.consoleMuted) return 'mute no silenció el sonido';
+    if (!ran('mute', 'Sonido restaurado') || Math.abs(audioStub.volumes.master - 0.78) > 1e-6 || ed.consoleMuted) return 'mute no devolvió el volumen anterior';
+    // REPL en la consola: sin punto y coma, con player/world/game y eval.
+    if (!ran('= 2 + 3 * 4', '= 14')) return 'el REPL del editor no evalúa sin punto y coma';
+    if (!ran('eval player.x;', '5') || lastText() !== '5') return 'eval no expone player.x';
+    if (!ran('eval world.getTile(2, 2);', '2') || lastText() !== '2') return 'eval no expone world';
+    if (!ran('= player.y + 1;', '= 8')) return 'el REPL con punto y coma no usa player.y';
     return true;
   });
 

@@ -1948,6 +1948,8 @@ async function boot() {
     onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
     getNet: () => ensureNet(),
+    getStudio: () => studio,
+    getLibrary: () => projectLibrary,
     onConsoleResult: (text, kind) => pushNetConsole(text, kind),
   });
   studio = new Studio({

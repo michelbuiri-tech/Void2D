@@ -148,6 +148,11 @@ class Parser {
   }
   _line() { return this.peek().line; }
   _node(type, fields) { return { type, line: this._line(), ...fields }; }
+  // El punto y coma al final de una sentencia es opcional (estilo ASI):
+  // si está se consume, y si no la siguiente sentencia empieza directamente.
+  endStatement() {
+    this.match(';');
+  }
 
   parseProgram() {
     const body = [];
@@ -164,7 +169,7 @@ class Parser {
       if (this.match(':')) this.skipType();
       let init = null;
       if (this.match('=')) init = this.parseExpression();
-      this.expect(';');
+      this.endStatement();
       return { type: 'VarDecl', kind: tok.value, name, init, line: l };
     }
     if (tok.value === 'fn') {
@@ -178,7 +183,7 @@ class Parser {
       this.i++;
       let value = null;
       if (!this.at(';') && !this.at('}') && !this.atType('eof')) value = this.parseExpression();
-      this.expect(';');
+      this.endStatement();
       return { type: 'Return', value, line: l };
     }
     if (tok.value === 'if') {
@@ -225,12 +230,12 @@ class Parser {
     }
     if (tok.value === 'break' || tok.value === 'continue') {
       this.i++;
-      this.expect(';');
+      this.endStatement();
       return { type: tok.value === 'break' ? 'Break' : 'Continue', line: l };
     }
     if (tok.value === '{') return this.parseBlock();
     const expr = this.parseExpression();
-    this.expect(';');
+    this.endStatement();
     return { type: 'ExprStmt', expr, line: l };
   }
 

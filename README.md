@@ -159,6 +159,7 @@ Abre **Editor → Consola**. Ejemplos:
 ```text
 help
 help salas
+help room
 give workbench 1
 weather storm
 time 0.9
@@ -169,6 +170,29 @@ stress clear
 profile
 fps 3
 inspect 3
+project list
+project new "Sala B"
+project open "Sala A"
+project save
+project delete "Sala B"
+undo
+redo
+tab datos
+shot mi-mapa
+ent list colono
+ent spawn colono 12 -4
+ent spawn limo 8 6
+ent get 14
+ent set 14 vida 80
+ent remove 14
+map tile 4 6 agua
+map fill 2 2 8 5 arena
+map erase 4 6
+player get
+player hp 80
+player exp 50
+volume musica 0.5
+mute
 connect
 room list
 room create "Sala A" 4 clave
@@ -188,9 +212,18 @@ history 10
 history clear
 ```
 
-La consola tiene **ayuda con búsqueda** (`help [búsqueda]` filtra por nombre, uso o tema), **autocompletado** con `Tab` y lista de sugerencias para comandos y argumentos (ítems, climas, salas, jugadores y sensores), e **historial persistente** con `↑`/`↓` que se guarda en el dispositivo (`probon.console.history`, últimos 60). Cada comando muestra su resultado en la consola y en el panel **Multijugador** (sección Consola), y si falta un argumento explica su uso. Los comandos de salas hablan con el cliente (`connect`, `disconnect`, `room list|create|join|leave`, `kick`, `ban`); `sensor list|on|off` activa o desactiva sensores del mapa; `physics status|test|stop` prueba joints, sensores y zonas; `fps [segundos]` mide los FPS; `test [filtro]` ejecuta todas las pruebas o las que coincidan.
+La consola tiene **ayuda con búsqueda** (`help [búsqueda]` filtra por nombre, uso o tema), **autocompletado** con `Tab` y lista de sugerencias para comandos y argumentos (ítems, climas, salas, jugadores, sensores, proyectos, entidades, pestañas y tiles), e **historial persistente** con `↑`/`↓` que se guarda en el dispositivo (`probon.console.history`, últimos 60). `help` muestra una línea por uso en los comandos con subórdenes (`room list`, `room create …`, `room join …`, `room leave`; igual con `project`, `ent`, `map` y `player`). Cada comando muestra su resultado en la consola y en el panel **Multijugador** (sección Consola), y si falta un argumento explica su uso.
 
-`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, biblioteca de proyectos con límite, migración y lanzamiento tras recargar, pantalla de Proyectos, proyecto nuevo y aplicar proyecto, consola con ayuda, autocompletado, historial persistente y comandos de salas, sensores, física, FPS y pruebas, pantalla de Inicio y catálogo).
+- **Proyecto**: `project list`, `project new <nombre>`, `project open <nombre>`, `project save` y `project delete <nombre>` (pide confirmación repitiendo la misma orden) usan la biblioteca de proyectos y Studio; el proyecto activo recibe las claves de guardado al momento.
+- **Editor**: `undo` y `redo` mueven el historial global de Studio; `tab <nombre>` abre una pestaña (acepta `animacion`, `particulas` o `fisica` sin acentos); `shot [nombre]` captura el siguiente frame renderizado del canvas a PNG y lo descarga.
+- **Entidades**: `ent list [tipo]` (colono, limo, recurso, edificio, actor, jugador o todos), `ent spawn <colono|limo> [x y]`, `ent remove <id>`, `ent get <id>` y `ent set <id> <propiedad> <valor>` (vida, maxhp, x, y, energia, hambre, frame, solid o `componente.campo`).
+- **Mapa**: `map tile <x> <y> <tile>`, `map fill <x1 y1 x2 y2> <tile>` (hasta 4096 casillas) y `map erase <x> <y>` (vuelve al tile procedural); los tiles se nombran en español (`agua`, `arena`, `pradera`, `bosque`, `roca`, `nieve`, `sendero`, `suelo_de_madera`, `suelo_de_piedra`, `muro`, `aguas_profundas`) o por id, y cada cambio queda en el historial de Studio.
+- **Jugador**: `player get` (vida, energía, hambre, posición y nivel), `player hp <valor>` y `player exp <n>` (la experiencia negativa se resta; cada 100 de experiencia sube un nivel).
+- **Sonido**: `volume <canal> <0..1>` con `master`, `musica`, `sfx`, `ui` o `ambiente`, y `mute` para silenciar o devolver el volumen general.
+- **REPL**: `= 2 + 3 * 4` (el punto y coma final es opcional) devuelve 14; `eval player.x;` y `eval world.getTile(4, 6);` funcionan porque el REPL tiene `player`, `world` y `game`; `player` expone `x`, `y` (casillas), `hp`, `maxHp`, `energy`, `hunger`, `level` y `exp` en vivo.
+- Los comandos de salas hablan con el cliente (`connect`, `disconnect`, `room list|create|join|leave`, `kick`, `ban`); `sensor list|on|off` activa o desactiva sensores del mapa; `physics status|test|stop` prueba joints, sensores y zonas; `fps [segundos]` mide los FPS; `test [filtro]` ejecuta todas las pruebas o las que coincidan.
+
+`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, biblioteca de proyectos con límite, migración y lanzamiento tras recargar, pantalla de Proyectos, proyecto nuevo y aplicar proyecto, consola con ayuda, autocompletado, historial persistente, proyectos, editor, entidades, mapa, jugador, sonido y REPL, comandos de salas, sensores, física, FPS y pruebas, pantalla de Inicio y catálogo).
 
 ## Ajustes y accesibilidad
 - Volúmenes de maestro, música y efectos; activar/desactivar capas.

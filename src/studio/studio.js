@@ -482,7 +482,7 @@ export class Studio {
     if (!e) return;
     e.onMapEdit = (info = {}) => {
       const tool = info && info.tool ? String(info.tool) : 'paint';
-      const names = { paint: 'pintar tile', autotile: 'autotiling', build: 'colocar objeto', delete: 'borrar objeto' };
+      const names = { paint: 'pintar tile', autotile: 'autotiling', build: 'colocar objeto', delete: 'borrar objeto', console: 'comandos de consola' };
       this._recordHistory(`Mapa: ${names[tool] || tool}`, 'mapa', `mapa:${tool}`);
     };
     e.onMapRulesEdit = (label, key) => this._recordHistory(`Mapa: ${label || 'reglas'}`, 'mapa', `mapa:${key || label || 'reglas'}`);

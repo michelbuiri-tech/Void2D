@@ -103,6 +103,22 @@ export class World {
     return true;
   }
 
+  // Quita el override de una casilla y la devuelve al tile procedural base.
+  resetTile(tx, ty) {
+    const cx = Math.floor(tx / CHUNK_SIZE);
+    const cy = Math.floor(ty / CHUNK_SIZE);
+    const key = keyOf(cx, cy);
+    const idx = (ty - cy * CHUNK_SIZE) * CHUNK_SIZE + (tx - cx * CHUNK_SIZE);
+    const ov = this.overrides.get(key);
+    if (ov) {
+      ov.delete(idx);
+      if (!ov.size) this.overrides.delete(key);
+    }
+    const chunk = this.chunks.get(key);
+    if (chunk) chunk.tiles[idx] = baseTileAt(this.seed, tx, ty);
+    return true;
+  }
+
   markDirty(cx, cy) {
     const chunk = this.chunks.get(keyOf(cx, cy));
     if (chunk) chunk.resourcesReady = false;

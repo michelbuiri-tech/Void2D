@@ -75,6 +75,8 @@ export class SampleGame {
     this.lightning = 0;
     this.playerHunger = 88;
     this.playerEnergy = 92;
+    this.playerExp = 0;
+    this.playerLevel = 1;
     this.kills = {};
     this.telemetry = { sessionStart: nowMs(), playSeconds: 0, counters: { harvested: 0, crafted: 0, placed: 0, kills: 0, deaths: 0, chunksLoaded: 0 } };
     this.removedResources = new Set();
@@ -388,6 +390,8 @@ export class SampleGame {
       }
       this.playerHunger = clamp(Number(save.playerHunger ?? 88), 0, 100);
       this.playerEnergy = clamp(Number(save.playerEnergy ?? 92), 0, 100);
+      this.playerExp = Math.max(0, Math.trunc(Number(save.player?.exp ?? save.playerExp ?? 0)) || 0);
+      this._syncPlayerLevel();
       this.kills = save.kills && typeof save.kills === 'object' ? { ...save.kills } : {};
       if (save.spawn) this.spawn = { tx: save.spawn.tx | 0, ty: save.spawn.ty | 0 };
       this.questManager.restore(save.quests);
@@ -1759,17 +1763,16 @@ export class SampleGame {
     }
   }
 
-  _spawnEnemyNearPlayer() {
-    const pt = this._entityTile(this.playerId);
-    const angle = this.rng.next() * Math.PI * 2;
-    const r = 7 + this.rng.next() * 6;
-    const tx = Math.round(pt.tx + Math.cos(angle) * r);
-    const ty = Math.round(pt.ty + Math.sin(angle) * r);
-    if (isSolidTile(this.world.tileForPhysics(tx, ty))) return 0;
-    if (this.occupancy.has(`${tx},${ty}`)) return 0;
+  _spawnEnemyAt(tx, ty) {
+    const x = Math.round(Number(tx));
+    const y = Math.round(Number(ty));
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return 0;
+    if (!this.world || !this.ecs) return 0;
+    if (isSolidTile(this.world.tileForPhysics(x, y))) return 0;
+    if (this.occupancy.has(`${x},${y}`)) return 0;
     const def = this.data.enemies.slime;
     const id = this.engine.spawnSprite({
-      x: tx + 0.5, y: ty + 0.5, frame: 'slime0', layer: 1, shadow: 55, outline: 1,
+      x: x + 0.5, y: y + 0.5, frame: 'slime0', layer: 1, shadow: 55, outline: 1,
       components: {
         actor: { kind: ACTOR_KIND.enemy, dir: 0, state: 0, stateTimer: 0, cooldown: 0 },
         health: { hp: def.hp, maxHp: def.hp },
@@ -1777,8 +1780,15 @@ export class SampleGame {
         collider: { type: 0, r: Math.round(def.radius * FP), solid: 0 },
       },
     });
-    if (id) this._sfx('spawn', tx, ty);
+    if (id) this._sfx('spawn', x, y);
     return id;
+  }
+
+  _spawnEnemyNearPlayer() {
+    const pt = this._entityTile(this.playerId);
+    const angle = this.rng.next() * Math.PI * 2;
+    const r = 7 + this.rng.next() * 6;
+    return this._spawnEnemyAt(Math.round(pt.tx + Math.cos(angle) * r), Math.round(pt.ty + Math.sin(angle) * r));
   }
 
   _damageEnemy(id, amount, source) {
@@ -2027,6 +2037,22 @@ export class SampleGame {
     if (this.hooks.closeDialogue) this.hooks.closeDialogue();
   }
 
+  // Experiencia y nivel del jugador: nivel = 1 + floor(exp / 100).
+  _syncPlayerLevel() {
+    const exp = Math.max(0, Math.trunc(Number(this.playerExp) || 0));
+    this.playerExp = exp;
+    this.playerLevel = 1 + Math.floor(exp / 100);
+    return this.playerLevel;
+  }
+
+  addPlayerExp(n) {
+    const delta = Math.trunc(Number(n) || 0);
+    this.playerExp = Math.max(0, Math.trunc(Number(this.playerExp) || 0) + delta);
+    this._syncPlayerLevel();
+    this._hudDirty = true;
+    return this.playerExp;
+  }
+
   serialize() {
     const ecs = this.ecs;
     const t = ecs.component('transform');
@@ -2058,6 +2084,7 @@ export class SampleGame {
       player: {
         x: t.x[this.playerId], y: t.y[this.playerId],
         hunger: this.playerHunger, energy: this.playerEnergy,
+        exp: this.playerExp, level: this.playerLevel,
       },
       health: hp.hp[this.playerId],
       spawn: { ...this.spawn },

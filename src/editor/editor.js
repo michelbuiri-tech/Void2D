@@ -1,6 +1,6 @@
 // Editor integrado de Probon: escenas, datos, rigging, animación, UI,
 // partículas, física, scripting/mods, importación, consola, perfil e inspector.
-import { TILE_DEFS, Tile } from '../core/worldgen.js';
+import { TILE_DEFS, Tile, isSolidTile } from '../core/worldgen.js';
 import {
   AUTOTILE_GROUPS, AUTOTILE_NAMES, autotileFrameName, canonicalAutotileMask,
   defaultAutotileRules, normalizeAutotileRules, parseConnectsText,
@@ -20,8 +20,9 @@ import { icon } from '../ui/icons.js';
 import { localPointer, localDelta } from '../ui/orientation.js';
 import { runNetSimCommand } from '../net/client.js';
 import {
-  commandUsage, completeConsoleInput, consoleSuggestions, helpLines,
-  loadConsoleHistory, pushConsoleHistory, saveConsoleHistory, splitConsoleArgs,
+  AUDIO_CHANNEL_LABELS, CONSOLE_TAB_IDS, TILE_SUGGESTIONS, commandUsage,
+  completeConsoleInput, consoleSuggestions, helpLines, loadConsoleHistory, parseTileName,
+  pushConsoleHistory, resolveAudioChannel, saveConsoleHistory, splitConsoleArgs,
 } from './console-commands.js';
 
 const EDITOR_TABS = [
@@ -122,6 +123,9 @@ export class Editor {
     this.onHome = options.onHome || null;
     // Cliente multijugador para los comandos de red simulada de la consola.
     this.getNet = typeof options.getNet === 'function' ? options.getNet : null;
+    // Studio y biblioteca de proyectos para los comandos de proyecto e historial.
+    this.getStudio = typeof options.getStudio === 'function' ? options.getStudio : null;
+    this.getLibrary = typeof options.getLibrary === 'function' ? options.getLibrary : null;
     // Resultados de la consola que se muestran también en el panel Multijugador.
     this.onConsoleResult = typeof options.onConsoleResult === 'function' ? options.onConsoleResult : null;
     // Ejecutor de pruebas de la consola; se puede sustituir en las pruebas.
@@ -156,6 +160,9 @@ export class Editor {
     this.consoleLog = [];
     this.consoleHistory = loadConsoleHistory(this._consoleStorage());
     this.consoleIndex = null;
+    this.consoleConfirm = null;
+    this.consoleMuted = false;
+    this.consoleMuteVolume = null;
     this.fpsMeasure = null;
     this.currentModId = BUILTIN_MOD_ID;
     this.stressIds = [];
@@ -2127,11 +2134,11 @@ export class Editor {
         <h3>Consola en runtime</h3>
         <div class="log-list" id="consoleLog" role="log" aria-live="polite"></div>
         <div class="tool-row" style="margin-top:7px">
-          <input type="text" id="consoleInput" list="consoleSuggest" placeholder="help · give wood 5 · weather storm · room create Sala 4" autocomplete="off" spellcheck="false" style="flex:1">
+          <input type="text" id="consoleInput" list="consoleSuggest" placeholder="help · map tile 4 6 agua · ent spawn colono · project list" autocomplete="off" spellcheck="false" style="flex:1">
           <button type="button" class="btn accent small" id="consoleRun" data-focusable>Ejecutar</button>
           <datalist id="consoleSuggest"></datalist>
         </div>
-        <p class="muted">Ayuda con <b>help [búsqueda]</b>, autocompletado con <b>Tab</b> e historial con <b>↑</b>/<b>↓</b> (se guarda en este dispositivo). REPL: escribe <b>=</b> o usa <b>eval</b>. Ejemplos: <b>room create Sala 4</b>, <b>kick Beto</b>, <b>fps 3</b>, <b>physics test</b>.</p>
+        <p class="muted">Ayuda con <b>help [búsqueda]</b>, autocompletado con <b>Tab</b> e historial con <b>↑</b>/<b>↓</b> (se guarda en este dispositivo). REPL: escribe <b>=</b> o usa <b>eval</b>; el punto y coma final es opcional (<b>= 2 + 3 * 4</b> da 14). Ejemplos: <b>project list</b>, <b>ent spawn limo 3 4</b>, <b>map tile 4 6 agua</b>, <b>player exp 50</b>, <b>volume musica 0.5</b>.</p>
       </div>
     `;
     this.consoleIndex = null;
@@ -2184,15 +2191,28 @@ export class Editor {
     this._updateConsoleSuggest();
   }
 
-  // Datos para el autocompletado: ítems, salas, jugadores, sensores y pruebas.
+  // Datos para el autocompletado: ítems, salas, jugadores, sensores, pruebas,
+  // proyectos guardados y entidades vivas.
   _consoleContext() {
     const net = this.getNet ? this.getNet() : null;
+    let projects = [];
+    try {
+      const library = this.getLibrary ? this.getLibrary() : null;
+      if (library && typeof library.list === 'function') projects = library.list().map((p) => p.name);
+    } catch (err) { projects = []; }
+    const entities = [];
+    const ecs = this.game && this.game.ecs;
+    if (ecs && ecs.alive) {
+      for (let id = 1; id <= (ecs.maxEntities || 0) && entities.length < 40; id++) if (ecs.alive[id]) entities.push(String(id));
+    }
     return {
       items: Object.keys(this.game?.data?.items || {}),
       rooms: (net?.rooms || []).map((r) => String(r.id)),
       players: (net?.roster?.players || []).map((p) => p.name),
       sensors: ((this.mapPhysics?.colliders) || []).filter((c) => c.use === 'sensor').map((c) => c.event),
       tests: [],
+      projects,
+      entities,
     };
   }
 
@@ -2459,6 +2479,8 @@ export class Editor {
     this._log(`> ${line}`, '');
     const trimmed = String(line || '').trim();
     if (!trimmed) return;
+    // La confirmación de borrado (project delete) solo vale para la misma línea.
+    if (this.consoleConfirm && this.consoleConfirm.line !== trimmed) this.consoleConfirm = null;
     if (trimmed.startsWith('=')) {
       try {
         const v = this.mods.runREPL(trimmed.slice(1));
@@ -2574,6 +2596,19 @@ export class Editor {
         this.game._ensureHotbar(); this.game._hudDirty = true; ok('Datos y catálogo refrescados en runtime.'); break;
       case 'save':
         ok(this.game.save() ? 'Partida guardada.' : 'No se pudo guardar.'); break;
+      case 'project':
+        this._consoleProject(words, ok, err, trimmed);
+        break;
+      case 'undo':
+      case 'redo':
+        this._consoleHistoryCmd(cmd, ok, err);
+        break;
+      case 'tab':
+        this._consoleTab(words, ok, err);
+        break;
+      case 'shot':
+        this._consoleShot(words, ok, err);
+        break;
       case 'seed':
         ok(`Seed: ${this.engine.seed} · chunks: ${this.engine.stream.stats.loaded}`); break;
       case 'profile': {
@@ -2611,6 +2646,15 @@ export class Editor {
         ok(`Entidad ${id}: ${this.describeEntity(id)}`);
         break;
       }
+      case 'ent':
+        this._consoleEnt(words, ok, err);
+        break;
+      case 'map':
+        this._consoleMap(words, ok, err);
+        break;
+      case 'player':
+        this._consolePlayer(words, ok, err);
+        break;
       case 'test': {
         const filter = rest(1).trim();
         try {
@@ -2663,6 +2707,12 @@ export class Editor {
       case 'physics':
         this._consolePhysics(arg, ok, err);
         break;
+      case 'volume':
+        this._consoleVolume(words, ok, err);
+        break;
+      case 'mute':
+        this._consoleMute(ok, err);
+        break;
       case 'clear': this.consoleLog = []; this._renderConsoleLog(); break;
       case 'netlag':
       case 'netloss':
@@ -2683,6 +2733,616 @@ export class Editor {
         err(`Comando desconocido: ${cmd}. Escribe 'help' para buscar comandos.`);
     }
     this.game._hudDirty = true;
+  }
+
+  // Normaliza texto para comparar nombres de proyecto, pestañas, canales o propiedades.
+  _consoleNorm(value) {
+    return String(value || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+  }
+
+  // ---------- Consola: proyectos, historial, pestañas y capturas ----------
+  _consoleProject(words, ok, err, line = '') {
+    const library = this.getLibrary ? this.getLibrary() : null;
+    const studio = this.getStudio ? this.getStudio() : null;
+    if (!library || typeof library.list !== 'function') { err('La biblioteca de proyectos no está disponible.'); return; }
+    const sub = String(words[1] || '').toLowerCase();
+    const nameArg = words.slice(2).join(' ').trim();
+    const findProject = (name) => {
+      const key = this._consoleNorm(name);
+      if (!key) return null;
+      const list = library.list();
+      return list.find((p) => p.id === name)
+        || list.find((p) => this._consoleNorm(p.name) === key)
+        || list.find((p) => this._consoleNorm(p.name).includes(key))
+        || null;
+    };
+    const when = (ms) => {
+      const n = Number(ms);
+      if (!Number.isFinite(n) || n <= 0) return '';
+      try { return new Date(n).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }); } catch (e) { return ''; }
+    };
+    if (!sub || sub === 'list') {
+      const list = library.list();
+      if (!list.length) { ok('No hay proyectos guardados. Usa project new <nombre>.'); return; }
+      ok(`Proyectos (${list.length}):`);
+      for (const p of list) {
+        const saved = when(p.savedAt);
+        ok(`  ${p.active ? '●' : '○'} ${p.name}${p.active ? ' (activo)' : ''}${saved ? ' · guardado ' + saved : ''}`);
+      }
+      return;
+    }
+    if (sub === 'new') {
+      if (!nameArg) { err(`Falta el nombre. Uso: ${commandUsage('project')}`); return; }
+      if (!studio || typeof studio.newProjectContent !== 'function') { err('Studio no está disponible para crear el proyecto.'); return; }
+      const content = studio.newProjectContent(nameArg);
+      const entry = library.create(content, { name: content.name, active: true });
+      if (!entry) { err(library.lastError || 'No se pudo crear el proyecto.'); return; }
+      if (typeof studio._bindProject === 'function') studio._bindProject(entry.id);
+      if (typeof studio.applyProject === 'function') studio.applyProject(content, { silent: true });
+      studio.projectName = entry.name;
+      if (studio.history && typeof studio.history.seed === 'function') studio.history.seed('Proyecto creado');
+      if (typeof studio.onLive === 'function') studio.onLive();
+      ok(`Proyecto «${entry.name}» creado y activo.`);
+      return;
+    }
+    if (sub === 'open') {
+      if (!nameArg) { err(`Falta el nombre. Uso: ${commandUsage('project')}`); return; }
+      const entry = findProject(nameArg);
+      if (!entry) { err(`No hay ningún proyecto «${nameArg}». Usa project list.`); return; }
+      if (!studio || typeof studio.openActiveProject !== 'function') { err('Studio no está disponible para abrir el proyecto.'); return; }
+      if (!library.setActive(entry.id)) { err(library.lastError || 'No se pudo activar el proyecto.'); return; }
+      if (typeof studio._bindProject === 'function') studio._bindProject(entry.id);
+      const loaded = studio.openActiveProject();
+      if (typeof studio.onLive === 'function') studio.onLive();
+      if (loaded === false) { err(`El proyecto «${entry.name}» quedó activo, pero no se pudo cargar su contenido.`); return; }
+      ok(`Proyecto «${entry.name}» abierto.`);
+      return;
+    }
+    if (sub === 'save') {
+      if (studio && typeof studio.saveAll === 'function') {
+        const saved = studio.saveAll();
+        if (saved) ok('Proyecto y partida guardados.');
+        else err('No se pudo guardar el proyecto.');
+        return;
+      }
+      if (this.game && typeof this.game.save === 'function') {
+        const saved = this.game.save();
+        ok(saved ? 'Partida guardada (Studio no está disponible para el proyecto).' : 'No se pudo guardar la partida.');
+        return;
+      }
+      err('Studio no está disponible para guardar el proyecto.');
+      return;
+    }
+    if (sub === 'delete') {
+      if (!nameArg) { err(`Falta el nombre. Uso: ${commandUsage('project')}`); return; }
+      const entry = findProject(nameArg);
+      if (!entry) { this.consoleConfirm = null; err(`No hay ningún proyecto «${nameArg}». Usa project list.`); return; }
+      const confirm = this.consoleConfirm;
+      if (!confirm || confirm.id !== entry.id || confirm.line !== line) {
+        this.consoleConfirm = { line, id: entry.id, name: entry.name };
+        ok(`¿Borrar el proyecto «${entry.name}»? Repite «${line}» para confirmar.`);
+        return;
+      }
+      this.consoleConfirm = null;
+      const wasActive = library.activeId() === entry.id;
+      if (!library.remove(entry.id)) { err(library.lastError || 'No se pudo borrar el proyecto.'); return; }
+      if (studio) {
+        if (wasActive) {
+          const nextId = library.activeId();
+          if (typeof studio._bindProject === 'function') studio._bindProject(nextId || '');
+          if (nextId && typeof studio.openActiveProject === 'function') {
+            studio.openActiveProject();
+            const nextEntry = typeof library.get === 'function' ? library.get(nextId) : null;
+            ok(`Proyecto «${entry.name}» borrado; ahora está activo «${nextEntry ? nextEntry.name : nextId}».`);
+          } else {
+            studio.projectName = 'Probon';
+            if (studio.history && typeof studio.history.seed === 'function') studio.history.seed('Sin proyectos');
+            if (typeof studio.onLive === 'function') studio.onLive();
+            ok(`Proyecto «${entry.name}» borrado; no quedan proyectos guardados.`);
+          }
+        } else {
+          studio.projects = library.list();
+          ok(`Proyecto «${entry.name}» borrado.`);
+        }
+        return;
+      }
+      ok(`Proyecto «${entry.name}» borrado.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('project')}`);
+  }
+
+  _consoleHistoryCmd(cmd, ok, err) {
+    const studio = this.getStudio ? this.getStudio() : null;
+    const fn = cmd === 'redo' ? 'redo' : 'undo';
+    if (!studio || typeof studio[fn] !== 'function') {
+      err('El historial global vive en Studio; ábrelo y vuelve a intentarlo.');
+      return;
+    }
+    let done = false;
+    try { done = !!studio[fn](); } catch (e) { err(`No se pudo ${fn === 'undo' ? 'deshacer' : 'rehacer'}: ${e.message}`); return; }
+    if (done) ok(fn === 'undo' ? 'Cambio deshecho.' : 'Cambio rehecho.');
+    else err(fn === 'undo' ? 'Nada que deshacer.' : 'Nada que rehacer.');
+  }
+
+  _consoleTab(words, ok, err) {
+    const raw = words.slice(1).join(' ').trim();
+    if (!raw) { err(`Falta la pestaña. Uso: ${commandUsage('tab')}`); return; }
+    const norm = this._consoleNorm(raw);
+    const aliases = {
+      map: 'mapa', mapa: 'mapa', data: 'datos', datos: 'datos', rig: 'rig',
+      animacion: 'anim', anim: 'anim', animation: 'anim', ui: 'ui', interfaz: 'ui',
+      particulas: 'particulas', particles: 'particulas', fisica: 'fisica', fisicas: 'fisica', physics: 'fisica',
+      script: 'script', scripts: 'script', importar: 'importar', import: 'importar',
+      consola: 'consola', console: 'consola', perfil: 'perfil', profile: 'perfil',
+      inspector: 'inspector',
+    };
+    const id = aliases[norm] || norm;
+    if (!CONSOLE_TAB_IDS.includes(id)) {
+      err(`Pestaña desconocida: ${raw}. Válidas: ${CONSOLE_TAB_IDS.join(', ')}.`);
+      return;
+    }
+    if (typeof this.showTab !== 'function') { err('El editor no puede abrir pestañas ahora mismo.'); return; }
+    this.showTab(id);
+    const label = (EDITOR_TABS.find(([tid]) => tid === id) || [id, id])[1];
+    ok(`Pestaña abierta: ${label}.`);
+  }
+
+  // Captura el siguiente frame del juego (el render ocurre antes de los
+  // listeners de frame) y la descarga como PNG.
+  _consoleShot(words, ok, err) {
+    const engine = this.engine;
+    const canvas = engine?.canvas || engine?.renderer?.canvas || null;
+    if (!canvas || typeof canvas.toDataURL !== 'function') { err('No hay canvas del juego para capturar.'); return; }
+    if (!engine || typeof engine.addFrameListener !== 'function') { err('El motor no permite capturar el frame.'); return; }
+    const rawName = words.slice(1).join(' ').trim();
+    const clean = rawName.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '-').slice(0, 60);
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
+    const file = `${(clean || `probon-${stamp}`).replace(/\.png$/i, '')}.png`;
+    let done = false;
+    const listener = () => {
+      if (done) return;
+      done = true;
+      const list = engine.frameListeners;
+      if (Array.isArray(list)) {
+        const idx = list.indexOf(listener);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      let url = '';
+      try { url = canvas.toDataURL('image/png'); } catch (e) { err(`No se pudo capturar: ${e.message}`); return; }
+      if (typeof url !== 'string' || !url.startsWith('data:image/') || url.length < 32) {
+        err('El canvas aún no tiene imagen; prueba cuando el juego esté visible.');
+        return;
+      }
+      try {
+        if (typeof document !== 'undefined') {
+          const a = document.createElement('a');
+          a.href = url;
+          a.download = file;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+      } catch (e) { err(`No se pudo descargar la captura: ${e.message}`); return; }
+      const kb = Math.max(1, Math.round((url.length * 3) / 4 / 1024));
+      ok(`Captura guardada: ${file} (${kb} KB).`);
+      if (typeof this.onToast === 'function') this.onToast(`Captura guardada: ${file}`);
+    };
+    engine.addFrameListener(listener);
+    ok(`Capturando el siguiente frame en «${file}»…`);
+  }
+
+  // ---------- Consola: entidades ECS ----------
+  _consoleEntityIds(tipo = '') {
+    const game = this.game;
+    const ecs = game && game.ecs;
+    if (!ecs || !ecs.alive) return [];
+    const t = this._consoleNorm(tipo);
+    if (!t || t === 'todos' || t === 'todas' || t === 'all') {
+      if (typeof ecs.query === 'function') {
+        try {
+          const list = ecs.query([]);
+          const ids = [];
+          for (let i = 0; i < list.length; i++) if (ecs.alive[list[i]]) ids.push(list[i]);
+          return ids;
+        } catch (e) { /* recorre todas */ }
+      }
+      const ids = [];
+      for (let id = 1; id <= (ecs.maxEntities || 0); id++) if (ecs.alive[id]) ids.push(id);
+      return ids;
+    }
+    if (t === 'jugador' || t === 'jugadores' || t === 'player' || t === 'players') {
+      return ecs.alive[game.playerId] ? [game.playerId] : [];
+    }
+    let comp = '';
+    if (t === 'colono' || t === 'colonos' || t === 'colonist' || t === 'colonists') comp = 'colonist';
+    else if (t === 'limo' || t === 'limos' || t === 'slime' || t === 'slimes' || t === 'enemigo' || t === 'enemigos' || t === 'enemy' || t === 'enemies') comp = 'enemy';
+    else if (t === 'recurso' || t === 'recursos' || t === 'resource' || t === 'resources') comp = 'resource';
+    else if (t === 'edificio' || t === 'edificios' || t === 'building' || t === 'buildings') comp = 'building';
+    else if (t === 'actor' || t === 'actores' || t === 'actors') comp = 'actor';
+    else return null;
+    if (typeof ecs.hasComponent === 'function' && !ecs.hasComponent(comp)) return [];
+    if (typeof ecs.query !== 'function') return [];
+    const ids = [];
+    const list = ecs.query([comp]);
+    for (let i = 0; i < list.length; i++) if (ecs.alive[list[i]]) ids.push(list[i]);
+    return ids;
+  }
+
+  _consoleEntityKind(id) {
+    const game = this.game;
+    const ecs = game && game.ecs;
+    if (!ecs || !ecs.alive || !ecs.alive[id]) return '';
+    const has = (name) => (typeof ecs.has === 'function' ? ecs.has(id, name) : false);
+    if (id === game.playerId) return 'jugador';
+    if (has('colonist')) return 'colono';
+    if (has('enemy')) return 'limo';
+    if (has('building')) return 'edificio';
+    if (has('resource')) return 'recurso';
+    if (has('actor')) return 'actor';
+    return 'entidad';
+  }
+
+  _consoleEnt(words, ok, err) {
+    const sub = String(words[1] || '').toLowerCase();
+    const game = this.game;
+    const ecs = game && game.ecs;
+    if (!ecs || !ecs.alive) { err('El ECS del juego no está listo.'); return; }
+    if (!sub || sub === 'list') {
+      const tipo = words.slice(2).join(' ').trim();
+      const ids = this._consoleEntityIds(tipo);
+      if (ids === null) {
+        err(`Tipo desconocido: ${tipo}. Usa colono, limo, recurso, edificio, actor, jugador o todos.`);
+        return;
+      }
+      if (!ids.length) { ok(tipo ? `No hay entidades de tipo «${tipo}».` : 'No hay entidades vivas.'); return; }
+      const tcomp = ecs.components && typeof ecs.components.get === 'function' ? ecs.components.get('transform') : null;
+      const hcomp = ecs.components && typeof ecs.components.get === 'function' ? ecs.components.get('health') : null;
+      const max = 40;
+      for (const id of ids.slice(0, max)) {
+        const kind = this._consoleEntityKind(id);
+        const pos = tcomp ? ` · (${Math.floor((tcomp.x[id] || 0) / FP)},${Math.floor((tcomp.y[id] || 0) / FP)})` : '';
+        const vida = hcomp && typeof ecs.has === 'function' && ecs.has(id, 'health') ? ` · vida ${hcomp.hp[id]}/${hcomp.maxHp[id]}` : '';
+        ok(`${id} · ${kind}${pos}${vida}`);
+      }
+      if (ids.length > max) ok(`… y ${ids.length - max} más (${ids.length} en total).`);
+      return;
+    }
+    if (sub === 'spawn') {
+      const tipo = this._consoleNorm(words[2]);
+      if (!tipo) { err(`Falta el tipo. Uso: ${commandUsage('ent')}`); return; }
+      const xe = words[3], ye = words[4];
+      const hasCoords = xe !== undefined && ye !== undefined;
+      let tx = NaN, ty = NaN;
+      if (hasCoords) {
+        tx = Number(String(xe).replace(',', '.'));
+        ty = Number(String(ye).replace(',', '.'));
+        if (!Number.isFinite(tx) || !Number.isFinite(ty)) { err('Las coordenadas deben ser números (x y).'); return; }
+        tx = Math.round(tx); ty = Math.round(ty);
+      }
+      const esColono = tipo === 'colono' || tipo === 'colonos' || tipo === 'colonist' || tipo === 'colonists';
+      const esLimo = tipo === 'limo' || tipo === 'limos' || tipo === 'slime' || tipo === 'slimes' || tipo === 'enemigo' || tipo === 'enemigos' || tipo === 'enemy' || tipo === 'enemies';
+      if (!esColono && !esLimo) { err(`Tipo desconocido: ${words[2]}. Usa colono o limo.`); return; }
+      if (esColono) {
+        let x = tx, y = ty;
+        if (!hasCoords) {
+          const p = game._entityTile ? game._entityTile(game.playerId) : null;
+          const spot = p && typeof game._findFreeTileNear === 'function' ? game._findFreeTileNear(p.tx, p.ty, 1, 3) : null;
+          if (!spot) { err('No hay casilla libre cerca del jugador.'); return; }
+          x = spot.tx; y = spot.ty;
+        } else if (isSolidTile(game.world.tileForPhysics(tx, ty)) || (game.occupancy && game.occupancy.has(`${tx},${ty}`))) {
+          err(`La casilla (${tx},${ty}) es sólida u ocupada.`);
+          return;
+        }
+        if (typeof game._createColonist !== 'function') { err('El juego no puede crear colonos ahora.'); return; }
+        const id = game._createColonist(Math.round((x + 0.5) * FP), Math.round((y + 0.5) * FP));
+        if (!id) { err('No se pudo crear el colono.'); return; }
+        ok(`Colono creado: ${id} en (${x},${y}).`);
+        return;
+      }
+      if (hasCoords) {
+        if (typeof game._spawnEnemyAt !== 'function') { err('El juego no puede crear limos en una casilla.'); return; }
+        const id = game._spawnEnemyAt(tx, ty);
+        if (!id) { err(`No se pudo crear el limo en (${tx},${ty}): casilla sólida u ocupada.`); return; }
+        ok(`Limo creado: ${id} en (${tx},${ty}).`);
+        return;
+      }
+      if (typeof game._spawnEnemyNearPlayer !== 'function') { err('El juego no puede crear limos ahora.'); return; }
+      const id = game._spawnEnemyNearPlayer();
+      if (!id) { err('No se pudo crear el limo cerca del jugador; prueba ent spawn limo <x> <y>.'); return; }
+      const t = ecs.components && typeof ecs.components.get === 'function' ? ecs.components.get('transform') : null;
+      const at = t ? ` en (${Math.floor((t.x[id] || 0) / FP)},${Math.floor((t.y[id] || 0) / FP)})` : '';
+      ok(`Limo creado: ${id}${at}.`);
+      return;
+    }
+    if (sub === 'remove') {
+      const id = parseInt(words[2], 10);
+      if (!Number.isFinite(id) || id <= 0) { err(`Uso: ${commandUsage('ent')}`); return; }
+      if (!ecs.alive[id]) { err(`Entidad ${id} no está viva.`); return; }
+      if (id === game.playerId) { err('No se puede quitar al jugador; usa player hp <valor>.'); return; }
+      if (game.buildings && typeof game.buildings.has === 'function' && game.buildings.has(id)) {
+        if (typeof game._removeBuilding !== 'function') { err('No se puede quitar el edificio ahora.'); return; }
+        game._removeBuilding(id);
+        ok(`Edificio ${id} quitado.`);
+        return;
+      }
+      if (typeof ecs.has === 'function' && ecs.has(id, 'resource') && typeof game._removeResourceEntity === 'function') {
+        game._removeResourceEntity(id);
+        ok(`Recurso ${id} quitado.`);
+        return;
+      }
+      const kind = this._consoleEntityKind(id) || 'entidad';
+      if (Array.isArray(game.colonistIds)) game.colonistIds = game.colonistIds.filter((x) => x !== id);
+      if (game.colonistNames && typeof game.colonistNames.delete === 'function') game.colonistNames.delete(id);
+      if (game.colonistPaths && typeof game.colonistPaths.delete === 'function') game.colonistPaths.delete(id);
+      if (game.elderId === id) game.elderId = 0;
+      if (game.flashEntities && typeof game.flashEntities.delete === 'function') game.flashEntities.delete(id);
+      if (game.inspectedId === id) game.inspectedId = 0;
+      ecs.destroy(id);
+      game._hudDirty = true;
+      ok(`${kind.charAt(0).toUpperCase() + kind.slice(1)} ${id} quitado.`);
+      return;
+    }
+    if (sub === 'get') {
+      const id = parseInt(words[2], 10);
+      if (!Number.isFinite(id) || id <= 0) { err(`Uso: ${commandUsage('ent')}`); return; }
+      if (!ecs.alive[id]) { err(`Entidad ${id} no está viva.`); return; }
+      ok(`Entidad ${id} (${this._consoleEntityKind(id)}): ${this.describeEntity(id)}`);
+      return;
+    }
+    if (sub === 'set') {
+      const id = parseInt(words[2], 10);
+      const propRaw = words[3];
+      const valueRaw = words.slice(4).join(' ');
+      if (!Number.isFinite(id) || id <= 0 || !propRaw || valueRaw === '') { err(`Uso: ${commandUsage('ent')}`); return; }
+      if (!ecs.alive[id]) { err(`Entidad ${id} no está viva.`); return; }
+      const prop = this._consoleNorm(propRaw);
+      const num = Number(String(valueRaw).replace(',', '.'));
+      const has = (name) => (typeof ecs.has === 'function' ? ecs.has(id, name) : false);
+      const comp = (name) => (ecs.components && typeof ecs.components.get === 'function' ? ecs.components.get(name) : null);
+      const setField = (name, field, value) => {
+        const c = comp(name);
+        if (!c || !c.arrays || !c.arrays[field]) return false;
+        c.arrays[field][id] = value;
+        return true;
+      };
+      const badNum = () => err(`Valor inválido para ${propRaw}: ${valueRaw}.`);
+      if (prop === 'vida' || prop === 'hp' || prop === 'salud') {
+        if (!has('health')) { err(`La entidad ${id} no tiene salud.`); return; }
+        if (!Number.isFinite(num)) { badNum(); return; }
+        const hc = comp('health');
+        const maxHp = hc ? Number(hc.maxHp[id]) : 0;
+        let hp = Math.max(0, Math.round(num));
+        if (Number.isFinite(maxHp) && maxHp > 0) hp = Math.min(hp, maxHp);
+        setField('health', 'hp', hp);
+        if (id === game.playerId) game._hudDirty = true;
+        ok(`Entidad ${id}: vida = ${hp}/${maxHp > 0 ? maxHp : '?'}.`);
+        return;
+      }
+      if (prop === 'maxhp' || prop === 'vidamax' || prop === 'vidamaxima' || prop === 'saludmax') {
+        if (!has('health')) { err(`La entidad ${id} no tiene salud.`); return; }
+        if (!Number.isFinite(num)) { badNum(); return; }
+        const maxHp = Math.max(1, Math.round(num));
+        setField('health', 'maxHp', maxHp);
+        if (id === game.playerId) game._hudDirty = true;
+        ok(`Entidad ${id}: vida máxima = ${maxHp}.`);
+        return;
+      }
+      if (prop === 'x' || prop === 'y') {
+        if (!has('transform')) { err(`La entidad ${id} no tiene posición.`); return; }
+        if (!Number.isFinite(num)) { badNum(); return; }
+        const fixed = Math.round(num * FP);
+        setField('transform', prop, fixed);
+        ok(`Entidad ${id}: ${prop} = ${num} (${fixed} fijos).`);
+        return;
+      }
+      if (prop === 'energia' || prop === 'energy') {
+        if (id !== game.playerId) { err('La energía es del jugador; usa el id del jugador.'); return; }
+        if (!Number.isFinite(num)) { badNum(); return; }
+        game.playerEnergy = Math.max(0, Math.min(100, Math.round(num)));
+        game._hudDirty = true;
+        ok(`Jugador: energía = ${game.playerEnergy}.`);
+        return;
+      }
+      if (prop === 'hambre' || prop === 'hunger') {
+        if (id !== game.playerId) { err('El hambre es del jugador; usa el id del jugador.'); return; }
+        if (!Number.isFinite(num)) { badNum(); return; }
+        game.playerHunger = Math.max(0, Math.min(100, Math.round(num)));
+        game._hudDirty = true;
+        ok(`Jugador: hambre = ${game.playerHunger}.`);
+        return;
+      }
+      if (prop === 'frame' || prop === 'sprite') {
+        if (!has('sprite')) { err(`La entidad ${id} no tiene sprite.`); return; }
+        const frameName = String(valueRaw).trim();
+        const frames = this.engine && this.engine.atlas ? this.engine.atlas.frames : null;
+        if (!frames || !frameName || !frames[frameName]) { err(`Frame desconocido: ${frameName}.`); return; }
+        const fid = this.engine.atlas.frameId(frameName);
+        setField('sprite', 'frame', fid);
+        ok(`Entidad ${id}: frame = ${frameName}.`);
+        return;
+      }
+      if (prop === 'solid' || prop === 'solido') {
+        if (!has('collider')) { err(`La entidad ${id} no tiene collider.`); return; }
+        const v = this._consoleNorm(valueRaw);
+        const solid = ['1', 'true', 'si', 'yes', 'on'].includes(v) ? 1 : ['0', 'false', 'no', 'off'].includes(v) ? 0 : -1;
+        if (solid < 0) { err(`Valor inválido para ${propRaw}: ${valueRaw} (usa 0/1 o si/no).`); return; }
+        setField('collider', 'solid', solid);
+        ok(`Entidad ${id}: sólido = ${solid ? 'sí' : 'no'}.`);
+        return;
+      }
+      const parts = String(propRaw).split('.');
+      if (parts.length === 2) {
+        const cname = parts[0].trim();
+        const field = parts[1].trim();
+        const components = ecs.components;
+        const known = components && typeof components.has === 'function' ? components.has(cname) : false;
+        if (!known) { err(`Componente desconocido: ${cname}.`); return; }
+        if (!has(cname)) { err(`La entidad ${id} no tiene el componente ${cname}.`); return; }
+        const c = comp(cname);
+        const spec = c && Array.isArray(c.specs) ? c.specs.find((s) => s.field === field) : null;
+        if (!spec) { err(`Campo desconocido: ${cname}.${field}.`); return; }
+        if (!Number.isFinite(num)) { badNum(); return; }
+        const value = spec.type === 'f32' ? num : Math.trunc(num);
+        setField(cname, field, value);
+        if (cname === 'health' || cname === 'transform') game._hudDirty = true;
+        ok(`Entidad ${id}: ${cname}.${field} = ${value}.`);
+        return;
+      }
+      err(`Propiedad desconocida: ${propRaw}. Usa vida, maxhp, x, y, energia, hambre, frame, solid o componente.campo.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('ent')}`);
+  }
+
+  // ---------- Consola: mapa ----------
+  _consoleMap(words, ok, err) {
+    const world = this.game && this.game.world;
+    if (!world || typeof world.setTile !== 'function') { err('El mundo del juego no está listo.'); return; }
+    const sub = String(words[1] || '').toLowerCase();
+    const intArg = (v) => {
+      const n = Number(String(v ?? '').replace(',', '.'));
+      return Number.isFinite(n) ? Math.round(n) : NaN;
+    };
+    const loadChunk = (tx, ty) => {
+      if (this.engine && this.engine.stream && typeof this.engine.stream.primeSync === 'function') this.engine.stream.primeSync(tx, ty, 0);
+    };
+    const tileName = (id) => (TILE_DEFS[id] ? TILE_DEFS[id].name : String(id));
+    if (sub === 'tile') {
+      const tx = intArg(words[2]);
+      const ty = intArg(words[3]);
+      const name = words.slice(4).join(' ').trim();
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !name) { err(`Uso: ${commandUsage('map')}`); return; }
+      const id = parseTileName(name);
+      if (id < 0) { err(`Tile desconocido: «${name}». Válidos: ${TILE_SUGGESTIONS.join(', ')}.`); return; }
+      world.setTile(tx, ty, id);
+      loadChunk(tx, ty);
+      this.game._hudDirty = true;
+      this.onMapEdit?.({ tool: 'console', tx, ty, action: 'tile' });
+      ok(`Tile (${tx},${ty}) = ${tileName(id)}.`);
+      return;
+    }
+    if (sub === 'erase') {
+      const tx = intArg(words[2]);
+      const ty = intArg(words[3]);
+      if (!Number.isFinite(tx) || !Number.isFinite(ty)) { err(`Uso: ${commandUsage('map')}`); return; }
+      if (typeof world.resetTile !== 'function') { err('El mundo no puede borrar tiles ahora.'); return; }
+      world.resetTile(tx, ty);
+      loadChunk(tx, ty);
+      this.game._hudDirty = true;
+      this.onMapEdit?.({ tool: 'console', tx, ty, action: 'erase' });
+      const got = typeof world.getTile === 'function' ? world.getTile(tx, ty) : -1;
+      ok(`Casilla (${tx},${ty}) regenerada: ${got >= 0 ? tileName(got) : 'terreno procedural'}.`);
+      return;
+    }
+    if (sub === 'fill') {
+      const x1 = intArg(words[2]), y1 = intArg(words[3]), x2 = intArg(words[4]), y2 = intArg(words[5]);
+      const name = words.slice(6).join(' ').trim();
+      if (!Number.isFinite(x1) || !Number.isFinite(y1) || !Number.isFinite(x2) || !Number.isFinite(y2) || !name) { err(`Uso: ${commandUsage('map')}`); return; }
+      const id = parseTileName(name);
+      if (id < 0) { err(`Tile desconocido: «${name}». Válidos: ${TILE_SUGGESTIONS.join(', ')}.`); return; }
+      const xa = Math.min(x1, x2), xb = Math.max(x1, x2);
+      const ya = Math.min(y1, y2), yb = Math.max(y1, y2);
+      const count = (xb - xa + 1) * (yb - ya + 1);
+      if (count > 4096) { err(`El área es demasiado grande (${count} casillas; máx. 4096).`); return; }
+      for (let ty = ya; ty <= yb; ty++) for (let tx = xa; tx <= xb; tx++) world.setTile(tx, ty, id);
+      loadChunk(xa, ya);
+      this.game._hudDirty = true;
+      this.onMapEdit?.({ tool: 'console', tx: xa, ty: ya, action: 'fill' });
+      ok(`Rellenadas ${count} casillas (${xa},${ya})–(${xb},${yb}) con ${tileName(id)}.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('map')}`);
+  }
+
+  // ---------- Consola: jugador ----------
+  _consolePlayer(words, ok, err) {
+    const game = this.game;
+    const ecs = game && game.ecs;
+    const sub = String(words[1] || 'get').toLowerCase();
+    const alive = !!(ecs && ecs.alive && ecs.alive[game.playerId]);
+    if (sub === 'get') {
+      const hp = ecs && ecs.components && typeof ecs.components.get === 'function' ? ecs.components.get('health') : null;
+      const hpNow = alive && hp ? hp.hp[game.playerId] : 0;
+      const hpMax = alive && hp ? hp.maxHp[game.playerId] : 0;
+      const p = alive && typeof game._entityTile === 'function' ? game._entityTile(game.playerId) : { tx: 0, ty: 0 };
+      const level = Number(game.playerLevel) || 1;
+      const exp = Math.max(0, Math.trunc(Number(game.playerExp) || 0));
+      const energy = Math.round(Number(game.playerEnergy) || 0);
+      const hunger = Math.round(Number(game.playerHunger) || 0);
+      ok(`Jugador: vida ${hpNow}/${hpMax} · energía ${energy} · hambre ${hunger} · posición (${p.tx},${p.ty}) · nivel ${level} · exp ${exp}.`);
+      return;
+    }
+    if (sub === 'hp') {
+      const raw = words[2];
+      const v = Number(String(raw ?? '').replace(',', '.'));
+      if (raw === undefined || raw === '' || !Number.isFinite(v)) { err(`Falta la vida. Uso: ${commandUsage('player')}`); return; }
+      const hp = ecs && ecs.components && typeof ecs.components.get === 'function' ? ecs.components.get('health') : null;
+      if (!alive || !hp) { err('El jugador no tiene salud ahora mismo.'); return; }
+      const maxHp = Math.max(1, Number(hp.maxHp[game.playerId]) || 100);
+      const value = Math.max(0, Math.min(maxHp, Math.round(v)));
+      hp.hp[game.playerId] = value;
+      game._hudDirty = true;
+      ok(`Vida del jugador: ${value}/${maxHp}.`);
+      return;
+    }
+    if (sub === 'exp') {
+      const raw = words[2];
+      const delta = Number(String(raw ?? '').replace(',', '.'));
+      if (raw === undefined || raw === '' || !Number.isFinite(delta)) { err(`Falta la experiencia. Uso: ${commandUsage('player')}`); return; }
+      const n = Math.trunc(delta);
+      const beforeLevel = Number(game.playerLevel) || 1;
+      const beforeExp = Math.max(0, Math.trunc(Number(game.playerExp) || 0));
+      let afterExp = beforeExp;
+      if (typeof game.addPlayerExp === 'function') {
+        const r = game.addPlayerExp(n);
+        afterExp = Math.max(0, Math.trunc(Number(r) || Number(game.playerExp) || 0));
+      } else {
+        afterExp = Math.max(0, beforeExp + n);
+        game.playerExp = afterExp;
+        game.playerLevel = 1 + Math.floor(afterExp / 100);
+        game._hudDirty = true;
+      }
+      const afterLevel = Number(game.playerLevel) || 1;
+      const up = afterLevel > beforeLevel ? ` · ¡nivel ${afterLevel}!` : '';
+      ok(`Experiencia: ${n >= 0 ? '+' : ''}${n} → ${afterExp} · nivel ${afterLevel}${up}.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('player')}`);
+  }
+
+  // ---------- Consola: sonido ----------
+  _consoleVolume(words, ok, err) {
+    const chanRaw = words[1];
+    const valRaw = words[2];
+    if (chanRaw === undefined || valRaw === undefined) { err(`Uso: ${commandUsage('volume')}`); return; }
+    const kind = resolveAudioChannel(chanRaw);
+    if (!kind) { err(`Canal desconocido: ${chanRaw}. Usa master, musica, sfx, ui o ambiente.`); return; }
+    const v = Number(String(valRaw).replace(',', '.'));
+    if (!Number.isFinite(v) || v < 0 || v > 1) { err(`Volumen fuera de rango (0..1). Uso: ${commandUsage('volume')}`); return; }
+    if (!this.audio || typeof this.audio.setVolume !== 'function') { err('El audio no está disponible en este momento.'); return; }
+    this.audio.setVolume(kind, v);
+    if (kind === 'master') this.consoleMuted = v === 0;
+    ok(`Volumen de ${AUDIO_CHANNEL_LABELS[kind] || kind}: ${v.toFixed(2)}.`);
+  }
+
+  _consoleMute(ok, err) {
+    if (!this.audio || typeof this.audio.setVolume !== 'function') { err('El audio no está disponible en este momento.'); return; }
+    if (this.consoleMuted) {
+      let prev = Number(this.consoleMuteVolume);
+      if (!Number.isFinite(prev) || prev <= 0) prev = 0.78;
+      const value = Math.max(0.01, Math.min(1, prev));
+      this.audio.setVolume('master', value);
+      this.consoleMuted = false;
+      ok(`Sonido restaurado (volumen general ${value.toFixed(2)}).`);
+      return;
+    }
+    const cur = this.audio.volumes ? Number(this.audio.volumes.master) : NaN;
+    this.consoleMuteVolume = Number.isFinite(cur) && cur > 0 ? cur : 0.78;
+    this.audio.setVolume('master', 0);
+    this.consoleMuted = true;
+    ok('Sonido silenciado.');
   }
 
   describeEntity(id) {
