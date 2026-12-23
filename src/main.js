@@ -7,6 +7,7 @@ import { AudioSystem } from './audio/audio.js';
 import { UISystem, FocusNavigator } from './ui/ui.js';
 import { HomeHub } from './ui/home-hub.js';
 import { drawMinimapPlayers } from './ui/minimap.js';
+import { drawWorldTrails, drawMinimapTrails } from './ui/trail.js';
 import { icon, hydrateIcons } from './ui/icons.js';
 import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
@@ -61,6 +62,7 @@ let uiPadPrev = new Set();
 let settings = {
   music: true, sfx: true, master: 0.78, musicVol: 0.55, sfxVol: 0.82, uiVol: 0.55,
   uiScale: 1, colorblind: 'none', subtitles: true, quality: 'high', bindings: null,
+  trails: true,
 };
 
 const SETTINGS_KEY = 'probon.settings.v1';
@@ -304,6 +306,31 @@ function updatePlayerLabels() {
   }
 }
 
+// Rastro de puntos detrás de cada jugador remoto, en su posición interpolada:
+// se dibuja en un lienzo encima del mundo cada cuadro y se apaga desde
+// Ajustes. Los puntos viejos se desvanecen y el que tapa al sprite no se pinta.
+function updatePlayerTrails() {
+  const c = $('playerTrails');
+  if (!c) return;
+  const w = Math.max(1, Math.round(c.clientWidth || window.innerWidth || 1));
+  const h = Math.max(1, Math.round(c.clientHeight || window.innerHeight || 1));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const bw = Math.max(1, Math.round(w * dpr));
+  const bh = Math.max(1, Math.round(h * dpr));
+  if (c.width !== bw || c.height !== bh) { c.width = bw; c.height = bh; }
+  const ctx = c.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  if (!settings.trails || !net || !engine || !gameReady || !engine.renderer) return;
+  let trails = [];
+  try {
+    trails = typeof net.getTrails === 'function' ? net.getTrails() : [];
+  } catch (err) { trails = []; }
+  if (!trails.length) return;
+  drawWorldTrails(ctx, w, h, trails, (wx, wy) => engine.renderer.worldToScreen(wx, wy));
+}
+
 function loadSettings() {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
@@ -318,6 +345,7 @@ function loadSettings() {
         sfxVol: Number.isFinite(s.sfxVol) ? Math.max(0, Math.min(1, s.sfxVol)) : settings.sfxVol,
         uiVol: Number.isFinite(s.uiVol) ? Math.max(0, Math.min(1, s.uiVol)) : settings.uiVol,
         uiScale: Number.isFinite(s.uiScale) ? Math.max(0.8, Math.min(1.5, s.uiScale)) : 1,
+        trails: s.trails !== false,
       };
     }
   } catch (err) { /* ajustes corruptos: se usan los valores por defecto */ }
@@ -694,8 +722,9 @@ function drawMinimap(state) {
 }
 
 // Copia el mapa base al minimapa y dibuja encima a los jugadores de la sala:
-// punto de color con su nombre si están dentro del radio y flecha en el borde
-// si quedan fuera. Se llama cada cuadro para usar la posición interpolada.
+// su rastro (si está activado en Ajustes), y el punto de color con su nombre
+// si están dentro del radio o la flecha en el borde si quedan fuera. Se llama
+// cada cuadro para usar la posición interpolada.
 function updateMinimapPlayers() {
   const c = $('minimap');
   if (!c || !minimapBase) return;
@@ -706,12 +735,19 @@ function updateMinimapPlayers() {
   if (minimapBase.width === W && minimapBase.height === H) ctx.drawImage(minimapBase, 0, 0);
   else ctx.drawImage(minimapBase, 0, 0, W, H);
   if (!net || !net.room || !game) return;
+  const step = Math.max(1, Math.ceil(W / MINIMAP_SPAN));
+  if (settings.trails) {
+    let trails = [];
+    try {
+      trails = typeof net.getTrails === 'function' ? net.getTrails() : [];
+    } catch (err) { trails = []; }
+    if (trails.length) drawMinimapTrails(ctx, W, H, minimapCenter, step, trails);
+  }
   let peers = [];
   try {
     peers = typeof net.interpolateRoomPlayers === 'function' ? net.interpolateRoomPlayers() : (net.lastPeers || []);
   } catch (err) { peers = []; }
   if (!peers.length) return;
-  const step = Math.max(1, Math.ceil(W / MINIMAP_SPAN));
   drawMinimapPlayers(ctx, W, H, minimapCenter, step, peers, { ownId: net.id });
 }
 
@@ -816,6 +852,11 @@ function buildSettings() {
       <div class="field-row"><label>Escalado UI</label><input type="range" id="setUiScale" min="0.8" max="1.5" step="0.05" value="${settings.uiScale}"></div>
     </section>
     <section class="editor-section">
+      <h3>Multijugador</h3>
+      <div class="field-row"><label>Rastro de jugadores remotos</label><input type="checkbox" id="setTrails" ${settings.trails ? 'checked' : ''}></div>
+      <p class="muted">Dibuja detrás de cada jugador remoto un rastro de puntos con sus últimas posiciones, también en el minimapa.</p>
+    </section>
+    <section class="editor-section">
       <h3>Rendimiento</h3>
       <div class="field-row"><label>Calidad</label><select id="setQuality">
         <option value="high"${settings.quality === 'high' ? ' selected' : ''}>Alta · HDR + bloom + luces</option>
@@ -839,6 +880,7 @@ function buildSettings() {
   bindChange('setSubtitles', 'change', (e) => { settings.subtitles = e.target.checked; if (!settings.subtitles) $('subtitles')?.classList.remove('show'); saveSettings(); });
   bindChange('setUiScale', 'input', (e) => { settings.uiScale = Number(e.target.value); applySettings(); saveSettings(); });
   bindChange('setColorblind', 'change', (e) => { settings.colorblind = e.target.value; applySettings(); saveSettings(); });
+  bindChange('setTrails', 'change', (e) => { settings.trails = e.target.checked; saveSettings(); if (!settings.trails) updatePlayerTrails(); });
   bindChange('setQuality', 'change', (e) => { settings.quality = e.target.value; engine.renderer.setQuality(settings.quality); saveSettings(); });
   renderBindings();
 }
@@ -1610,6 +1652,7 @@ async function boot() {
     if (net && gameReady) net.updateRemotes();
     updateChatBubbles();
     updatePlayerLabels();
+    updatePlayerTrails();
     updateMinimapPlayers();
   });
   handleViewportChange();

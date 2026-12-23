@@ -40,6 +40,10 @@ import {
   drawMinimapPlayers, minimapMarker, minimapPoint, minimapPlayerColor,
   MINIMAP_MARKER_COLORS,
 } from '../ui/minimap.js';
+import {
+  TRAIL_MS, TRAIL_STEP_MS, TRAIL_MAX_POINTS, TRAIL_WORLD_ALPHA, TRAIL_MINIMAP_ALPHA,
+  trailAlpha, createTrail, pruneTrail, addTrailPoint, drawWorldTrails, drawMinimapTrails,
+} from '../ui/trail.js';
 import { Editor } from '../editor/editor.js';
 
 function memoryStorage() {
@@ -2175,6 +2179,162 @@ export function runTests(engine = null, game = null) {
     nc._onSnapshot(snap(20.5, 6), 2066);
     const afterJumpMid = point(nc.interpolateRoomPlayers(at(2033)));
     if (!afterJumpMid || Math.abs(afterJumpMid.x - 20.25) > 0.001) return `tras el salto grande no volvió la interpolación: ${afterJumpMid ? afterJumpMid.x : 'sin punto'}`;
+    return true;
+  });
+
+  test('multijugador: rastro de los jugadores remotos', () => {
+    if (TRAIL_MS !== 3000) return `el rastro debe durar unos 3 segundos: ${TRAIL_MS}`;
+    if (!(TRAIL_STEP_MS > 0) || !(TRAIL_MAX_POINTS > 0) || TRAIL_STEP_MS * TRAIL_MAX_POINTS < TRAIL_MS) return `el límite de puntos no cubre la vida del rastro: ${TRAIL_STEP_MS}, ${TRAIL_MAX_POINTS}`;
+    if (!(TRAIL_MINIMAP_ALPHA > 0 && TRAIL_MINIMAP_ALPHA < TRAIL_WORLD_ALPHA)) return 'el rastro del minimapa no es más tenue que el del mapa';
+    if (typeof document !== 'undefined' && !document.getElementById('playerTrails')) return 'falta el lienzo #playerTrails del rastro';
+    // Desvanecido: opaco al ponerlo, mitad a mitad de vida y 0 al cumplirla.
+    if (trailAlpha(0) !== 1) return 'un punto recién puesto no es opaco';
+    if (Math.abs(trailAlpha(TRAIL_MS / 2) - 0.5) > 1e-6) return `a mitad de vida la opacidad no es 0.5: ${trailAlpha(TRAIL_MS / 2)}`;
+    if (trailAlpha(TRAIL_MS) !== 0 || trailAlpha(TRAIL_MS + 500) !== 0) return 'un punto que cumplió su vida no queda transparente';
+    if (trailAlpha(-100) !== 1) return 'una antigüedad negativa no es opaca';
+    // Límite de puntos: un punto cada TRAIL_STEP_MS y nunca más de TRAIL_MAX_POINTS.
+    const trail = createTrail(2, 'Beto');
+    if (!addTrailPoint(trail, 0, 0, 0)) return 'el rastro no aceptó su primer punto';
+    if (addTrailPoint(trail, 0.01, 0, TRAIL_STEP_MS - 1)) return 'el rastro aceptó dos puntos más juntos que el paso';
+    for (let t = TRAIL_STEP_MS; t <= 12000; t += TRAIL_STEP_MS) addTrailPoint(trail, t / 1000, 0, t);
+    if (trail.points.length > TRAIL_MAX_POINTS) return `el rastro superó el límite de puntos: ${trail.points.length}`;
+    if (trail.points.length < TRAIL_MAX_POINTS) return `el rastro no llegó al límite de puntos: ${trail.points.length}`;
+    const firstT = trail.points[0].t, lastT = trail.points[trail.points.length - 1].t;
+    if (lastT - firstT >= TRAIL_MS) return `el rastro guarda más de ${TRAIL_MS} ms: ${lastT - firstT}`;
+    // Los puntos que van cumpliendo su vida se podan.
+    const pruned = pruneTrail(trail, lastT + 250);
+    if (!pruned.points.length || pruned.points.length >= TRAIL_MAX_POINTS) return `podar el rastro no quitó los puntos viejos: ${pruned.points.length}`;
+    if (lastT + 250 - pruned.points[0].t >= TRAIL_MS) return 'quedaron puntos con más de su vida en el rastro';
+    pruneTrail(trail, lastT + TRAIL_MS * 2);
+    if (trail.points.length !== 0) return `el rastro no se vació al vencer todos sus puntos: ${trail.points.length}`;
+    // Dibujo en el mapa: los puntos nuevos son más opacos y grandes que los
+    // viejos y no se pinta el que queda pegado al sprite actual.
+    const ops = [];
+    const fakeCtx = {
+      globalAlpha: 1, fillStyle: '',
+      save() { ops.push({ op: 'save' }); },
+      restore() { ops.push({ op: 'restore' }); },
+      beginPath() { ops.push({ op: 'begin' }); },
+      arc(x, y, r) { ops.push({ op: 'arc', x, y, r }); },
+      fill() { ops.push({ op: 'fill', color: this.fillStyle, alpha: this.globalAlpha }); },
+    };
+    const view = [{
+      id: 2, name: 'Beto', x: 13, y: 0,
+      points: [
+        { x: 10, y: 0, alpha: 0.2 },
+        { x: 11, y: 0, alpha: 0.6 },
+        { x: 12, y: 0, alpha: 1 },
+        { x: 12.8, y: 0, alpha: 1 },
+      ],
+    }];
+    const toScreen = (wx, wy) => ({ x: wx * 10, y: 100 + wy * 10 });
+    const drawn = drawWorldTrails(fakeCtx, 800, 600, view, toScreen);
+    if (drawn !== 3) return `el rastro del mapa dibujó ${drawn} puntos en vez de 3`;
+    const fills = ops.filter((o) => o.op === 'fill');
+    const arcs = ops.filter((o) => o.op === 'arc');
+    if (fills.length !== 3 || arcs.length !== 3) return `el rastro del mapa no pintó sus 3 puntos: ${fills.length}`;
+    if (arcs.some((o) => Math.abs(o.x - 128) < 1e-6)) return 'el rastro del mapa pintó el punto pegado al sprite';
+    if (!(fills[0].alpha < fills[1].alpha && fills[1].alpha < fills[2].alpha)) return `el rastro no se desvanece hacia atrás: ${fills.map((f) => f.alpha).join(', ')}`;
+    if (fills[2].alpha > TRAIL_WORLD_ALPHA + 1e-9) return `el rastro del mapa es más opaco que su tope: ${fills[2].alpha}`;
+    if (!fills.every((f) => f.color === minimapPlayerColor(2))) return 'el rastro del mapa no usa el color del jugador';
+    if (!(arcs[0].r < arcs[1].r && arcs[1].r < arcs[2].r)) return `el rastro no encoge los puntos viejos: ${arcs.map((a) => a.r).join(', ')}`;
+    // En el minimapa el rastro se ve más tenue y también se desvanece.
+    const mops = [];
+    const mctx = {
+      globalAlpha: 1, fillStyle: '',
+      save() { mops.push({ op: 'save' }); },
+      restore() { mops.push({ op: 'restore' }); },
+      beginPath() { mops.push({ op: 'begin' }); },
+      arc(x, y, r) { mops.push({ op: 'arc', x, y, r }); },
+      fill() { mops.push({ op: 'fill', color: this.fillStyle, alpha: this.globalAlpha }); },
+    };
+    const mview = [{
+      id: 2, name: 'Beto', x: 13, y: 10,
+      points: [
+        { x: 11, y: 10, alpha: 0.4 },
+        { x: 12, y: 10, alpha: 1 },
+      ],
+    }];
+    const mdrawn = drawMinimapTrails(mctx, 132, 132, { tx: 10, ty: 10 }, 3, mview);
+    if (mdrawn !== 2) return `el rastro del minimapa dibujó ${mdrawn} puntos en vez de 2`;
+    const mfills = mops.filter((o) => o.op === 'fill');
+    if (mfills.length !== 2) return `el rastro del minimapa no pintó sus puntos: ${mfills.length}`;
+    if (!(mfills[0].alpha < mfills[1].alpha)) return 'el rastro del minimapa no se desvanece hacia atrás';
+    if (!(mfills[1].alpha <= TRAIL_MINIMAP_ALPHA + 1e-9 && mfills[1].alpha < fills[2].alpha)) return `el rastro del minimapa no es más tenue que en el mapa: ${mfills[1].alpha} vs ${fills[2].alpha}`;
+    if (!mfills.every((f) => f.color === minimapPlayerColor(2))) return 'el rastro del minimapa no usa el color del jugador';
+    const outside = drawMinimapTrails(mctx, 132, 132, { tx: 10, ty: 10 }, 3, [{ id: 2, name: 'Beto', x: 200, y: 200, points: [{ x: 200, y: 200, alpha: 1 }] }]);
+    if (outside !== 0) return 'el rastro del minimapa pintó puntos fuera del minimapa';
+    // Integración con el cliente: guarda la posición interpolada, acota los
+    // puntos y el tiempo, se desvanece y se limpia al saltar o salir.
+    const ecs = new ECS(64);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    const gameStub = {
+      weather: { kind: 'clear', timer: 0 }, timeOfDay: 0.4, playerId: 0, ecs,
+      mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+      setMapPhysics() { return this.mapPhysics; },
+      engine: {
+        spawnSprite: (o) => ecs.create({ transform: { x: Math.round(o.x * FP), y: Math.round(o.y * FP), rot: 0 }, sprite: { frame: 0 } }),
+        atlas: { frameId: () => 1 },
+      },
+    };
+    const nc = new NetClient({ game: gameStub, engine: {} });
+    nc.id = 1;
+    const snapAt = (x) => ({
+      players: [{ id: 2, name: 'Beto', x, y: 0, dir: 2 }, { id: 1, name: 'Yo', x: 0, y: 0, dir: 0 }],
+      joints: [], timeOfDay: 0.4, weather: 'clear',
+    });
+    // 4 s de snapshots cada ~66 ms y render a 60 FPS: el rastro sigue la
+    // posición interpolada y nunca supera el límite de puntos.
+    let maxSeen = 0;
+    let nextSnap = 0;
+    let lastNow = 0;
+    for (let now = 1000; now <= 5000; now += 16) {
+      if (now >= nextSnap) {
+        nc._onSnapshot(snapAt((now - 1000) / 1000), now);
+        nextSnap = now + 66;
+      }
+      nc.interpolateRemotes(now);
+      lastNow = now;
+      const tr = nc.trails.get(2);
+      if (tr) maxSeen = Math.max(maxSeen, tr.points.length);
+    }
+    const trailRec = nc.trails.get(2);
+    if (!trailRec || trailRec.points.length < 5) return 'el cliente no guardó el rastro del jugador remoto';
+    if (maxSeen > TRAIL_MAX_POINTS) return `el rastro superó el límite de puntos: ${maxSeen}`;
+    const t0 = trailRec.points[0].t, t1 = trailRec.points[trailRec.points.length - 1].t;
+    if (t1 - t0 >= TRAIL_MS) return `el rastro del cliente guarda más de ${TRAIL_MS} ms: ${t1 - t0}`;
+    const lastPt = trailRec.points[trailRec.points.length - 1];
+    if (Math.abs(lastPt.x - (lastPt.t - 1000) / 1000) > 0.001) return `el rastro no guarda la posición interpolada: ${lastPt.x}`;
+    // getTrails devuelve los puntos con la opacidad ya desvanecida hacia atrás.
+    const views = nc.getTrails(lastNow);
+    const tv = views.find((t) => t.id === 2);
+    if (!tv || tv.points.length !== trailRec.points.length) return 'getTrails no devolvió el rastro del jugador';
+    if (!(tv.points[0].alpha < tv.points[tv.points.length - 1].alpha && tv.points[tv.points.length - 1].alpha > 0)) return 'el rastro no se desvanece hacia atrás';
+    if (tv.points.some((p) => !(p.alpha > 0 && p.alpha <= 1))) return 'la opacidad del rastro se sale de 0..1';
+    if (tv.id !== 2 || tv.name !== 'Beto') return 'getTrails perdió el nombre del jugador';
+    // Un salto grande (reaparición) limpia el rastro y no une puntos viejos.
+    nc._onSnapshot(snapAt(40), lastNow);
+    if (nc.trails.has(2)) return 'el salto grande no limpió el rastro del jugador';
+    if (nc.getTrails(lastNow).some((t) => t.id === 2)) return 'tras el salto grande quedó rastro viejo por dibujar';
+    nc.interpolateRemotes(lastNow + 16);
+    const jumped = nc.trails.get(2);
+    if (!jumped || jumped.points.length !== 1) return `tras el salto grande el rastro no empezó de nuevo: ${jumped ? jumped.points.length : 'sin rastro'}`;
+    if (jumped.points[0].x < 30) return `el rastro tras el salto conserva la posición vieja: ${jumped.points[0].x}`;
+    // Si el jugador sale del snapshot (deja la sala), su rastro desaparece.
+    nc._onSnapshot({ players: [{ id: 1, name: 'Yo', x: 0, y: 0, dir: 0 }], joints: [] }, lastNow + 32);
+    if (nc.trails.has(2) || nc.interp.has(2)) return 'el jugador que salió de la sala dejó su rastro';
+    if (nc.getTrails(lastNow + 32).some((t) => t.id === 2)) return 'getTrails siguió devolviendo el rastro del jugador que salió';
+    // Al volver y salir de la sala se limpia todo el rastro.
+    nc._onSnapshot(snapAt(41), lastNow + 100);
+    nc.interpolateRemotes(lastNow + 116);
+    if (!nc.trails.has(2)) return 'el rastro no se creó al volver el jugador';
+    nc.connected = true;
+    nc.room = { id: 4, name: 'Sala A', maxPlayers: 4, players: 1, locked: false, seed: 1337 };
+    nc._send = () => {};
+    nc.requestRooms = () => {};
+    if (!nc.leaveRoom()) return 'no se pudo salir de la sala para probar el rastro';
+    if (nc.trails.size !== 0 || nc.getTrails(lastNow + 116).length !== 0) return `salir de la sala no limpió el rastro: ${nc.trails.size}`;
     return true;
   });
 

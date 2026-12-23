@@ -10,6 +10,7 @@ import {
 } from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
 import { normalizeRoomWorld } from './room-world.js';
+import { createTrail, addTrailPoint, pruneTrail, trailAlpha } from '../ui/trail.js';
 
 export { PROTOCOL_VERSION };
 
@@ -187,6 +188,9 @@ export class NetClient {
     this.intentionalClose = false;
     this.interp = new Map();
     this.roomInterp = new Map();
+    // Rastro de las últimas posiciones interpoladas de cada jugador remoto
+    // (unos 3 segundos) para dibujarlo detrás de su sprite y en el minimapa.
+    this.trails = new Map();
     this.voiceMuted = new Set();
     this.voiceSpeaking = new Map();
     this.voiceAvailable = null;
@@ -1064,7 +1068,7 @@ export class NetClient {
       this.remote.delete(id);
     }
     for (const id of [...this.interp.keys()]) {
-      if (!seen.has(id)) this.interp.delete(id);
+      if (!seen.has(id)) { this.interp.delete(id); this.trails.delete(id); }
     }
     // Jugadores de la sala para el minimapa: incluye a los que quedan fuera del
     // interés espacial; su posición se interpola entre snapshots.
@@ -1115,6 +1119,8 @@ export class NetClient {
       rec.turn = turn;
       rec.dir = dir;
       rec.buffer.push({ t: now, x: p.x, y: p.y, turn });
+      // Un salto grande (reaparición) no une el rastro viejo con el nuevo.
+      this.trails.delete(p.id);
       return;
     }
     rec.buffer.push({ t: now, x: p.x, y: p.y, turn });
@@ -1140,6 +1146,8 @@ export class NetClient {
       rec.x = p.x;
       rec.y = p.y;
       rec.buffer.push({ t: now, x: p.x, y: p.y });
+      // Un salto grande también corta el rastro de ese jugador.
+      this.trails.delete(id);
       return;
     }
     rec.buffer.push({ t: now, x: p.x, y: p.y });
@@ -1174,10 +1182,47 @@ export class NetClient {
       rec.y = s.y;
       rec.turn = turn;
       rec.dir = TURN_DIRS[Math.round(normTurn(turn) / (TURNS / 4)) % 4];
+      this._recordTrail(rec.id, rec.name, s.x, s.y, renderTime);
       while (buf.length > 2 && buf[1].t <= renderTime) buf.shift();
       views.push({ id: rec.id, name: rec.name, x: s.x, y: s.y, dir: rec.dir, turn });
     }
     return views;
+  }
+
+  // Guarda en el rastro del jugador su posición interpolada de este cuadro:
+  // como mucho un punto cada TRAIL_STEP_MS y con TRAIL_MS de vida.
+  _recordTrail(id, name, x, y, t) {
+    let trail = this.trails.get(id);
+    if (!trail) { trail = createTrail(id, name); this.trails.set(id, trail); }
+    if (trail.name !== name) trail.name = name;
+    addTrailPoint(trail, x, y, t);
+  }
+
+  // Rastros para dibujar en este cuadro: por jugador, sus puntos recientes
+  // con la opacidad ya calculada (1 el más nuevo y 0 al cumplir su vida) y
+  // su posición actual interpolada; no devuelve rastros vacíos.
+  getTrails(now = performance.now()) {
+    const renderTime = now - REMOTE_INTERP_MS;
+    const out = [];
+    for (const [id, trail] of this.trails) {
+      pruneTrail(trail, renderTime);
+      if (!trail.points.length) { this.trails.delete(id); continue; }
+      const points = [];
+      for (const p of trail.points) {
+        const alpha = trailAlpha(renderTime - p.t);
+        if (alpha > 0) points.push({ x: p.x, y: p.y, alpha });
+      }
+      if (!points.length) continue;
+      const rec = this.interp.get(id);
+      const last = trail.points[trail.points.length - 1];
+      out.push({
+        id, name: trail.name,
+        x: rec ? rec.x : last.x,
+        y: rec ? rec.y : last.y,
+        points,
+      });
+    }
+    return out;
   }
 
   // Posiciones interpoladas (o extrapoladas si falta el snapshot siguiente) de
@@ -1229,6 +1274,7 @@ export class NetClient {
     this.remote.clear();
     this.interp.clear();
     this.roomInterp.clear();
+    this.trails.clear();
     this.bubbles.clear();
     this.voiceSpeaking.clear();
     this.voiceMuted.clear();

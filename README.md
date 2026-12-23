@@ -147,6 +147,7 @@ Ya están cubiertos nodos, IA, píxel, optimización, diagnóstico, guardado, ch
 - `src/net/protocol.js`, `src/net/map-sync.js`, `src/net/room-world.js`: constantes compartidas del protocolo (versión, radio de interés, intervalo de snapshots y límites de las salas), mundo mínimo del servidor con los objetivos de los joints, estado de joints filtrado por interés y reconciliación de joints en el cliente; mundo de la sala (recursos retirados y edificaciones) con su limpieza, su clave por nombre y contraseña y el intervalo de autoguardado.
 - Salas en el panel Multijugador: conectar, crear una sala (nombre, jugadores máximos de 1 a 16 y contraseña opcional) o elegir una de la lista con sus jugadores y entrar con la contraseña; al salir se libera el puesto sin cerrar la conexión.
 - Jugadores remotos: el cliente guarda un búfer de sus últimos snapshots y dibuja su sprite interpolado a 60 FPS con unos 100 ms de retraso; la dirección se interpola por el camino corto, los saltos grandes se corrigen en seco y cada sprite remoto muestra una etiqueta con el nombre del jugador (la burbuja de chat queda por encima de la etiqueta). Si el snapshot siguiente se retrasa o se pierde (por ejemplo con `netloss`), el sprite y el punto del minimapa siguen moviéndose hasta 150 ms con la velocidad del último tramo conocido en vez de congelarse; al llegar el snapshot se vuelve a la interpolación normal y un salto grande corta la extrapolación.
+- Rastro de jugadores remotos: el cliente guarda las posiciones interpoladas de los últimos ~3 segundos de cada jugador remoto (un punto cada 100 ms y como mucho 30 puntos) y dibuja detrás de su sprite una estela de puntos que se desvanece hacia atrás, también en el minimapa con un color más tenue; un salto grande (reaparición o reconexión) o salir de la sala limpia el rastro. Se activa o desactiva desde Ajustes → Multijugador.
 - Chat entre jugadores: un botón en el HUD abre un panel con el historial (nombre y hora) y un campo de escritura táctil grande; el cliente manda los mensajes al servidor y el servidor los reparte sólo a los jugadores dentro del interés espacial. Cada jugador remoto muestra sobre su sprite una burbuja con su último mensaje que se desvanece a los pocos segundos.
 
 ## Consola: comandos útiles
@@ -193,7 +194,7 @@ src/game/                    juego de ejemplo y datos
 src/animation/               Skeleton2D con FK/IK/skinning/clips
 src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores
 src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones y proyecto .probon
-src/ui/                       Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF y marcadores del minimapa
+src/ui/                       Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF, marcadores del minimapa y rastro de jugadores remotos
 src/mods/                    gestor de mods por capas
 src/net/                     cliente multijugador, protocolo, mundo de salas y sincronización de colliders y joints
 src/scripting/               ProbonScript
