@@ -465,8 +465,30 @@ function updateHud(state) {
   }
   syncPauseUi();
   updateChatStatus();
+  syncSpectateUi(state);
   const now = performance.now();
   if (now - minimapLast > 220) { minimapLast = now; drawMinimap(state); }
+}
+
+// Modo espectador: panel del HUD para cambiar de objetivo y reaparecer.
+function syncSpectateUi(state) {
+  const panel = $('spectatePanel');
+  if (!panel) return;
+  const on = !!(state && state.spectating);
+  panel.classList.toggle('hidden', !on);
+  if (!on) return;
+  const target = state.spectateTarget || '';
+  const count = state.spectateCount || 0;
+  const text = $('spectateText');
+  if (text) {
+    text.textContent = target
+      ? `Observando a ${target}.`
+      : 'Sin jugadores vivos cerca: espera o reaparece.';
+  }
+  const prev = $('spectatePrev');
+  const next = $('spectateNext');
+  if (prev) prev.disabled = count < 2;
+  if (next) next.disabled = count < 2;
 }
 
 function drawItemCanvas(canvasEl, itemId, size = 32) {
@@ -966,6 +988,7 @@ function buildMultiplayer() {
       onLog: (m) => { toast(m); },
       onChat: () => { if (chatOpen) renderChatHistory(); },
       onVoice: () => { if (activeModal?.id === 'multiplayerPanel') syncVoiceUi(); },
+      onWatch: (players) => { if (game) game.setSpectateTargets(players); },
       onPhysics: (defs) => {
         const s = $('netPhysics');
         if (!s) return;
@@ -1151,6 +1174,26 @@ function bindUi() {
       studio?.open();
     }
     audio.ui('click');
+  });
+  $('spectatePrev')?.addEventListener('click', () => {
+    if (!game || !game.spectating) return;
+    game.cycleSpectate(-1);
+    if (net && net.connected) net.watchTarget(game.spectateTargetId);
+    audio.ui('click');
+    updateHud(game.getHudState());
+  });
+  $('spectateNext')?.addEventListener('click', () => {
+    if (!game || !game.spectating) return;
+    game.cycleSpectate(1);
+    if (net && net.connected) net.watchTarget(game.spectateTargetId);
+    audio.ui('click');
+    updateHud(game.getHudState());
+  });
+  $('spectateRespawn')?.addEventListener('click', () => {
+    if (!game || !game.spectating) return;
+    game.respawnSpectator();
+    audio.ui('click');
+    updateHud(game.getHudState());
   });
   $('btnSettings')?.addEventListener('click', () => { openSettings(); });
   $('btnMultiplayer')?.addEventListener('click', () => { toggleMultiplayer(); });
@@ -1375,6 +1418,14 @@ async function boot() {
         code.emit('sensor', ev);
         if (ev.event) code.emit(ev.event, ev);
       }
+    },
+    // Modo espectador: la muerte avisa al servidor, la cámara sigue al
+    // objetivo observado y reaparecer devuelve el cuerpo al mundo.
+    spectateStart: () => { if (net && net.connected) net.sendDied(); },
+    spectateEnd: () => { if (net && net.connected) net.sendRespawn(); },
+    spectatePos: (id) => {
+      const p = (net?.lastPeers || []).find((x) => x.id === id);
+      return p ? { x: p.x, y: p.y } : null;
     },
     // Cambios locales de colliders y joints del mapa: el multijugador los
     // manda al servidor para aplicarlos en caliente en todos los clientes.

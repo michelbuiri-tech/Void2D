@@ -113,6 +113,68 @@ function applyPhysics(room, raw, { broadcast = true, except = null } = {}) {
   return true;
 }
 
+// Modo espectador: el espectador queda fuera del mundo (sin movimiento ni
+// snapshots propios) hasta que reaparece y ve a los jugadores vivos cercanos.
+function freeSpawn(room) {
+  let best = null;
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      const tx = room.start.x + dx, ty = room.start.y + dy;
+      if (playerTileSolid(room, tx, ty)) continue;
+      const d = dx * dx + dy * dy;
+      if (!best || d < best.d) best = { d, x: tx + 0.5, y: ty + 0.5 };
+    }
+  }
+  return best ? { x: best.x, y: best.y } : { x: room.start.x + 0.5, y: room.start.y + 0.5 };
+}
+
+function roomPlayer(room, id) {
+  for (const c of room.clients) {
+    const p = c.player;
+    if (p && p.id === id) return p;
+  }
+  return null;
+}
+
+// Lo que puede observar un espectador: alrededor del objetivo que mira (o de su
+// última posición) y sólo jugadores vivos de la sala.
+function watchList(room, me) {
+  let cx = me.x, cy = me.y;
+  if (me.spectating && me.watchId) {
+    const w = roomPlayer(room, me.watchId);
+    if (w && !w.spectating) { cx = w.x; cy = w.y; }
+  }
+  const out = [];
+  for (const c of room.clients) {
+    const o = c.player;
+    if (!o || o === me || o.spectating) continue;
+    if (Math.hypot(o.x - cx, o.y - cy) > INTEREST_RADIUS) continue;
+    out.push({ id: o.id, name: o.name });
+  }
+  out.sort((a, b) => a.id - b.id);
+  return out;
+}
+
+function broadcastWatch(room) {
+  for (const c of room.clients) {
+    const o = c.player;
+    if (!o || !o.spectating) continue;
+    sendJson(c, { t: 'watch', v: PROTOCOL, players: watchList(room, o) });
+  }
+}
+
+// Avisa a la sala de quien entra o sale del modo espectador y actualiza la
+// lista de jugadores observables de cada espectador.
+function broadcastSpectate(room, actor) {
+  if (!actor) return;
+  for (const c of room.clients) {
+    if (!c.player) continue;
+    sendJson(c, { t: 'spectate', v: PROTOCOL, id: actor.id, name: actor.name, spectating: !!actor.spectating });
+  }
+  broadcastWatch(room);
+}
+
 function joinRoom(client, room, name, session) {
   const player = createPlayer(room, nextId++, name);
   player.client = client;
@@ -121,6 +183,7 @@ function joinRoom(client, room, name, session) {
   client.session = String(session || '').slice(0, 64);
   client.id = player.id;
   room.clients.add(client);
+  if (room.clients.size > 1) broadcastWatch(room);
   sendJson(client, {
     t: 'welcome', v: PROTOCOL, id: player.id, seed: room.seed,
     timeOfDay: room.timeOfDay, weather: room.weather,
@@ -145,6 +208,8 @@ function leaveRoom(client) {
   if (room.clients.size === 0) {
     rooms.delete(room.id);
     console.log(`[probon] sala ${room.id} «${room.name}» cerrada al quedar vacía`);
+  } else {
+    broadcastWatch(room);
   }
   broadcastRoomList();
 }
@@ -198,6 +263,7 @@ function createPlayer(room, id, name) {
   return {
     id, room, name: String(name || `Colono ${id}`).slice(0, 16),
     x: x + offset * 0.1, y, dir: 0, dx: 0, dy: 0, seq: 0,
+    spectating: false, watchId: 0,
     lastInput: Date.now(), joined: Date.now(),
   };
 }
@@ -321,6 +387,53 @@ function handleMessage(client, text) {
     }
     return;
   }
+  if (msg.t === 'died' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    if (p.spectating) return;
+    p.spectating = true;
+    p.watchId = 0;
+    p.dx = 0;
+    p.dy = 0;
+    for (const c of room.clients) {
+      const o = c.player;
+      if (o && o !== p && o.spectating && o.watchId === p.id) o.watchId = 0;
+    }
+    console.log(`[probon] jugador ${p.id} (${p.name}) pasa a modo espectador en la sala ${room.id}`);
+    broadcastSpectate(room, p);
+    return;
+  }
+  if (msg.t === 'watch' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room || !p.spectating) return;
+    const id = Number(msg.id) || 0;
+    const target = id && id !== p.id ? roomPlayer(room, id) : null;
+    if (target && !target.spectating) p.watchId = id;
+    sendJson(client, { t: 'watch', v: PROTOCOL, players: watchList(room, p) });
+    return;
+  }
+  if (msg.t === 'respawn' && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room || !p.spectating) return;
+    p.spectating = false;
+    p.watchId = 0;
+    const spot = freeSpawn(room);
+    p.x = spot.x;
+    p.y = spot.y;
+    p.dx = 0;
+    p.dy = 0;
+    p.lastInput = Date.now();
+    console.log(`[probon] jugador ${p.id} (${p.name}) reaparece en la sala ${room.id}`);
+    broadcastSpectate(room, p);
+    return;
+  }
   if (msg.t === 'voice' && client.player) {
     const p = client.player;
     const room = client.room || p.room;
@@ -354,6 +467,7 @@ function handleMessage(client, text) {
       p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
     }
+    if (p.spectating) { p.dx = 0; p.dy = 0; }
   }
 }
 
@@ -631,6 +745,7 @@ setInterval(() => {
     for (const client of room.clients) {
       const p = client.player;
       if (!p) continue;
+      if (p.spectating) continue;
       if (now - p.lastInput > 320) { p.dx = 0; p.dy = 0; }
       if (!p.dx && !p.dy) continue;
       let dx = p.dx, dy = p.dy;
@@ -651,19 +766,25 @@ setInterval(() => {
 // Envío de snapshots a 15 Hz, con interés espacial por jugador y sala.
 setInterval(() => {
   for (const room of rooms.values()) {
-    const all = [...room.clients].map((c) => c.player).filter(Boolean);
+    // Los espectadores quedan fuera del mundo: no aparecen en los snapshots.
+    const all = [...room.clients].map((c) => c.player).filter((p) => p && !p.spectating);
     const jointStates = readJointStates(room.mapSim);
     for (const client of room.clients) {
       const me = client.player;
       if (!me) continue;
+      let cx = me.x, cy = me.y;
+      if (me.spectating && me.watchId) {
+        const w = roomPlayer(room, me.watchId);
+        if (w && !w.spectating) { cx = w.x; cy = w.y; }
+      }
       const players = all
-        .filter((p) => Math.hypot(p.x - me.x, p.y - me.y) <= INTEREST_RADIUS)
+        .filter((p) => Math.hypot(p.x - cx, p.y - cy) <= INTEREST_RADIUS)
         .map((p) => ({ id: p.id, name: p.name, x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000, dir: p.dir }));
       sendJson(client, {
         t: 'snapshot', v: PROTOCOL, tick,
         timeOfDay: Math.round(room.timeOfDay * 10000) / 10000,
         weather: room.weather, players,
-        joints: jointsInInterest(jointStates, me.x, me.y),
+        joints: jointsInInterest(jointStates, cx, cy),
       });
     }
   }

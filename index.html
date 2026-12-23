@@ -133,6 +133,16 @@
       <div class="panel-body" id="settingsBody"></div>
     </section>
 
+    <section id="spectatePanel" class="spectate-panel hidden" role="status" aria-live="polite">
+      <strong>Modo espectador</strong>
+      <span id="spectateText" class="muted">Observando a…</span>
+      <div class="tool-row">
+        <button type="button" class="btn ghost small" id="spectatePrev" data-focusable>Anterior</button>
+        <button type="button" class="btn ghost small" id="spectateNext" data-focusable>Siguiente</button>
+        <button type="button" class="btn accent small" id="spectateRespawn" data-focusable>Reaparecer</button>
+      </div>
+    </section>
+
     <section id="pauseBanner" class="pause-banner hidden" aria-live="polite">
       <strong>Simulación en pausa</strong>
       <span>El render sigue activo. Pulsa Pausa para reanudar.</span>

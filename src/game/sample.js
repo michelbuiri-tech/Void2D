@@ -96,6 +96,12 @@ export class SampleGame {
     this.ready = false;
     this.rng = new Rng((options.seed ?? 1337) ^ 0x51a3);
     this.spawn = { tx: 0, ty: 0 };
+    // Modo espectador: al morir queda fuera del mundo (sin movimiento) hasta
+    // reaparecer, con la cámara siguiendo a un jugador vivo de la sala.
+    this.spectating = false;
+    this.spectateTargets = [];
+    this.spectateIndex = -1;
+    this.spectateTargetId = 0;
     this.colonistSerial = 0;
     this._hudDirty = true;
     this._tickEvents = [];
@@ -818,6 +824,8 @@ export class SampleGame {
     const ecs = this.ecs;
     const id = this.playerId;
     if (!id || !ecs.alive[id]) return;
+    // En modo espectador el jugador queda fuera del mundo: no se mueve ni actúa.
+    if (this.spectating) return;
     const input = engine.input;
     if (input.blockGameInput) return;
     const actor = ecs.component('actor');
@@ -1153,6 +1161,81 @@ export class SampleGame {
     this._hudDirty = true;
   }
 
+  // ---------- modo espectador ----------
+  _enterSpectator() {
+    if (this.spectating) return;
+    this.spectating = true;
+    this.spectateTargets = [];
+    this.spectateIndex = -1;
+    this.spectateTargetId = 0;
+    const actor = this.ecs.component('actor');
+    if (this.ecs.alive[this.playerId]) actor.state[this.playerId] = ACTOR_STATE.dead;
+    this.shake = Math.min(1.2, this.shake + 0.3);
+    if (this.hooks.spectateStart) {
+      try { this.hooks.spectateStart(); } catch (err) { /* ignorar */ }
+    }
+    this._subtitle('Has caído. Elige a quién observar.', 3.5);
+    this._hudDirty = true;
+  }
+
+  // Lista de jugadores vivos que el servidor permite observar.
+  setSpectateTargets(list) {
+    const prevId = this.spectateTargetId;
+    const out = [];
+    for (const p of Array.isArray(list) ? list : []) {
+      if (!p || typeof p !== 'object') continue;
+      const id = Number(p.id) || 0;
+      if (!id || id === this.playerId) continue;
+      out.push({ id, name: String(p.name || `Jugador ${id}`) });
+    }
+    this.spectateTargets = out;
+    if (!out.length) {
+      this.spectateIndex = -1;
+      this.spectateTargetId = 0;
+    } else {
+      let idx = out.findIndex((t) => t.id === prevId);
+      if (idx < 0) idx = 0;
+      this.spectateIndex = idx;
+      this.spectateTargetId = out[idx].id;
+    }
+    this._hudDirty = true;
+    return out;
+  }
+
+  spectateTarget() {
+    if (this.spectateIndex < 0 || this.spectateIndex >= this.spectateTargets.length) return null;
+    return this.spectateTargets[this.spectateIndex];
+  }
+
+  // Cambia el objetivo que sigue la cámara (-1 anterior, +1 siguiente).
+  cycleSpectate(dir = 1) {
+    const list = this.spectateTargets;
+    if (!this.spectating || !list.length) return null;
+    const n = list.length;
+    const step = dir < 0 ? -1 : 1;
+    let idx = this.spectateIndex < 0 ? 0 : (this.spectateIndex + step + n) % n;
+    this.spectateIndex = idx;
+    this.spectateTargetId = list[idx].id;
+    this._subtitle(`Observando a ${list[idx].name}.`, 1.5);
+    this._hudDirty = true;
+    return list[idx];
+  }
+
+  // Vuelve al cuerpo: reaparece en el campamento y sale del modo espectador.
+  respawnSpectator() {
+    if (!this.spectating) return false;
+    this.spectating = false;
+    this.spectateTargets = [];
+    this.spectateIndex = -1;
+    this.spectateTargetId = 0;
+    this._respawnPlayer();
+    if (this.hooks.spectateEnd) {
+      try { this.hooks.spectateEnd(); } catch (err) { /* ignorar */ }
+    }
+    this._hudDirty = true;
+    return true;
+  }
+
   _respawnPlayer() {
     const id = this.playerId;
     if (!id || !this.ecs.alive[id]) return;
@@ -1186,7 +1269,7 @@ export class SampleGame {
     actor.stateTimer[id] = 10;
     this.shake = Math.min(1.2, this.shake + 0.28);
     this._sfx('hurt', this.ecs.component('transform').x[id] / FP, this.ecs.component('transform').y[id] / FP);
-    if (hp.hp[id] <= 0) this._respawnPlayer();
+    if (hp.hp[id] <= 0) this._enterSpectator();
     else this._subtitle(`Recibes ${amount} de daño.`, 1.5);
     void fromId;
     this._hudDirty = true;
@@ -1852,6 +1935,10 @@ export class SampleGame {
         ? 'Modo construcción: clic para colocar · B cancelar'
         : (selectedDef?.hint || (selectedDef?.tool ? `Herramienta: ${selectedDef.tool}` : selectedDef?.food ? 'E: comer' : 'E: interactuar')),
       buildMode: this.buildMode,
+      spectating: this.spectating,
+      spectateTarget: (this.spectateTarget() || {}).name || '',
+      spectateTargetId: this.spectateTargetId,
+      spectateCount: this.spectateTargets.length,
       paused: this.engine?.paused || false,
       quests: this.getQuestsForHud(),
       colonists: this.getColonistsInfo(),
@@ -2085,7 +2172,16 @@ export class SampleGame {
     void alpha;
     const cam = engine.camera;
     const t = this.ecs.component('transform');
-    const pt = t.x[this.playerId] / FP, py = t.y[this.playerId] / FP;
+    let pt = t.x[this.playerId] / FP, py = t.y[this.playerId] / FP;
+    // En modo espectador la cámara sigue al jugador observado de la sala.
+    if (this.spectating) {
+      const target = this.spectateTarget();
+      let pos = null;
+      if (target && this.hooks.spectatePos) {
+        try { pos = this.hooks.spectatePos(target.id); } catch (err) { pos = null; }
+      }
+      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { pt = pos.x; py = pos.y; }
+    }
     const follow = 1 - Math.exp(-dt * 8);
     cam.x += (pt - cam.x) * follow;
     cam.y += (py - cam.y) * follow;

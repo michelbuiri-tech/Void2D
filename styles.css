@@ -1062,6 +1062,12 @@ input[type="range"] { height: 28px; }
 .voice-card .chev { font-size: 12px; color: var(--amber); }
 .player-label.speaking { border-color: var(--amber); box-shadow: 0 0 0 2px rgba(242, 183, 88, 0.35); }
 .player-label.speaking::before { content: ""; display: inline-block; width: 6px; height: 6px; margin-right: 5px; border-radius: 50%; background: var(--amber); vertical-align: middle; }
+
+/* ---------- Modo espectador ---------- */
+.spectate-panel { position: absolute; z-index: 26; left: 50%; top: calc(var(--topbar-h) + 8px); transform: translateX(-50%); display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 12px; border-radius: 14px; background: rgba(11, 33, 27, 0.96); border: 1.5px solid rgba(125, 214, 177, 0.4); box-shadow: 0 16px 44px rgba(0, 0, 0, 0.5); pointer-events: auto; width: min(440px, calc(100% - 16px)); text-align: center; }
+.spectate-panel strong { font-size: 13px; letter-spacing: 0.04em; }
+.spectate-panel .muted { font-size: 12px; }
+.spectate-panel .tool-row { margin: 0; justify-content: center; }
 #chatBubbles { position: absolute; inset: 0; z-index: 9; pointer-events: none; overflow: hidden; }
 .player-labels { position: absolute; inset: 0; z-index: 8; pointer-events: none; overflow: hidden; }
 .player-label { position: absolute; left: 0; top: 0; transform: translate(-50%, -100%); padding: 2px 7px; border-radius: 8px; background: rgba(4, 17, 13, 0.78); border: 1px solid rgba(153, 202, 177, 0.35); color: var(--ink); font-size: 11px; font-weight: 800; line-height: 1.2; white-space: nowrap; max-width: 160px; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 2px #000; }

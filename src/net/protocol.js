@@ -1,5 +1,5 @@
 // Protocolo versionado de Probon para el multijugador autoritativo.
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 export const INTEREST_RADIUS = 24;
 export const SNAPSHOT_MS = 66;
 // Reconexión automática tras caer la conexión: espera inicial y tope (1, 2, 4… s).

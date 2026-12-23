@@ -81,6 +81,8 @@ export class NetClient {
     this.onRoom = options.onRoom || (() => {});
     this.onReconnect = options.onReconnect || (() => {});
     this.onVoice = options.onVoice || (() => {});
+    this.onSpectate = options.onSpectate || (() => {});
+    this.onWatch = options.onWatch || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -119,6 +121,8 @@ export class NetClient {
     this.voicePending = [];
     this.voiceFlush = 0;
     this.playCtx = null;
+    this.spectating = false;
+    this.watch = [];
   }
 
   // Abre el WebSocket y pide la lista de salas; para entrar o crear una sala
@@ -487,6 +491,28 @@ export class NetClient {
     this._playVoice(samples, this._voiceGain(id));
   }
 
+  // Modo espectador: avisa de la muerte propia, del objetivo que se observa y
+  // del regreso al cuerpo al reaparecer.
+  sendDied() {
+    if (!this.connected || !this.room) return false;
+    this._send({ t: 'died', v: PROTOCOL_VERSION });
+    return true;
+  }
+
+  sendRespawn() {
+    if (!this.connected || !this.room) return false;
+    this._send({ t: 'respawn', v: PROTOCOL_VERSION });
+    return true;
+  }
+
+  watchTarget(id) {
+    if (!this.connected || !this.room || !this.spectating) return false;
+    const n = Number(id) || 0;
+    if (!n) return false;
+    this._send({ t: 'watch', v: PROTOCOL_VERSION, id: n });
+    return true;
+  }
+
   // Ganancia por distancia entre el jugador local y el que habla.
   _voiceGain(id) {
     const g = this.game;
@@ -640,6 +666,10 @@ export class NetClient {
         seed: Number.isFinite(msg.seed) ? msg.seed : 0,
       } : null;
       this.seed = Number.isFinite(msg.seed) ? msg.seed : 0;
+      if (!this.reconnecting) {
+        this.spectating = false;
+        this.watch = [];
+      }
       // La vuelta conserva la sala para reconectar si vuelve a caer.
       if (this.rejoin && this.room) {
         this.rejoin.room = this.room.id;
@@ -684,6 +714,29 @@ export class NetClient {
     }
     if (msg.t === 'voice') {
       this._onVoice(msg);
+      return;
+    }
+    if (msg.t === 'spectate') {
+      const id = Number(msg.id) || 0;
+      const entry = {
+        id,
+        name: String(msg.name || `Jugador ${id}`).slice(0, 16),
+        spectating: !!msg.spectating,
+        self: id > 0 && id === this.id,
+      };
+      if (entry.self) {
+        this.spectating = entry.spectating;
+        if (!entry.spectating) this.watch = [];
+      }
+      this.onSpectate(entry);
+      return;
+    }
+    if (msg.t === 'watch') {
+      this.watch = (Array.isArray(msg.players) ? msg.players : [])
+        .filter((p) => p && typeof p === 'object')
+        .map((p) => ({ id: Number(p.id) || 0, name: String(p.name || 'Jugador').slice(0, 16) }))
+        .filter((p) => p.id > 0);
+      this.onWatch(this.watch);
       return;
     }
     if (msg.t === 'snapshot') {
@@ -875,7 +928,14 @@ export class NetClient {
     this.bubbles.clear();
     this.voiceSpeaking.clear();
     this.voiceMuted.clear();
+    const hadSpectate = this.spectating || this.watch.length > 0;
+    this.spectating = false;
+    this.watch = [];
     this.lastPeers = [];
     this.onPeers([]);
+    if (hadSpectate) {
+      this.onWatch([]);
+      this.onSpectate(null);
+    }
   }
 }
