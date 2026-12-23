@@ -232,17 +232,23 @@ function renderChatHistory() {
   }
   for (const m of entries) {
     const line = document.createElement('div');
-    line.className = `chat-line${m.own ? ' own' : ''}`;
     const time = document.createElement('span');
     time.className = 'chat-time';
     time.textContent = `[${chatTime(m.time)}]`;
-    const name = document.createElement('b');
-    name.className = 'chat-name';
-    name.textContent = `${m.name}: `;
     const text = document.createElement('span');
     text.className = 'chat-text';
     text.textContent = m.text;
-    line.append(time, name, text);
+    if (m.system) {
+      // Avisos de la sala: sólo hora y texto, con su estilo y sin nombre de jugador.
+      line.className = 'chat-line system';
+      line.append(time, text);
+    } else {
+      line.className = `chat-line${m.own ? ' own' : ''}`;
+      const name = document.createElement('b');
+      name.className = 'chat-name';
+      name.textContent = `${m.name}: `;
+      line.append(time, name, text);
+    }
     log.appendChild(line);
   }
   log.scrollTop = log.scrollHeight;

@@ -10,7 +10,7 @@ import { Worker } from 'node:worker_threads';
 import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
 import { normalizeMapPhysics } from './src/core/map-defs.js';
 import {
-  PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS, cleanChatText,
+  PROTOCOL_VERSION, SNAPSHOT_MS, INTEREST_RADIUS, cleanChatText, makeSystemChat,
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers, cleanVoiceData,
 } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
@@ -334,6 +334,16 @@ function broadcastRoster(room) {
   }
 }
 
+function sendSystemChat(room, text, except = null) {
+  if (!room || !text) return;
+  const out = makeSystemChat(text);
+  if (!out) return;
+  for (const c of room.clients) {
+    if (c === except || !c.player) continue;
+    sendJson(c, out);
+  }
+}
+
 function sendRoomNotice(room, text, except = null) {
   if (!room || !text) return;
   const clean = String(text).slice(0, 120);
@@ -341,6 +351,9 @@ function sendRoomNotice(room, text, except = null) {
     if (c === except || !c.player) continue;
     sendJson(c, { t: 'notice', v: PROTOCOL, text: clean });
   }
+  // El mismo aviso queda en el historial del chat de todos como mensaje del
+  // sistema, también para el nuevo creador que recibe un aviso propio.
+  sendSystemChat(room, clean);
 }
 
 function applyPhysics(room, raw, { broadcast = true, except = null } = {}) {
@@ -442,12 +455,13 @@ function joinRoom(client, room, name, session) {
     savedAt: room.worldSavedAt,
   });
   broadcastRoster(room);
+  sendSystemChat(room, `${player.name} entró en la sala.`);
   console.log(`[probon] jugador ${player.id} (${player.name}) entró en la sala ${room.id} «${room.name}» (${room.clients.size}/${room.maxPlayers})`);
 }
 
 // Saca al jugador de su sala y libera su puesto; si la sala queda vacía se
 // cierra. El cliente puede seguir conectado para elegir otra sala.
-function leaveRoom(client) {
+function leaveRoom(client, { silent = false } = {}) {
   const p = client.player;
   if (!p) return;
   const room = client.room || p.room || null;
@@ -464,6 +478,9 @@ function leaveRoom(client) {
     rooms.delete(room.id);
     console.log(`[probon] sala ${room.id} «${room.name}» cerrada al quedar vacía`);
   } else {
+    // La salida queda en el historial del chat de los que se quedan; en una
+    // expulsión o bloqueo se omite porque el aviso del motivo ya lo explica.
+    if (!silent) sendSystemChat(room, `${p.name} salió de la sala.`);
     // Si el creador se va, el papel pasa al siguiente jugador (menor id).
     if (!roomPlayer(room, room.ownerId)) {
       const players = [];
@@ -638,7 +655,7 @@ function handleMessage(client, text) {
       room.bannedNames.set(targetKey, targetName);
       if (targetClient.session) room.bannedSessions.set(targetClient.session, targetKey);
     }
-    leaveRoom(targetClient);
+    leaveRoom(targetClient, { silent: true });
     // leaveRoom ya manda la lista de salas y el roster; aquí se avisa del motivo.
     if (rooms.has(room.id)) sendRoomNotice(room, message);
     return;

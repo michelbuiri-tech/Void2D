@@ -42,7 +42,7 @@ import { HomeHub } from '../ui/home-hub.js';
 import { FP, normTurn } from '../core/fixed.js';
 import { PROTOCOL_VERSION, NetClient, voiceGainFor, encodeVoiceChunk, decodeVoiceChunk, runNetSimCommand, REMOTE_EXTRAP_MS } from '../net/client.js';
 import {
-  CHAT_MAX_LENGTH, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
+  CHAT_MAX_LENGTH, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText, SYSTEM_CHAT_NAME, makeSystemChat,
   ROOM_DEFAULT_MAX, ROOM_MAX_PLAYERS, cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
   RECONNECT_BASE_MS, RECONNECT_MAX_MS,
   INTEREST_RADIUS, VOICE_CHUNK_MS, VOICE_SAMPLE_RATE, VOICE_ACTIVITY_MS, VOICE_MAX_BASE64, cleanVoiceData,
@@ -2016,6 +2016,16 @@ export function runTests(engine = null, game = null) {
     nc._onMessage({ t: 'chat', v: 8, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
     if (!received[1] || !received[1].own) return 'el eco del propio mensaje no se marcó como propio';
     if (nc.bubbles.has(2)) return 'el propio mensaje creó una burbuja sobre el jugador local';
+    // Aviso del sistema: entra al historial con su hora, sin nombre de jugador y sin burbuja.
+    nc._onMessage({
+      t: 'chat', v: 8, system: true, id: 0, name: SYSTEM_CHAT_NAME,
+      text: 'Ana expulsó a Beto de la sala «Sala A».', time: t0 + 25,
+    });
+    const sys = nc.chatLog[nc.chatLog.length - 1];
+    if (!sys || !sys.system || sys.own || sys.id !== 0 || sys.name !== SYSTEM_CHAT_NAME) return 'el aviso del sistema no entró al historial';
+    if (sys.text !== 'Ana expulsó a Beto de la sala «Sala A».' || sys.time !== t0 + 25) return 'el aviso del sistema no guardó su texto y su hora';
+    if (sys !== received[received.length - 1] || !received[received.length - 1].system) return 'el aviso del sistema no avisó al chat';
+    if (nc.bubbles.size !== 0) return 'el aviso del sistema creó una burbuja sobre un sprite';
     // Un mensaje vacío o de protocolo viejo no ensucia el historial.
     const before = nc.chatLog.length;
     nc._onMessage({ t: 'chat', v: 8, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
@@ -2033,6 +2043,10 @@ export function runTests(engine = null, game = null) {
     if (nc.getBubbles(performance.now()).length !== 0) return 'las burbujas no se limpiaron al desconectar';
     // Texto compartido entre servidor y cliente.
     if (cleanChatText(' a\nb ') !== 'a b') return 'cleanChatText no limpia los controles';
+    const sysMsg = makeSystemChat('  Beto salió\n de la sala.  ', t0);
+    if (!sysMsg || sysMsg.t !== 'chat' || sysMsg.v !== PROTOCOL_VERSION || sysMsg.system !== true || sysMsg.id !== 0 || sysMsg.name !== SYSTEM_CHAT_NAME) return 'makeSystemChat no arma el mensaje del sistema';
+    if (sysMsg.text !== 'Beto salió de la sala.' || sysMsg.time !== t0) return 'makeSystemChat no limpia o no guarda la hora';
+    if (makeSystemChat('   ', t0) !== null) return 'makeSystemChat aceptó un aviso vacío';
     return true;
   });
 

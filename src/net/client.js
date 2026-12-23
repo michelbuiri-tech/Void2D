@@ -813,9 +813,18 @@ export class NetClient {
   _onChat(msg) {
     const text = cleanChatText(msg.text);
     if (!text) return;
+    const time = Number.isFinite(msg.time) ? msg.time : Date.now();
+    if (msg.system) {
+      // Aviso de la sala: va al historial con su hora y estilo propio, sin
+      // crear burbuja sobre ningún sprite ni contar como mensaje propio.
+      const entry = { id: 0, name: 'Sistema', text, time, own: false, system: true };
+      this.chatLog.push(entry);
+      if (this.chatLog.length > CHAT_HISTORY) this.chatLog.shift();
+      this.onChat(entry);
+      return;
+    }
     const id = Number(msg.id) || 0;
     const name = String(msg.name || `Jugador ${id}`).slice(0, 16);
-    const time = Number.isFinite(msg.time) ? msg.time : Date.now();
     const entry = { id, name, text, time, own: id > 0 && id === this.id };
     this.chatLog.push(entry);
     if (this.chatLog.length > CHAT_HISTORY) this.chatLog.shift();

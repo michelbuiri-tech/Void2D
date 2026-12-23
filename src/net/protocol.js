@@ -27,6 +27,16 @@ export function cleanChatText(raw) {
   return String(raw ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, CHAT_MAX_LENGTH);
 }
 
+// Aviso del sistema para el historial del chat (entrada, salida, expulsión,
+// bloqueo o cambio de creador): sin jugador ni burbuja sobre ningún sprite.
+export const SYSTEM_CHAT_NAME = 'Sistema';
+export function makeSystemChat(raw, time = Date.now()) {
+  const text = cleanChatText(raw);
+  if (!text) return null;
+  const ts = Number.isFinite(time) ? time : Date.now();
+  return { t: 'chat', v: PROTOCOL_VERSION, system: true, id: 0, name: SYSTEM_CHAT_NAME, text, time: ts };
+}
+
 // Limpia el nombre de una sala: quita controles, une espacios y limita el largo.
 export function cleanRoomName(raw) {
   return String(raw ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, ROOM_NAME_MAX);

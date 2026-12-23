@@ -291,6 +291,8 @@ input[type="range"] { min-height: 32px; }
 .chat-log { color: var(--pb-ink); }
 .chat-name { color: var(--pb-amber-2); font-weight: 800; }
 .chat-line.own .chat-name { color: var(--pb-jade); }
+.chat-line.system { border-left-color: var(--pb-line-3); color: var(--pb-amber-2); font-style: italic; }
+.chat-line.system .chat-text { color: var(--pb-amber-2); }
 .chat-time { color: var(--pb-muted); }
 .chat-text { color: var(--pb-ink); }
 .chat-status:not(.muted) { color: #a9f0d8; }

@@ -1080,6 +1080,9 @@ input[type="range"] { height: 28px; }
 .chat-empty { font-size: 12px; }
 .chat-line { word-break: break-word; }
 .chat-line.own .chat-name { color: var(--amber); }
+.chat-line.system { color: #b7d9c8; font-style: italic; padding-left: 6px; border-left: 2px solid rgba(153, 202, 177, 0.45); }
+.chat-line.system .chat-time { font-style: normal; }
+.chat-line.system .chat-text { color: #b7d9c8; }
 .chat-time { color: var(--muted); font-size: 11px; margin-right: 5px; }
 .chat-name { color: #a9f0ce; font-weight: 800; }
 .chat-text { color: var(--ink); }
