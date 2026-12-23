@@ -78,12 +78,15 @@ jobs:
           fi
           gh release upload android-latest android/build/dist/probon-android.apk android/build/dist/probon-android.json --clobber
           # Copia la APK y su informe a downloads/ para que la app las sirva desde su propio origen.
+          # FreeMilk no publica archivos .apk: se guarda como .apk.bin y el servidor lo sirve como .apk.
           mkdir -p downloads
-          cp android/build/dist/probon-android.apk downloads/probon-android.apk
+          cp android/build/dist/probon-android.apk downloads/probon-android.apk.bin
           cp android/build/dist/probon-android.json downloads/probon-android.json
+          rm -f downloads/probon-android.apk
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add downloads/probon-android.apk downloads/probon-android.json
+          git add -A downloads/probon-android.apk.bin downloads/probon-android.json
+          if git ls-files --error-unmatch downloads/probon-android.apk >/dev/null 2>&1; then git rm --cached -q downloads/probon-android.apk; fi
           if ! git diff --cached --quiet; then
             git commit -m "Actualizar APK Android desde Actions"
             git push
