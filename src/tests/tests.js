@@ -44,6 +44,7 @@ import {
   TRAIL_MS, TRAIL_STEP_MS, TRAIL_MAX_POINTS, TRAIL_WORLD_ALPHA, TRAIL_MINIMAP_ALPHA,
   trailAlpha, createTrail, pruneTrail, addTrailPoint, drawWorldTrails, drawMinimapTrails,
 } from '../ui/trail.js';
+import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
 import { Editor } from '../editor/editor.js';
 
 function memoryStorage() {
@@ -2335,6 +2336,43 @@ export function runTests(engine = null, game = null) {
     nc.requestRooms = () => {};
     if (!nc.leaveRoom()) return 'no se pudo salir de la sala para probar el rastro';
     if (nc.trails.size !== 0 || nc.getTrails(lastNow + 116).length !== 0) return `salir de la sala no limpió el rastro: ${nc.trails.size}`;
+    return true;
+  });
+
+  test('interfaz: en teléfono vertical el motor se pone en horizontal', () => {
+    // Rectángulo visible de un elemento girado (ancho y alto cambiados).
+    const el = { getBoundingClientRect: () => ({ left: 20, top: 30, width: 60, height: 100 }) };
+    const p = localPointer(el, 50, 80);
+    if (Math.abs(p.x - 30) > 1e-9 || Math.abs(p.y - 50) > 1e-9) return `sin giro el puntero no es local: ${p.x}, ${p.y}`;
+    const rp = localPointer(el, 50, 80, true);
+    if (Math.abs(rp.x - 50) > 1e-9 || Math.abs(rp.y - 30) > 1e-9) return `girado 90° el puntero no se convierte: ${rp.x}, ${rp.y}`;
+    // El centro visual del elemento cae en su centro local también girado.
+    const cx = 20 + 60 / 2, cy = 30 + 100 / 2;
+    const rc = localPointer(el, cx, cy, true);
+    if (Math.abs(rc.x - 50) > 1e-9 || Math.abs(rc.y - 30) > 1e-9) return `el centro girado no es el centro local: ${rc.x}, ${rc.y}`;
+    // Mover el dedo en horizontal cuando se ve en horizontal = eje X local.
+    const d1 = localDelta(10, 0, null, true);
+    const d2 = localDelta(0, 10, null, true);
+    if (Math.abs(d1.x) > 1e-9 || Math.abs(d1.y + 10) > 1e-9) return `el arrastre girado no gira el eje X: ${d1.x}, ${d1.y}`;
+    if (Math.abs(d2.x - 10) > 1e-9 || Math.abs(d2.y) > 1e-9) return `el arrastre girado no gira el eje Y: ${d2.x}, ${d2.y}`;
+    const dn = localDelta(10, 0);
+    if (dn.x !== 10 || dn.y !== 0) return 'sin giro el arrastre cambió de ejes';
+    // El mismo punto de pantalla cae en su sitio local dentro del elemento.
+    const off = localOffset(el, 50, 80, true);
+    if (Math.abs(off.x - 50) > 1e-9 || Math.abs(off.y - 30) > 1e-9) return `el punto girado no cae en su sitio: ${off.x}, ${off.y}`;
+    const offN = localOffset(el, 50, 80);
+    if (Math.abs(offN.x - 30) > 1e-9 || Math.abs(offN.y - 50) > 1e-9) return 'sin giro el punto cambió';
+    // En vertical de teléfono la app se gira; en escritorio o en horizontal no.
+    if (typeof document !== 'undefined' && typeof window !== 'undefined') {
+      const app = document.getElementById('app');
+      const coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+      if (app && coarse) {
+        const w = Number(window.innerWidth) || 0, h = Number(window.innerHeight) || 0;
+        const want = h > w && Math.min(w, h) <= 620 && Math.max(w, h) >= 480;
+        const rotated = app.classList.contains('force-landscape');
+        if (rotated !== want) return `el giro forzado no coincide con el teléfono vertical: ${rotated} vs ${want}`;
+      }
+    }
     return true;
   });
 

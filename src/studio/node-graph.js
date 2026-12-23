@@ -1,5 +1,6 @@
 // Grafo de nodos de Probon Studio, al estilo Godot/Unity: escena y sistemas
 // conectados, con valores en vivo y edición visual del flujo del juego.
+import { localDelta } from '../ui/orientation.js';
 const DEFAULT_NODES = [
   ['world', 'Mundo', 'world', 18, 230],
   ['player', 'Jugador', 'player', 18, 80],
@@ -136,8 +137,9 @@ export class NodeGraph {
         const sx = e.clientX, sy = e.clientY;
         const sl = scroller.scrollLeft, st = scroller.scrollTop;
         const move = (ev) => {
-          scroller.scrollLeft = sl - (ev.clientX - sx);
-          scroller.scrollTop = st - (ev.clientY - sy);
+          const d = localDelta(ev.clientX - sx, ev.clientY - sy, scroller);
+          scroller.scrollLeft = sl - d.x;
+          scroller.scrollTop = st - d.y;
         };
         const up = () => {
           window.removeEventListener('pointermove', move);
@@ -255,11 +257,11 @@ export class NodeGraph {
     let moved = false;
     if (this.inner?.setPointerCapture) { try { this.inner.setPointerCapture(e.pointerId); } catch (err) { /* ignorar */ } }
     const move = (ev) => {
-      const dx = ev.clientX - startX, dy = ev.clientY - startY;
-      if (Math.abs(dx) + Math.abs(dy) > 4) moved = true;
+      const d = localDelta(ev.clientX - startX, ev.clientY - startY, this.inner);
+      if (Math.abs(d.x) + Math.abs(d.y) > 4) moved = true;
       if (!moved) return;
-      node.x = Math.max(4, Math.min(this.innerW - 122, ox + dx));
-      node.y = Math.max(4, Math.min(this.innerH - 48, oy + dy));
+      node.x = Math.max(4, Math.min(this.innerW - 122, ox + d.x));
+      node.y = Math.max(4, Math.min(this.innerH - 48, oy + d.y));
       const el = this.nodeEls.get(node.id)?.el;
       if (el) { el.style.left = `${node.x}px`; el.style.top = `${node.y}px`; }
       this.refreshEdges();

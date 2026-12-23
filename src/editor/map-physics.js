@@ -3,6 +3,7 @@
 // con los joints del laboratorio y se guardan en el proyecto (.probon).
 import { Body, RevoluteJoint, PrismaticJoint, DistanceJoint, LAB_DT } from '../core/joints.js';
 import { FP } from '../core/fixed.js';
+import { localPointer } from '../ui/orientation.js';
 import {
   MAP_PHYSICS_VERSION, MAP_COLLIDER_SHAPES, MAP_JOINT_TYPES, MAP_PHYSICS_TOOLS, MAP_PHYSICS_LIMIT,
   SHAPE_LABELS, JOINT_LABELS, MAP_COLLIDER_USES, MAP_ZONE_EFFECTS, MAP_COLLIDER_USE_LABELS,
@@ -1296,8 +1297,8 @@ export class MapPhysics {
   _worldPoint(e) {
     const engine = this.engine;
     if (!engine?.canvas || !engine.renderer || !e) return null;
-    const rect = engine.canvas.getBoundingClientRect();
-    return engine.renderer.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
+    const p = localPointer(engine.canvas, e.clientX, e.clientY);
+    return engine.renderer.screenToWorld(p.x, p.y);
   }
 
   _pickAt(world) {
@@ -1542,15 +1543,19 @@ export class MapPhysics {
     const cv = this.overlay, ctx = this.octx, engine = this.engine;
     if (!cv || !ctx || !engine?.canvas || !engine.renderer) return;
     if (!this.show) { this._hideOverlay(); return; }
+    // Tamaño de caja del lienzo (sin el giro de #app) y overlay dentro de #app:
+    // así dibuja y responde al puntero igual con la interfaz girada o no.
     const rect = engine.canvas.getBoundingClientRect();
-    if (rect.width < 2 || rect.height < 2) { this._hideOverlay(); return; }
+    const cw = Number(engine.canvas.clientWidth), ch = Number(engine.canvas.clientHeight);
+    const W = Math.max(1, Math.round(cw > 0 ? cw : rect.width));
+    const H = Math.max(1, Math.round(ch > 0 ? ch : rect.height));
+    if (W < 2 || H < 2) { this._hideOverlay(); return; }
     const hasContent = this.colliders.length || this.joints.length || this.draft || this.pendingJoint;
     if (!hasContent) { this._hideOverlay(); return; }
     const dpr = Math.max(1, Math.min(2, Number(globalThis.devicePixelRatio) || 1));
-    const W = Math.max(1, Math.round(rect.width)), H = Math.max(1, Math.round(rect.height));
     cv.style.display = 'block';
-    cv.style.left = `${Math.round(rect.left)}px`;
-    cv.style.top = `${Math.round(rect.top)}px`;
+    cv.style.left = '0px';
+    cv.style.top = '0px';
     cv.style.width = `${W}px`;
     cv.style.height = `${H}px`;
     const bw = Math.round(W * dpr), bh = Math.round(H * dpr);

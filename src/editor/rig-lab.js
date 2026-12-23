@@ -1,6 +1,7 @@
 // Laboratorio visual de rigging y animación esquelética 2D de Probon.
 // Editor de huesos, pintado de pesos, IK, timeline Bézier, eventos y poses.
 import { Skeleton, createDefaultSkeleton, QUANT } from '../animation/skeleton.js';
+import { localPointer } from '../ui/orientation.js';
 
 const CANVAS_W = 360;
 const CANVAS_H = 320;
@@ -596,9 +597,12 @@ export class RigLab {
 
   _mouseLocal(e) {
     if (!this.canvas) return { x: 0, y: 0 };
+    const p = localPointer(this.canvas, e.clientX, e.clientY);
     const r = this.canvas.getBoundingClientRect();
-    const x = (e.clientX - r.left) * (CANVAS_W / Math.max(1, r.width));
-    const y = (e.clientY - r.top) * (CANVAS_H / Math.max(1, r.height));
+    const cw = Number(this.canvas.clientWidth) > 0 ? Number(this.canvas.clientWidth) : r.width;
+    const ch = Number(this.canvas.clientHeight) > 0 ? Number(this.canvas.clientHeight) : r.height;
+    const x = p.x * (CANVAS_W / Math.max(1, cw));
+    const y = p.y * (CANVAS_H / Math.max(1, ch));
     return { x, y, lx: x - ORIGIN_X, ly: y - ORIGIN_Y };
   }
 
@@ -745,8 +749,10 @@ export class RigLab {
     if (!this.timeline) return;
     const clip = this.currentClip();
     if (!clip) return;
+    const p = localPointer(this.timeline, e.clientX, e.clientY);
     const r = this.timeline.getBoundingClientRect();
-    const x = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+    const cw = Number(this.timeline.clientWidth) > 0 ? Number(this.timeline.clientWidth) : r.width;
+    const x = Math.max(0, Math.min(1, p.x / Math.max(1, cw)));
     this.frame = x * clip.duration;
     this.playing = false;
     this._applyAnimFrame();

@@ -3,6 +3,7 @@
 import {
   SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY, missingGlyphMessage,
 } from './sdf-font.js';
+import { localCenter } from './orientation.js';
 
 export const THEMES = {
   bosque: { forest: '#43c08f', deep: '#0f6047', panel: '#081813', ink: '#e9f5ee' },
@@ -654,7 +655,6 @@ export class FocusNavigator {
     if (!list.length) return false;
     let idx = list.indexOf(fromEl || document.activeElement);
     if (idx < 0) idx = 0;
-    const r = fromEl ? fromEl.getBoundingClientRect() : null;
     if (dir === 'next' || dir === 'prev') {
       const step = dir === 'next' ? 1 : -1;
       const next = list[(idx + step + list.length) % list.length];
@@ -662,12 +662,12 @@ export class FocusNavigator {
       return true;
     }
     let best = null, bestScore = Infinity;
-    const cur = r || { left: window.innerWidth / 2, top: window.innerHeight / 2, right: window.innerWidth / 2, bottom: window.innerHeight / 2, width: 0, height: 0 };
-    const cx = cur.left + cur.width / 2, cy = cur.top + cur.height / 2;
+    const cur = fromEl ? localCenter(fromEl) : { x: window.innerWidth / 2, y: window.innerHeight / 2 };
+    const cx = cur.x, cy = cur.y;
     for (const el of list) {
       if (el === fromEl) continue;
-      const b = el.getBoundingClientRect();
-      const ex = b.left + b.width / 2, ey = b.top + b.height / 2;
+      const ec = localCenter(el);
+      const ex = ec.x, ey = ec.y;
       const dx = ex - cx, dy = ey - cy;
       let ok = false, primary = 0, secondary = 0;
       if (dir === 'right' && dx > 2) { ok = true; primary = dx; secondary = Math.abs(dy); }

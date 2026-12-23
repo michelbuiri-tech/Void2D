@@ -1,4 +1,5 @@
 // Entrada de Probon: teclado remapeable, ratón, táctil y mando.
+import { localPointer } from '../ui/orientation.js';
 const DEFAULT_BINDINGS = {
   up: ['KeyW', 'ArrowUp'],
   down: ['KeyS', 'ArrowDown'],
@@ -163,8 +164,7 @@ export class Input {
   }
 
   _pointerPos(e) {
-    const rect = this.canvas.getBoundingClientRect();
-    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    return localPointer(this.canvas, e.clientX, e.clientY);
   }
 
   _onPointerMove(e) {

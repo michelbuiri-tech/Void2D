@@ -4,6 +4,7 @@
 // y guardado dentro del proyecto .probon.
 import { hashUnit } from '../core/rng.js';
 import { icon } from '../ui/icons.js';
+import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
 
 const NODE_W = 172;
 const INNER_W = 1100;
@@ -953,12 +954,11 @@ export class ShaderGraph {
       const oy = this.view.panY;
       let moved = false;
       const move = (ev) => {
-        const dx = ev.clientX - startX;
-        const dy = ev.clientY - startY;
-        if (!moved && Math.abs(dx) + Math.abs(dy) < 3) return;
+        const d = localDelta(ev.clientX - startX, ev.clientY - startY, this.stage);
+        if (!moved && Math.abs(d.x) + Math.abs(d.y) < 3) return;
         moved = true;
-        this.view.panX = ox + dx;
-        this.view.panY = oy + dy;
+        this.view.panX = ox + d.x;
+        this.view.panY = oy + d.y;
         this.applyView();
       };
       const up = () => {
@@ -1153,11 +1153,13 @@ export class ShaderGraph {
     ev.preventDefault();
     ev.stopPropagation();
     this.pendingWire = { from: node.id, fromSocket: sock.key, type: sock.type, x: start.x, y: start.y };
-    const stageRect = this.stage.getBoundingClientRect();
-    const toGraph = (e) => ({
-      x: (e.clientX - stageRect.left - this.view.panX) / this.view.zoom,
-      y: (e.clientY - stageRect.top - this.view.panY) / this.view.zoom,
-    });
+    const toGraph = (e) => {
+      const p = localPointer(this.stage, e.clientX, e.clientY);
+      return {
+        x: (p.x - this.view.panX) / this.view.zoom,
+        y: (p.y - this.view.panY) / this.view.zoom,
+      };
+    };
     const move = (e) => {
       if (!this.pendingWire) return;
       const p = toGraph(e);
@@ -1202,8 +1204,9 @@ export class ShaderGraph {
     const h = nodeHeight(def);
     let moved = false;
     const move = (e) => {
-      const dx = (e.clientX - startX) / this.view.zoom;
-      const dy = (e.clientY - startY) / this.view.zoom;
+      const d = localDelta(e.clientX - startX, e.clientY - startY, this.inner);
+      const dx = d.x / this.view.zoom;
+      const dy = d.y / this.view.zoom;
       if (!moved && Math.abs(dx) + Math.abs(dy) < 2) return;
       moved = true;
       node.x = clamp(ox + dx, 4, INNER_W - NODE_W - 4);
@@ -1236,9 +1239,9 @@ export class ShaderGraph {
 
   _zoomAt(clientX, clientY, factor) {
     if (!this.stage) return;
-    const rect = this.stage.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
+    const p = localPointer(this.stage, clientX, clientY);
+    const sx = p.x;
+    const sy = p.y;
     const gx = (sx - this.view.panX) / this.view.zoom;
     const gy = (sy - this.view.panY) / this.view.zoom;
     const next = clamp(this.view.zoom * factor, MIN_ZOOM, MAX_ZOOM);
@@ -1434,9 +1437,10 @@ export class ShaderGraph {
     const innerRect = this.inner.getBoundingClientRect();
     if (!innerRect || innerRect.width <= 0) return null;
     const r = dot.getBoundingClientRect();
+    const p = localOffset(this.inner, r.left + r.width / 2, r.top + r.height / 2);
     return {
-      x: (r.left + r.width / 2 - innerRect.left) / this.view.zoom,
-      y: (r.top + r.height / 2 - innerRect.top) / this.view.zoom,
+      x: p.x / this.view.zoom,
+      y: p.y / this.view.zoom,
     };
   }
 

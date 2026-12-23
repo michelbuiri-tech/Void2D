@@ -181,6 +181,7 @@ eval = 2 + 3 * 4
 - Remapeo de teclas por acción; navegación por mando en paneles y editor.
 - La simulación se pausa en el editor y en paneles; el render sigue activo.
 - Interfaz amigable y adaptable a vista vertical y horizontal: pantalla de Inicio con accesos grandes, HUD, hotbar, controles táctiles, paneles, editor, Studio y Shader Graph se reajustan al tamaño de la pantalla y a las áreas seguras (notch, isla dinámica e indicador de inicio), sin deslizar la página y con scroll interno sólo dentro de cada panel cuando falta espacio.
+- **Al entrar al motor se pone en horizontal**: en un teléfono táctil en vertical, `src/ui/orientation.js` gira la interfaz 90° (poner el teléfono en horizontal) y pide el bloqueo de orientación al navegador (y el manifiesto declara `landscape`); el escenario toma el tamaño visible, Inicio pasa a cuatro columnas, el HUD usa la disposición horizontal con teclas grandes, el editor deja el mapa a la izquierda y el panel a la derecha, y el Studio pone grafo, viewport y panel a la vez. Los punteros, el joystick, el mapa, el Shader Graph, la galería y el mando convierten sus coordenadas al espacio girado; si el teléfono ya está en horizontal o es escritorio, no se gira nada.
 
 ## Estructura
 
@@ -194,7 +195,7 @@ src/game/                    juego de ejemplo y datos
 src/animation/               Skeleton2D con FK/IK/skinning/clips
 src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores
 src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones y proyecto .probon
-src/ui/                       Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF, marcadores del minimapa y rastro de jugadores remotos
+src/ui/                       Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF, marcadores del minimapa, rastro de jugadores remotos y orientación horizontal
 src/mods/                    gestor de mods por capas
 src/net/                     cliente multijugador, protocolo, mundo de salas y sincronización de colliders y joints
 src/scripting/               ProbonScript

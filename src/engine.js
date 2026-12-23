@@ -147,8 +147,12 @@ export class Engine {
 
   resize() {
     const rect = this.canvas.getBoundingClientRect();
-    const width = Math.max(1, rect.width || window.innerWidth);
-    const height = Math.max(1, rect.height || window.innerHeight);
+    // Tamaño de caja sin transformar (si la interfaz está girada 90° en un
+    // teléfono vertical, el rectángulo visible tiene ancho y alto cambiados).
+    const cw = Number(this.canvas.clientWidth);
+    const ch = Number(this.canvas.clientHeight);
+    const width = Math.max(1, cw > 0 ? cw : (rect.width || window.innerWidth));
+    const height = Math.max(1, ch > 0 ? ch : (rect.height || window.innerHeight));
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     this.renderer.resize(width, height, dpr);
   }

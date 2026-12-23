@@ -7,6 +7,7 @@ import { ProjectStore } from './project-store.js';
 import { runTests } from '../tests/tests.js';
 import { normalizeAutotileRules } from '../core/autotile.js';
 import { defaultWangRules, normalizeWangRules } from '../core/wang.js';
+import { isForcedLandscape } from '../ui/orientation.js';
 import { ShaderGraph } from './shader-graph.js';
 import { AIBridge } from './ai-bridge.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE } from './engine-code.js';
@@ -281,8 +282,19 @@ export class Studio {
     if (visible && this.viewportEl) {
       const r = this.viewportEl.getBoundingClientRect();
       if (r.width >= 2 && r.height >= 2) {
-        x = Math.round(r.left); y = Math.round(r.top);
-        w = Math.round(r.width); h = Math.round(r.height);
+        if (isForcedLandscape(this.viewportEl)) {
+          // Con #app girado 90°, el rectángulo visible tiene los ejes cambiados:
+          // se pasa al espacio local del escenario para colocar el canvas ahí.
+          const app = document.getElementById('app');
+          const H = app ? app.clientHeight : 0;
+          x = Math.round(r.top);
+          y = Math.round(H - (r.left + r.width));
+          w = Math.round(r.height);
+          h = Math.round(r.width);
+        } else {
+          x = Math.round(r.left); y = Math.round(r.top);
+          w = Math.round(r.width); h = Math.round(r.height);
+        }
       }
     }
     const key = w > 0 ? `${x},${y},${w},${h}` : 'full';

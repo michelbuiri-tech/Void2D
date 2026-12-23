@@ -17,6 +17,7 @@ import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
 import { icon } from '../ui/icons.js';
+import { localPointer, localDelta } from '../ui/orientation.js';
 import { runNetSimCommand } from '../net/client.js';
 
 const EDITOR_TABS = [
@@ -277,16 +278,14 @@ export class Editor {
   }
 
   _worldFromEvent(e) {
-    const rect = this.engine.canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
-    return this.engine.renderer.screenToWorld(sx, sy);
+    const p = localPointer(this.engine.canvas, e.clientX, e.clientY);
+    return this.engine.renderer.screenToWorld(p.x, p.y);
   }
 
   _updateMapCursor(e) {
     if (!this.mapCursor || !this.openState || this.tab !== 'mapa') return;
     const w = this._worldFromEvent(e);
     const tx = Math.floor(w.x), ty = Math.floor(w.y);
-    const rect = this.engine.canvas.getBoundingClientRect();
     const p = this.engine.renderer.worldToScreen(tx, ty);
     const z = this.engine.camera.zoom;
     const size = 32 * z;
@@ -294,9 +293,10 @@ export class Editor {
     let ok = true;
     if (tool === 'build') ok = this.game._canPlaceAt(tx, ty, false);
     if (tool === 'paint') ok = true;
+    // El cursor vive dentro de #app: coordenadas locales (también si está girada).
     this.mapCursor.style.display = 'block';
-    this.mapCursor.style.left = `${rect.left + p.x}px`;
-    this.mapCursor.style.top = `${rect.top + p.y}px`;
+    this.mapCursor.style.left = `${p.x}px`;
+    this.mapCursor.style.top = `${p.y}px`;
     this.mapCursor.style.width = `${size}px`;
     this.mapCursor.style.height = `${size}px`;
     const color = tool === 'delete' ? '255,154,154' : ok ? '159,255,194' : '255,120,120';
@@ -1188,8 +1188,9 @@ export class Editor {
       const startOffX = Number(node.offsetX) || 0;
       const startOffY = Number(node.offsetY) || 0;
       const move = (e) => {
-        node.offsetX = Math.round(startOffX + (e.clientX - startX));
-        node.offsetY = Math.round(startOffY + (e.clientY - startY));
+        const d = localDelta(e.clientX - startX, e.clientY - startY, panel);
+        node.offsetX = Math.round(startOffX + d.x);
+        node.offsetY = Math.round(startOffY + d.y);
         this.ui.positionElement(panel, node);
         this.uiLayoutText = JSON.stringify(layout, null, 2);
         if (ta) ta.value = this.uiLayoutText;

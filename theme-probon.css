@@ -701,3 +701,135 @@ input[type="range"] { min-height: 32px; }
   .btn, .hub-play, .hub-tile, .hub-mini, .live-applied, .toast, .slot, .touch-btn { transition: none !important; }
   .studio-live-dot { animation: none !important; }
 }
+
+/* ================================================================
+   Teléfono vertical: al entrar al motor se pone en horizontal.
+   La aplicación se gira 90° a la derecha (poner el teléfono en
+   horizontal); el escenario toma el tamaño visible y las reglas de
+   abajo colocan Inicio, juego, editor y Studio como en horizontal.
+   ================================================================ */
+#app.force-landscape {
+  position: fixed;
+  inset: auto;
+  top: 0;
+  left: 0;
+  width: 100vh;
+  height: 100vw;
+  transform-origin: 0 0;
+  transform: rotate(90deg) translateY(-100%);
+  /* El notch queda a la izquierda local y la barra de inicio a la derecha. */
+  --safe-left: env(safe-area-inset-top, 0px);
+  --safe-right: env(safe-area-inset-bottom, 0px);
+  --safe-top: 0px;
+  --safe-bottom: 0px;
+  --hud-reserve: 112px;
+  --editor-sheet-h: 100%;
+  --editor-side-w: min(42%, 380px);
+}
+
+/* Juego: HUD de teléfono en horizontal, teclas grandes que caben */
+#app.force-landscape .joystick { display: block; width: 92px; height: 92px; left: max(10px, var(--safe-left)); bottom: max(10px, var(--safe-bottom)); }
+#app.force-landscape .joystick-stick { width: 42px; height: 42px; margin: -21px 0 0 -21px; }
+#app.force-landscape .touch-controls { display: grid; grid-template-columns: repeat(2, auto); gap: 6px; right: max(10px, var(--safe-right)); bottom: max(10px, var(--safe-bottom)); align-items: end; justify-items: end; }
+#app.force-landscape .touch-btn, #app.force-landscape .touch-btn.wide { width: 48px; height: 48px; font-size: 18px; border-radius: 15px; padding: 0; }
+#app.force-landscape .touch-btn .tb-ico { font-size: 20px; }
+#app.force-landscape .touch-btn small { display: none; }
+#app.force-landscape #hotbar { left: 0; right: 0; transform: none; margin: 0 auto; width: max-content; max-width: min(214px, calc(100% - 236px)); flex-wrap: wrap; justify-content: center; overflow: visible; gap: 3px; padding: 4px; bottom: max(10px, var(--safe-bottom)); }
+#app.force-landscape .slot { width: 38px; height: 38px; border-radius: 10px; }
+#app.force-landscape .slot img, #app.force-landscape .slot canvas { width: 26px; height: 26px; }
+#app.force-landscape .slot .slot-key { left: 3px; top: 1px; font-size: 8px; }
+#app.force-landscape .slot .slot-count { right: 3px; bottom: 1px; font-size: 9px; }
+#app.force-landscape .hint { display: none; }
+#app.force-landscape .subtitles { bottom: calc(max(10px, var(--safe-bottom)) + 100px); max-width: 62vw; }
+#app.force-landscape .dialogue { bottom: calc(max(10px, var(--safe-bottom)) + 100px); max-height: 52%; width: min(520px, calc(100% - 24px)); }
+#app.force-landscape .hud-column { max-height: calc(100% - var(--topbar-h) - 16px - var(--hud-reserve)); }
+#app.force-landscape .pause-banner { top: calc(var(--topbar-h) + 8px); max-width: min(560px, calc(100% - 24px)); flex-wrap: wrap; justify-content: center; }
+
+/* Inicio: cuatro columnas compactas, todo a la vista y a un toque */
+#app.force-landscape .home-hub { padding: max(6px, var(--safe-top)) max(10px, var(--safe-right)) max(6px, var(--safe-bottom)) max(10px, var(--safe-left)); }
+#app.force-landscape .hub-inner { width: min(880px, 100%); gap: 6px; }
+#app.force-landscape .hub-head { padding: 0; }
+#app.force-landscape .hub-mark { width: 38px; height: 38px; font-size: 22px; border-radius: 12px 12px 4px 12px; }
+#app.force-landscape .hub-logo-copy strong { font-size: 19px; letter-spacing: 0.16em; }
+#app.force-landscape .hub-logo-copy small { font-size: 10px; }
+#app.force-landscape .hub-play { min-height: 52px; gap: 11px; padding: 7px 13px; border-radius: 16px 16px 6px 16px; }
+#app.force-landscape .hub-play-icon { width: 36px; height: 36px; border-radius: 12px; }
+#app.force-landscape .hub-play-icon .ico-svg { width: 18px; height: 18px; }
+#app.force-landscape .hub-play-copy b { font-size: 19px; }
+#app.force-landscape .hub-play-copy small { font-size: 10.5px; }
+#app.force-landscape .hub-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; overflow-y: auto; padding: 1px 1px 4px; }
+#app.force-landscape .hub-tile { min-height: 52px; gap: 9px; padding: 7px 9px; border-radius: 13px 13px 5px 13px; }
+#app.force-landscape .hub-tile-icon { width: 34px; height: 34px; border-radius: 10px; }
+#app.force-landscape .hub-tile-icon .ico-svg { width: 18px; height: 18px; }
+#app.force-landscape .hub-tile-copy b { font-size: 12px; }
+#app.force-landscape .hub-tile-copy small { display: none; }
+#app.force-landscape .hub-foot { gap: 7px; }
+#app.force-landscape .hub-mini { min-height: 42px; font-size: 12px; border-radius: 12px 12px 5px 12px; }
+#app.force-landscape .hub-mini span { font-size: 16px; }
+
+/* Editor clásico: panel lateral y mapa a la izquierda, como en horizontal */
+#app.force-landscape.editor-split #game { width: calc(100% - var(--editor-side-w) - max(6px, var(--safe-right)) - 4px); height: 100%; }
+#app.force-landscape .editor-drawer { top: max(6px, var(--safe-top)); left: max(6px, var(--safe-left)); right: max(6px, var(--safe-right)); bottom: max(6px, var(--safe-bottom)); width: auto; height: auto; max-height: none; border-radius: 16px 16px 5px 16px; }
+#app.force-landscape .editor-drawer.peek {
+  top: max(6px, var(--safe-top)); left: auto; right: max(6px, var(--safe-right)); bottom: max(6px, var(--safe-bottom));
+  width: var(--editor-side-w); height: auto; max-height: none;
+  border-radius: 16px 16px 5px 16px;
+}
+#app.force-landscape .editor-head { padding: 7px 9px; gap: 5px; }
+#app.force-landscape .editor-head strong { font-size: 13px; letter-spacing: 0.12em; }
+#app.force-landscape .editor-head-actions,
+#app.force-landscape .editor-drawer.peek .editor-head-actions { gap: 4px; flex-wrap: nowrap; }
+#app.force-landscape .editor-head-actions .btn,
+#app.force-landscape .editor-drawer.peek .editor-head-actions .btn { min-height: 42px; padding: 7px 9px; font-size: 11.5px; border-radius: 10px; }
+#app.force-landscape .editor-head-actions #editorHome,
+#app.force-landscape .editor-head-actions #editorPeek,
+#app.force-landscape .editor-head-actions #editorPauseSim { min-width: 42px; padding: 7px; }
+#app.force-landscape .editor-tabs,
+#app.force-landscape .editor-drawer.peek .editor-tabs { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; padding: 5px 7px; overflow: visible; }
+#app.force-landscape .editor-tabs button,
+#app.force-landscape .editor-drawer.peek .editor-tabs button { min-height: 40px; font-size: 8.5px; letter-spacing: 0; padding: 3px 1px; border-radius: 10px; }
+#app.force-landscape .editor-tabs button .tab-ico .ico-svg,
+#app.force-landscape .editor-drawer.peek .editor-tabs button .tab-ico .ico-svg { width: 16px; height: 16px; }
+#app.force-landscape .editor-body,
+#app.force-landscape .editor-drawer.peek .editor-body { padding: 9px 10px; font-size: 12.5px; }
+#app.force-landscape .editor-section { padding: 9px 10px; margin-bottom: 8px; border-radius: 12px; }
+#app.force-landscape .editor-body h3 { font-size: 11.5px; }
+#app.force-landscape .field-row { grid-template-columns: 86px minmax(0, 1fr); gap: 8px; }
+
+/* Studio: grafo a la izquierda, viewport en el centro y panel a la derecha */
+#app.force-landscape .studio-topbar { flex-wrap: nowrap; overflow: visible; min-height: 0; gap: 5px; padding: max(5px, var(--safe-top)) max(8px, var(--safe-right)) 5px max(8px, var(--safe-left)); }
+#app.force-landscape .studio-brand,
+#app.force-landscape .studio-project,
+#app.force-landscape .studio-toplive { display: none; }
+#app.force-landscape .studio-top-actions { width: 100%; justify-content: flex-start; flex-wrap: wrap; gap: 5px; }
+#app.force-landscape .studio-top-actions .btn { min-height: 44px; padding: 8px 11px; font-size: 12px; border-radius: 11px; }
+#app.force-landscape .studio-top-actions .btn.compact { min-width: 44px; min-height: 44px; padding: 8px; justify-content: center; }
+#app.force-landscape .studio-top-actions .btn.compact .lbl { display: none; }
+#app.force-landscape .studio-top-actions #studioTools { min-height: 44px; font-size: 12px !important; border-radius: 11px; }
+#app.force-landscape .studio-body { flex-direction: row; gap: 5px; padding: 0 4px; }
+#app.force-landscape .studio-mobile-dock { display: none; }
+#app.force-landscape .studio-left { display: flex; position: static; order: 0; width: 220px; flex: 0 0 220px; min-height: 0; margin: 5px 0 5px max(5px, var(--safe-left)); }
+#app.force-landscape .studio-right { display: flex; position: static; order: 0; width: 240px; flex: 0 0 240px; min-height: 0; margin: 5px max(5px, var(--safe-right)) 5px 0; }
+#app.force-landscape .studio-body:not(.show-graph) .studio-left .studio-dock-head,
+#app.force-landscape .studio-body:not(.show-graph) .studio-left .studio-graph-tools { display: flex; }
+#app.force-landscape .studio-right-tabs { display: flex; flex-wrap: wrap; padding: 5px 6px; gap: 3px; }
+#app.force-landscape .studio-right-tabs button { padding: 6px 8px; font-size: 10.5px; border-radius: 8px; }
+#app.force-landscape .studio-right-body { padding: 9px; font-size: 12px; }
+#app.force-landscape .studio-viewport { display: block; position: relative; order: 0; flex: 1 1 auto; min-width: 0; min-height: 0; margin: 5px 0; border-radius: 12px; }
+#app.force-landscape .studio-viewport-tag { top: 6px; font-size: 9px; padding: 5px 8px; }
+#app.force-landscape .studio-viewport-corner { font-size: 9.5px; padding: 5px 7px; }
+#app.force-landscape .studio-graph-tools .btn { min-height: 36px; padding: 6px 8px; font-size: 11px; }
+#app.force-landscape .studio-node { width: 120px; height: 46px; }
+#app.force-landscape .studio-bottom { flex: 0 0 56px; height: 56px; min-height: 0; margin: 4px max(5px, var(--safe-right)) max(5px, var(--safe-bottom)) max(5px, var(--safe-left)); }
+#app.force-landscape .studio-bottom-head { padding: 4px 8px; }
+#app.force-landscape .studio-console { font-size: 10.5px; }
+#app.force-landscape .studio-top-actions #studioOptimize { display: inline-flex; }
+
+/* Ventanas y avisos: caben en el ancho girado sin tapar el trabajo */
+#app.force-landscape .modal-panel { width: min(480px, calc(100% - 24px)); max-height: calc(100% - var(--topbar-h) - 20px); border-radius: 16px 16px 5px 16px; }
+#app.force-landscape .modal-panel.wide { width: min(680px, calc(100% - 24px)); }
+#app.force-landscape .chat-panel { width: min(460px, calc(100% - 24px)); max-height: min(64%, 250px); }
+#app.force-landscape .spectate-panel { width: min(440px, calc(100% - 24px)); }
+#app.force-landscape .toast { top: calc(var(--topbar-h) + 8px); max-width: min(560px, calc(100% - 24px)); }
+#app.force-landscape .live-applied { max-width: min(560px, calc(100% - 24px)); }
+

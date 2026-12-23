@@ -1,6 +1,7 @@
 // Galería Pixel de Probon Studio: editor de sprites pixel art con capas
 // (visibilidad y opacidad), huesos con pesos por píxel, varios timelines
 // por sprite, vista previa de la animación y exportación PNG.
+import { localPointer } from '../ui/orientation.js';
 const PALETTE = [
   '#1b1d2b', '#3d405b', '#6b7280', '#d9e2e8', '#7a4b2a',
   '#b57a45', '#2e7d4f', '#4caf50', '#9ccc65', '#4a90d9',
@@ -803,9 +804,12 @@ export class PixelGallery {
 
   onPointer(e, down) {
     if (!this.canvas) return;
+    const p = localPointer(this.canvas, e.clientX, e.clientY);
     const r = this.canvas.getBoundingClientRect();
-    const x = Math.floor(((e.clientX - r.left) / Math.max(1, r.width)) * this.width);
-    const y = Math.floor(((e.clientY - r.top) / Math.max(1, r.height)) * this.height);
+    const cw = Number(this.canvas.clientWidth) > 0 ? Number(this.canvas.clientWidth) : r.width;
+    const ch = Number(this.canvas.clientHeight) > 0 ? Number(this.canvas.clientHeight) : r.height;
+    const x = Math.floor((p.x / Math.max(1, cw)) * this.width);
+    const y = Math.floor((p.y / Math.max(1, ch)) * this.height);
     if (x < 0 || y < 0 || x >= this.width || y >= this.height) return;
     if (down) this.paintAt(x, y);
     else if (e.buttons) this.paintAt(x, y);

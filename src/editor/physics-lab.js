@@ -1,6 +1,7 @@
 // Laboratorio de física de Probon: puerta motorizada (revolute), deslizador
 // (prismatic), tela/cuerda (soft body) y fluido aproximado.
 import { RevoluteJoint, PrismaticJoint, SoftBody, FluidField, LAB_DT } from '../core/joints.js';
+import { localPointer } from '../ui/orientation.js';
 
 const W = 360, H = 180;
 
@@ -156,10 +157,13 @@ export class PhysicsLab {
   }
 
   _pos(e) {
+    const p = localPointer(this.canvas, e.clientX, e.clientY);
     const r = this.canvas.getBoundingClientRect();
+    const cw = Number(this.canvas.clientWidth) > 0 ? Number(this.canvas.clientWidth) : r.width;
+    const ch = Number(this.canvas.clientHeight) > 0 ? Number(this.canvas.clientHeight) : r.height;
     return {
-      x: (e.clientX - r.left) * (W / Math.max(1, r.width)),
-      y: (e.clientY - r.top) * (H / Math.max(1, r.height)),
+      x: p.x * (W / Math.max(1, cw)),
+      y: p.y * (H / Math.max(1, ch)),
     };
   }
 
