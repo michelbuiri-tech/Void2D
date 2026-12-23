@@ -28,6 +28,9 @@ import {
   loadTestPanelLines, loadTestResultLine, normalizeLoadTestRequest,
 } from './net/load-test.js';
 import { runLoadTest as runLoadTestHttp } from './net/load-test-client.js';
+import {
+  appInstallSectionHtml, createPwaInstaller, isEmbeddedAndroidApp, mountAppInstallControls,
+} from './ui/app-install.js';
 import { syncForcedLandscape, initForcedLandscape, localPointer, localBottom, isForcedLandscape } from './ui/orientation.js';
 
 const $ = (id) => document.getElementById(id);
@@ -61,6 +64,8 @@ let chooserPrevBlock = false;
 let net = null;
 let netSelectedRoom = 0;
 let netLoadTest = { running: false, request: null, result: null, error: '', startedAt: 0 };
+const pwaInstaller = createPwaInstaller(window, navigator);
+let appInstallPanel = null;
 let gameReady = false;
 let blankTesting = false;
 let suppressStudioReturn = false;
@@ -1136,6 +1141,20 @@ function closeDialogueHook() {
 }
 
 // ---------- Ajustes ----------
+function registerServiceWorker() {
+  if (!('serviceWorker' in navigator)) return;
+  if (isEmbeddedAndroidApp(navigator)) return;
+  const local = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+  if (location.protocol !== 'https:' && !local) return;
+  const register = () => {
+    navigator.serviceWorker.register('./sw.js').catch((err) => {
+      console.warn('No se pudo registrar el service worker:', err?.message || err);
+    });
+  };
+  if (document.readyState === 'complete') register();
+  else window.addEventListener('load', register, { once: true });
+}
+
 function openSettings() {
   if (!engine) return;
   if (activeModal?.id === 'settingsPanel') { closeModal('settingsPanel'); return; }
@@ -1147,6 +1166,7 @@ function buildSettings() {
   const body = $('settingsBody');
   if (!body) return;
   body.innerHTML = `
+    ${appInstallSectionHtml()}
     <section class="editor-section">
       <h3>Audio</h3>
       <div class="field-row"><label>Música</label><input type="checkbox" id="setMusic" ${settings.music ? 'checked' : ''}></div>
@@ -1198,6 +1218,11 @@ function buildSettings() {
   bindChange('setTrails', 'change', (e) => { settings.trails = e.target.checked; saveSettings(); updatePlayerTrails(true); });
   bindChange('setQuality', 'change', (e) => { settings.quality = e.target.value; engine.renderer.setQuality(settings.quality); saveSettings(); });
   renderBindings();
+  if (appInstallPanel) { appInstallPanel.dispose(); appInstallPanel = null; }
+  appInstallPanel = mountAppInstallControls($('settingsApp'), {
+    installer: pwaInstaller,
+    onToast: (m) => toast(m),
+  });
 }
 
 function renderBindings() {
@@ -2045,6 +2070,7 @@ async function boot() {
   loadSettings();
   applySettings();
   bindUi();
+  registerServiceWorker();
   // Al entrar al motor en un teléfono vertical, la interfaz se pone en
   // horizontal (giro del escenario y bloqueo del navegador si lo permite).
   initForcedLandscape(() => handleViewportChange());

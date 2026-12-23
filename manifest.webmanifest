@@ -1,12 +1,16 @@
 {
+  "id": "./",
   "name": "Probon · Motor 2D",
   "short_name": "Probon",
   "description": "Motor 2D determinista con editor visual, rigging esquelético y juego de ejemplo.",
+  "lang": "es",
   "start_url": "./",
+  "scope": "./",
   "display": "standalone",
   "orientation": "landscape",
   "background_color": "#06110e",
   "theme_color": "#071512",
+  "prefer_related_applications": false,
   "icons": [
     {
       "src": "./icon.svg",

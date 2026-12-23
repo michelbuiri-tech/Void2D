@@ -318,6 +318,12 @@ input[type="range"] { min-height: 32px; }
 .ui-preview [data-ui-path]:active { cursor: grabbing; }
 .ui-preview [data-ui-selected] { outline: 2px dashed var(--pb-amber); outline-offset: 2px; }
 .ui-preview.ui-drop-hover { outline: 2px dashed var(--pb-amber); outline-offset: 3px; background: rgba(255, 180, 92, 0.08); }
+.app-install-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 9px; }
+.app-install-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 9px 0; }
+.app-install-actions a.btn { text-decoration: none; }
+.app-install-steps { border: 1.5px dashed var(--pb-line-2); background: rgba(8, 17, 26, 0.6); border-radius: 12px; padding: 10px 12px; margin-top: 9px; color: var(--pb-ink-2); font-size: 12px; line-height: 1.5; }
+.app-install-steps ol { margin: 6px 0 0 20px; padding: 0; display: grid; gap: 4px; }
+.app-warning { border: 1.5px solid rgba(255, 125, 125, 0.55); background: rgba(255, 125, 125, 0.12); color: #ffd0d0; border-radius: 12px; padding: 9px 11px; font-size: 12px; line-height: 1.45; margin: 8px 0 0; }
 .net-roster { display: flex; flex-direction: column; gap: 5px; padding: 6px; min-height: 44px; max-height: 190px; overflow-y: auto; }
 .net-roster-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 7px 9px; border-radius: 11px; border: 1.5px solid var(--pb-line); background: rgba(20, 36, 51, 0.55); }
 .net-roster-row.blocked { border-style: dashed; opacity: 0.85; }

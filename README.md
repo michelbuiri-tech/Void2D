@@ -226,9 +226,10 @@ La consola tiene **ayuda con búsqueda** (`help [búsqueda]` filtra por nombre, 
 - **REPL**: `= 2 + 3 * 4` (el punto y coma final es opcional) devuelve 14; `eval player.x;` y `eval world.getTile(4, 6);` funcionan porque el REPL tiene `player`, `world` y `game`; `player` expone `x`, `y` (casillas), `hp`, `maxHp`, `energy`, `hunger`, `level` y `exp` en vivo.
 - Los comandos de salas hablan con el cliente (`connect`, `disconnect`, `room list|create|join|leave`, `kick`, `ban`); `sensor list|on|off` activa o desactiva sensores del mapa; `physics status|test|stop` prueba joints, sensores y zonas; `fps [segundos]` mide los FPS; `loadtest [salas] [segundos]` lanza la prueba de carga en el servidor (32 salas a 60 Hz durante 3 s por defecto) y comparte el resultado con el panel Multijugador; `test [filtro]` ejecuta todas las pruebas o las que coincidan.
 
-`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice con arrastre de nodos e imágenes PNG/SVG soltadas, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, biblioteca de proyectos con límite, migración y lanzamiento tras recargar, pantalla de Proyectos, proyecto nuevo y aplicar proyecto, consola con ayuda, autocompletado, historial persistente, proyectos, editor, entidades, mapa, jugador, sonido y REPL, comandos de salas, sensores, física, FPS y pruebas, prueba de carga de 32 salas a 60 Hz, proyecto 2D vacío con escena, sprites, prueba, guardado y modos, pantalla de Inicio y catálogo).
+`stress sprites 10000` crea 10 000 sprites en un batch; el perfil muestra draw calls y tiempos. `test` ejecuta las pruebas del núcleo (determinismo, ECS, pathfinding, guardado, lenguaje, esqueleto/IK, UI 9-slice con arrastre de nodos e imágenes PNG/SVG soltadas, fuentes SDF, galería pixel con capas/huesos/timelines, Shader Graph 2D, atlas externo, Wang de dos bordes, puente IA, código del motor, historial global con deshacer/rehacer, versiones del proyecto con límite y cuota, colliders y joints dibujables del mapa con prueba de movimiento, biblioteca de proyectos con límite, migración y lanzamiento tras recargar, pantalla de Proyectos, proyecto nuevo y aplicar proyecto, consola con ayuda, autocompletado, historial persistente, proyectos, editor, entidades, mapa, jugador, sonido y REPL, comandos de salas, sensores, física, FPS y pruebas, prueba de carga de 32 salas a 60 Hz, instalación de la app PWA/APK, proyecto 2D vacío con escena, sprites, prueba, guardado y modos, pantalla de Inicio y catálogo).
 
 ## Ajustes y accesibilidad
+- **Ajustes → App**: botón **Instalar en la pantalla de inicio** para instalar la PWA (con el evento `beforeinstallprompt` cuando el navegador lo ofrece), enlace **Descargar APK de Android** a la última compilación que publica GitHub Actions (`android-latest`) y enlace a la compilación en Actions, estado de la versión web/PWA y de la última APK, y aviso si falla el certificado HTTPS o si el APK usa un certificado de depuración en vez del de publicación. En el móvil muestra los pasos de instalación según el sistema (Safari en iPhone/iPad, Chrome en Android) y la app se registra con su icono; el `sw.js` y el manifiesto permiten abrirla desde la pantalla de inicio. La APK se compila en `.github/workflows/android-apk.yml` con `android/build-apk.sh` y un WebView que sirve la app empaquetada.
 - Volúmenes de maestro, música y efectos; activar/desactivar capas.
 - Filtros de daltonismo (protanopia, deuteranopia, tritanopia) sobre el canvas.
 - Subtítulos activables, escalado de UI y calidad de render.
@@ -240,7 +241,7 @@ La consola tiene **ayuda con búsqueda** (`help [búsqueda]` filtra por nombre, 
 ## Estructura
 
 ```text
-index.html, styles.css, theme-godot.css, theme-probon.css, icon.svg, manifest.webmanifest
+index.html, styles.css, theme-godot.css, theme-probon.css, icon.svg, manifest.webmanifest, sw.js
 src/main.js                  aplicación, HUD, paneles y arranque
 src/engine.js                orquestador de runtime
 src/core/                    ECS, chunks, física, colliders, sensores, zonas y joints del mapa en runtime, pathfinding, guardado, profiler, scripting base, optimizador y localizador de errores
@@ -249,7 +250,7 @@ src/game/                    juego de ejemplo (SampleGame), proyecto 2D vacío (
 src/animation/               Skeleton2D con FK/IK/skinning/clips
 src/editor/                  editor, RigLab, PhysicsLab, MapPhysics (colliders y joints dibujables), importadores y consola de comandos (catálogo, ayuda, autocompletado e historial)
 src/studio/                  Probon Studio, grafo de nodos, shader graph 2D, galería pixel, IA local, puente IA externa, código del motor, historial/versiones, biblioteca de proyectos, modo de proyecto (colonia o 2D vacío) y proyecto .probon
-src/ui/                       Proyectos (ProjectChooser), Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF, marcadores del minimapa, rastro de jugadores remotos y orientación horizontal
+src/ui/                       Proyectos (ProjectChooser), Inicio (HomeHub), iconos de línea, UISystem declarativa, 9-slice, FocusNavigator, fuentes SDF, marcadores del minimapa, rastro de jugadores remotos, orientación horizontal e instalación de la app (PWA/APK)
 src/mods/                    gestor de mods por capas
 src/net/                     cliente multijugador, protocolo, mundo de salas y sincronización de colliders y joints
 src/scripting/               ProbonScript
@@ -257,9 +258,11 @@ src/audio/                   WebAudio, música dinámica y SFX
 src/tests/                   pruebas ejecutables desde la consola
 server.mjs                   servidor web + WebSocket autoritativo + API de prueba de carga
 loadtest-worker.mjs          hilo de trabajo que simula las salas de la prueba de carga
+android/                     app Android (WebView sin AndroidX) y script que compila la APK
+.github/workflows/android-apk.yml  compila la APK y la publica en la release android-latest
 Dockerfile, package.json
 ```
 
 ## Estado y límites conocidos
 
-Esta es una primera versión funcional e integrada del motor y del editor, construida para ejecutarse en navegador/WebGL2. La exportación multiplataforma se ofrece como PWA (instalable en Windows, Linux, macOS, iOS y Android) más servidor Node; no se generaron binarios nativos en este entorno sin terminal. La iluminación 2D incluye luces y normal maps, y la oclusión (`LightOccluder`) se calcula con textura polar por luz a partir de los tiles de muro; no se usan sombras poligonales de geometría arbitraria. El navmesh poligonal está implementado como módulo de pathfinding; los colonos del ejemplo usan A* con presupuesto y string-pulling. Las pruebas se ejecutan desde la consola (`test`) o en un navegador con la app servida; no se ejecutó una verificación en headless desde este dispositivo.
+Esta es una primera versión funcional e integrada del motor y del editor, construida para ejecutarse en navegador/WebGL2. La exportación multiplataforma se ofrece como PWA (instalable en Windows, Linux, macOS, iOS y Android) más servidor Node y una APK Android que se compila en GitHub Actions con la app web empaquetada; la firma de publicación de la APK usa los secretos `ANDROID_KEYSTORE_*` si están configurados y, si faltan, un certificado de depuración (Ajustes → App lo avisa). La iluminación 2D incluye luces y normal maps, y la oclusión (`LightOccluder`) se calcula con textura polar por luz a partir de los tiles de muro; no se usan sombras poligonales de geometría arbitraria. El navmesh poligonal está implementado como módulo de pathfinding; los colonos del ejemplo usan A* con presupuesto y string-pulling. Las pruebas se ejecutan desde la consola (`test`) o en un navegador con la app servida; no se ejecutó una verificación en headless desde este dispositivo.

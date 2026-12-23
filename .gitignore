@@ -1,2 +1,5 @@
 # Mundos de sala guardados por server.mjs
 saves/
+# Artefactos de la compilación de la APK Android
+android/build/
+android/assets/

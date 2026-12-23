@@ -69,6 +69,13 @@ import {
   trailAlpha, createTrail, pruneTrail, addTrailPoint, drawWorldTrails, drawMinimapTrails,
 } from '../ui/trail.js';
 import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
+import {
+  APP_VERSION, APP_APK_URL, APP_WORKFLOW_URL,
+  detectMobilePlatform, isEmbeddedAndroidApp, isStandaloneMode, isSecurePwaContext,
+  appInstallState, installSteps, apkCertificateWarning, appInstallWarnings,
+  parseApkRelease, versionStatusText, apkStatusText, appInstallSectionHtml,
+  createPwaInstaller, mountAppInstallControls,
+} from '../ui/app-install.js';
 import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 import {
   CONSOLE_COMMANDS, CONSOLE_HISTORY_LIMIT, commandUsage, completeConsoleInput, consoleSuggestions,
@@ -500,6 +507,82 @@ export function runTests(engine = null, game = null) {
       if (!reloadedImage || reloadedImage.type !== 'image' || reloadedImage.src !== svgDataUrl || reloadedImage.nineSlice.top !== 6) return 'al cargar el proyecto no se recuperó la imagen con sus márgenes';
       const loadedPreview = loaded.bodyEl.querySelector('#uiPreview');
       if (!loadedPreview || !loadedPreview.querySelector('[data-ui-path="0.4"]') || !loadedPreview.querySelector('[data-ui-path="0.3.0"]')) return 'la vista previa al cargar no dibujó el botón y la imagen';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('app: instalar PWA, enlace APK de Actions y avisos de certificado', () => {
+    if (detectMobilePlatform({ userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)' }) !== 'ios') return 'no detectó iPhone';
+    if (detectMobilePlatform({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7)' }) !== 'android') return 'no detectó Android';
+    if (detectMobilePlatform({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', platform: 'Linux x86_64' }) !== 'other') return 'no detectó escritorio';
+    if (detectMobilePlatform({ userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15)', platform: 'MacIntel', maxTouchPoints: 5 }) !== 'ios') return 'no detectó iPad';
+    if (!isEmbeddedAndroidApp({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7; wv) AppleWebKit/537.36 Version/4.0 Chrome/120 Mobile Safari/537.36' })) return 'no detectó la WebView de la APK';
+    if (isEmbeddedAndroidApp({ userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) Chrome/120' })) return 'confundió Chrome con la APK';
+    const winStandalone = { matchMedia: (q) => ({ matches: q.includes('standalone') }) };
+    if (!isStandaloneMode(winStandalone, {}) || !isStandaloneMode({}, { standalone: true }) || isStandaloneMode({ matchMedia: () => ({ matches: false }) }, {})) return 'no detectó el modo instalado';
+    if (!isSecurePwaContext({ protocol: 'https:', hostname: 'x' }) || !isSecurePwaContext({ protocol: 'http:', hostname: 'localhost' }) || isSecurePwaContext({ protocol: 'http:', hostname: 'ejemplo.com' })) return 'la detección de HTTPS falló';
+    const iphone = appInstallState({ location: { protocol: 'http:', hostname: 'ejemplo.com' }, navigator: { userAgent: 'iPhone', maxTouchPoints: 5 }, window: {}, promptAvailable: true });
+    if (iphone.platform !== 'ios' || !iphone.mobile || iphone.secure || iphone.canPrompt) return 'el estado de instalación en iPhone sin HTTPS es incorrecto';
+    if (!installSteps('ios').some((s) => s.includes('Compartir')) || !installSteps('ios').some((s) => s.includes('pantalla de inicio'))) return 'faltan los pasos de iPhone';
+    if (!installSteps('android').some((s) => s.includes('Instalar app')) || !installSteps('android').some((s) => s.includes('pantalla de inicio'))) return 'faltan los pasos de Android';
+    if (!installSteps('ios', false, true)[0].includes('app Android')) return 'los pasos de la APK no lo indican';
+    const info = parseApkRelease({
+      html_url: 'https://github.com/michelbuiri-tech/probon/releases/tag/android-latest',
+      published_at: '2026-01-01T00:00:00Z',
+      body: 'APK de Probon\n\nversion=0.2.0\nversionCode=42\ncertificate=debug\ncertificateSha256=abc123\n',
+      assets: [
+        { name: 'probon-android.apk', browser_download_url: 'https://example.test/probon.apk' },
+        { name: 'probon-android.json', browser_download_url: 'https://example.test/probon.json' },
+      ],
+    });
+    if (!info.ok || info.version !== '0.2.0' || info.versionCode !== 42 || info.certificate !== 'debug' || info.apkUrl !== 'https://example.test/probon.apk') return 'no leyó la información de la última APK';
+    if (!apkCertificateWarning('debug').includes('certificado') || apkCertificateWarning('release') !== '' || !apkCertificateWarning('').includes('certificado')) return 'el aviso de certificado del APK falló';
+    const warnings = appInstallWarnings(iphone, info);
+    if (!warnings.some((w) => w.includes('HTTPS')) || !warnings.some((w) => w.includes('depuración'))) return 'faltan avisos de HTTPS o de certificado';
+    if (!versionStatusText(iphone, info).includes('0.2.0') || !versionStatusText(iphone, info).includes(APP_VERSION)) return 'el estado de versión no muestra ambas versiones';
+    if (!apkStatusText(info).includes('0.2.0') || !apkStatusText({ ok: false, error: 'HTTP 404' }).includes('404')) return 'el estado del APK no describe la compilación';
+    const html = appInstallSectionHtml();
+    for (const id of ['settingsApp', 'appInstallPwa', 'appDownloadApk', 'appActionsLink', 'appVersionStatus', 'appApkStatus', 'appCertificateWarning', 'appInstallSteps']) {
+      if (!html.includes(`id="${id}"`)) return `falta #${id} en la sección App`;
+    }
+    if (!html.includes(APP_APK_URL) || !html.includes(APP_WORKFLOW_URL)) return 'la sección App no enlaza la APK y Actions';
+    // Evento beforeinstallprompt y diálogo de instalación de la PWA.
+    const fakeWin = {
+      listeners: {},
+      addEventListener(t, fn) { (this.listeners[t] || (this.listeners[t] = [])).push(fn); },
+      removeEventListener(t, fn) { this.listeners[t] = (this.listeners[t] || []).filter((f) => f !== fn); },
+    };
+    const installer = createPwaInstaller(fakeWin, {});
+    if (installer.canInstall()) return 'la PWA se puede instalar antes del evento del navegador';
+    let prevented = 0;
+    let prompted = 0;
+    const promptEv = { preventDefault() { prevented++; }, prompt() { prompted++; }, userChoice: { outcome: 'accepted' } };
+    fakeWin.listeners.beforeinstallprompt[0](promptEv);
+    if (!installer.canInstall() || prevented !== 1) return 'beforeinstallprompt no habilitó la instalación PWA';
+    installer.prompt();
+    if (prompted !== 1 || !installer.isInstalled()) return 'la instalación PWA no llamó al diálogo del navegador';
+    if (typeof document === 'undefined') return true;
+    // Panel Ajustes → App: pasos en móvil, enlace APK y avisos de certificado.
+    const host = document.createElement('div');
+    host.innerHTML = appInstallSectionHtml();
+    document.body.appendChild(host);
+    try {
+      const toasts = [];
+      const env = { version: APP_VERSION, platform: 'android', mobile: true, embedded: false, standalone: false, secure: false, installed: false, canPrompt: false };
+      const panel = mountAppInstallControls(host.querySelector('#settingsApp'), {
+        env, info, autoFetch: false, onToast: (m) => toasts.push(m),
+      });
+      if (!panel) return 'no se montó la sección App';
+      if (!host.querySelector('#appInstallStepsList')?.children.length) return 'el móvil no muestra los pasos de instalación';
+      if (!host.querySelector('#appCertificateWarning')?.textContent.includes('HTTPS')) return 'no avisa de la falta de certificado HTTPS';
+      if (!host.querySelector('#appCertificateWarning')?.textContent.includes('depuración')) return 'no avisa del certificado de depuración del APK';
+      if (host.querySelector('#appDownloadApk')?.getAttribute('href') !== 'https://example.test/probon.apk') return 'el enlace de descarga no usa la última APK';
+      if (!host.querySelector('#appVersionStatus')?.textContent.includes(APP_VERSION) || !host.querySelector('#appVersionStatus')?.textContent.includes('0.2.0')) return 'no muestra el estado de la versión';
+      host.querySelector('#appInstallPwa')?.click();
+      if (!toasts.length || !host.querySelector('#appInstallSteps') || host.querySelector('#appInstallSteps').classList.contains('hidden')) return 'el botón de instalar PWA no muestra los pasos';
+      panel.dispose();
       return true;
     } finally {
       host.remove();
