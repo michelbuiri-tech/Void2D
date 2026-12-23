@@ -12,7 +12,8 @@ import { ParticleSystem } from '../render/particles.js';
 import { RigLab } from './rig-lab.js';
 import { PhysicsLab } from './physics-lab.js';
 import { MapPhysics } from './map-physics.js';
-import { importJsonByKind, importAtlasSheet } from './importers.js';
+import { importJsonByKind, importAtlasSheet, gridAtlas, validateExternalAtlas } from './importers.js';
+import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
@@ -179,6 +180,7 @@ export class Editor {
     this.uiLayoutText = UI_LAYOUT_DEFAULT;
     this.hudTargets = new Set();
     this.atlasImports = [];
+    this.readyGridSheets = new WeakSet();
     this.sdfPngImage = null;
     this.sdfPngName = '';
     this._createMapCursor();
@@ -1851,13 +1853,26 @@ export class Editor {
     try { return JSON.parse(JSON.stringify(this.atlasImports || [])); } catch (err) { return []; }
   }
 
+  _registerAtlasRecord(record, image) {
+    const res = importAtlasSheet(record.kind || 'aseprite', record.jsonText, image, this.engine, this.game);
+    record.frameNames = res.names;
+    if (record.kind === 'grid') {
+      record.grid = res.meta.grid;
+      this.readyGridSheets.add(record);
+    }
+    return res;
+  }
+
   _refreshImportAtlasUi() {
+    const sheets = (this.atlasImports || []).filter((rec) => rec.kind !== 'grid' || this.readyGridSheets.has(rec));
+    this.getStudio?.()?.gallery?.setGridSheets(this.engine.atlas, sheets.filter((rec) => rec.kind === 'grid'),
+      (name) => this._spawnImportedSprite(name));
     const select = this.bodyEl?.querySelector('#importFrameSelect');
     const summary = this.bodyEl?.querySelector('#importAtlasSummary');
     const spawn = this.bodyEl?.querySelector('#importSpawn');
     const names = [];
     const seen = new Set();
-    for (const rec of this.atlasImports || []) {
+    for (const rec of sheets) {
       for (const name of rec.frameNames || []) {
         if (seen.has(name)) continue;
         seen.add(name);
@@ -1931,8 +1946,9 @@ export class Editor {
       const img = new Image();
       img.onload = () => {
         try {
-          const res = importAtlasSheet(rec.kind || 'aseprite', rec.jsonText, img, this.engine, this.game);
-          rec.frameNames = res.names.slice();
+          // El proyecto o la hoja pueden haber cambiado durante la decodificación.
+          if (!this.atlasImports.includes(rec)) { resolve(); return; }
+          this._registerAtlasRecord(rec, img);
           ok++;
         } catch (err) {
           failed++;
@@ -1959,18 +1975,30 @@ export class Editor {
 
   _buildImportTab() {
     this.bodyEl.innerHTML = `
-      <div class="editor-section">
-        <h3>Reimportar PNG + atlas externo</h3>
-        <p class="muted">Aseprite o TexturePacker: carga la imagen PNG y su JSON de frames. Las regiones se registran en el atlas de Probon, se regeneran textura y mapa de normales y el render se actualiza sin reiniciar.</p>
-        <div class="field-row"><label>Formato</label><select id="importAtlasKind">
+      <div class="editor-section sheet-import">
+        <h3>Importar hoja PNG</h3>
+        <div class="field-row"><label for="importAtlasKind">Formato</label><select id="importAtlasKind">
+          <option value="grid">Cuadrícula</option>
           <option value="aseprite">Aseprite JSON</option>
           <option value="texturepacker">TexturePacker JSON</option>
         </select></div>
-        <div class="field-row"><label>PNG</label><input type="file" id="importPng" accept=".png,image/png"></div>
-        <div class="field-row"><label>JSON frames</label><input type="file" id="importAtlasJsonFile" accept=".json,application/json"></div>
+        <div class="field-row"><label for="importPng">Hoja PNG</label><input type="file" id="importPng" accept=".png,image/png"></div>
+        <div id="gridOptions">
+          <div class="field-row"><label for="gridPrefix">Nombre base</label><input type="text" id="gridPrefix" placeholder="Nombre de la hoja"></div>
+          <div class="sheet-settings">
+            <label>Columnas<input id="gridColumns" type="number" min="1" value="4" inputmode="numeric"></label>
+            <label>Filas<input id="gridRows" type="number" min="1" value="4" inputmode="numeric"></label>
+            <label>Margen (px)<input id="gridMargin" type="number" min="0" value="0" inputmode="numeric"></label>
+            <label>Separación (px)<input id="gridSpacing" type="number" min="0" value="0" inputmode="numeric"></label>
+          </div>
+          <p class="muted">El margen se aplica a los cuatro bordes y la separación entre celdas. Toca un frame para elegirlo.</p>
+          <p class="sheet-info" id="gridInfo"></p>
+          <div class="sheet-cells" id="gridPreview" aria-label="Vista previa de los frames"></div>
+        </div>
+        <div class="field-row" id="atlasJsonRow" hidden><label for="importAtlasJsonFile">JSON frames</label><input type="file" id="importAtlasJsonFile" accept=".json,application/json"></div>
         <div class="tool-row">
-          <button type="button" class="btn accent small" id="importAtlasApply" data-focusable>Reimportar en el atlas</button>
-          <span class="muted" id="importAtlasMsg">Sin PNG seleccionado.</span>
+          <button type="button" class="btn accent small" id="importAtlasApply" data-focusable disabled>Importar cuadrícula</button>
+          <span class="muted" role="status" id="importAtlasMsg">Sin PNG seleccionado.</span>
         </div>
       </div>
       <div class="editor-section">
@@ -2030,13 +2058,58 @@ export class Editor {
       }
     });
 
-    const atlasMsg = this.bodyEl.querySelector('#importAtlasMsg');
+    const q = (selector) => this.bodyEl.querySelector(selector);
+    const atlasMsg = q('#importAtlasMsg');
+    const format = q('#importAtlasKind');
+    const apply = q('#importAtlasApply');
+    const prefix = q('#gridPrefix');
+    const options = q('#gridOptions');
+    const preview = q('#gridPreview');
+    const info = q('#gridInfo');
+    const frameSelect = q('#importFrameSelect');
     let pngPending = null;
     let atlasJson = { text: '', name: '' };
-    this.bodyEl.querySelector('#importPng')?.addEventListener('change', () => {
-      const input = this.bodyEl.querySelector('#importPng');
-      const f = input?.files && input.files[0];
+    let grid = null, selected = '', imported = null;
+    const refreshPreview = () => {
+      const isGrid = format.value === 'grid';
+      options.hidden = !isGrid;
+      q('#atlasJsonRow').hidden = isGrid;
+      apply.textContent = isGrid ? 'Importar cuadrícula' : 'Reimportar en el atlas';
+      apply.disabled = isGrid;
+      grid = imported = null;
+      preview.replaceChildren();
+      info.textContent = '';
+      atlasMsg.classList.remove('invalid');
+      atlasMsg.textContent = pngPending ? `PNG: ${pngPending.name}` : 'Sin PNG seleccionado.';
+      if (!isGrid || !pngPending) return;
+      try {
+        const { image } = pngPending;
+        grid = gridAtlas(image, {
+          prefix: prefix.value, columns: q('#gridColumns').valueAsNumber, rows: q('#gridRows').valueAsNumber,
+          margin: q('#gridMargin').valueAsNumber, spacing: q('#gridSpacing').valueAsNumber,
+        });
+        const { frames, width, height } = validateExternalAtlas('grid', grid, image);
+        const { w, h } = frames[0];
+        info.textContent = `${width}×${height} px · ${frames.length} frames de ${w}×${h} px`;
+        renderSpriteCells(preview, image, frames, grid.meta.grid.columns, (name) => {
+          selected = name;
+          if (imported && this.atlasImports.includes(imported)) frameSelect.value = name;
+        });
+        apply.textContent = `Importar ${frames.length} ${frames.length === 1 ? 'frame' : 'frames'}`;
+        apply.disabled = false;
+      } catch (err) {
+        grid = null;
+        atlasMsg.classList.add('invalid');
+        atlasMsg.textContent = err.message;
+      }
+    };
+    format.addEventListener('change', refreshPreview);
+    options.addEventListener('input', refreshPreview);
+    q('#importPng').addEventListener('change', (event) => {
+      const input = event.target;
+      const f = input.files?.[0];
       pngPending = null;
+      refreshPreview();
       if (!f) {
         if (atlasMsg) atlasMsg.textContent = 'Sin PNG seleccionado.';
         return;
@@ -2050,13 +2123,22 @@ export class Editor {
       if (atlasMsg) atlasMsg.textContent = `Leyendo ${f.name}…`;
       const reader = new FileReader();
       reader.onload = () => {
+        if (input.files?.[0] !== f) return;
         const dataURL = String(reader.result || '');
+        if (!dataURL.includes(';base64,iVBORw0KGgo')) {
+          atlasMsg.textContent = `El archivo ${f.name} no contiene una imagen PNG válida.`;
+          atlasMsg.classList.add('invalid');
+          return;
+        }
         const img = new Image();
         img.onload = () => {
+          if (input.files?.[0] !== f || q('#importPng') !== input) return;
           pngPending = { name: f.name, dataURL, image: img };
-          if (atlasMsg) atlasMsg.textContent = `PNG cargado: ${f.name} (${img.naturalWidth || img.width}×${img.naturalHeight || img.height}).`;
+          prefix.value = f.name.replace(/\.png$/i, '').trim() || 'sprite';
+          refreshPreview();
         };
         img.onerror = () => {
+          if (input.files?.[0] !== f) return;
           pngPending = null;
           if (atlasMsg) atlasMsg.textContent = `Error: no se pudo decodificar el PNG ${f.name}.`;
           this.onToast(`PNG inválido: ${f.name}`);
@@ -2087,25 +2169,32 @@ export class Editor {
         this.onToast('Carga un PNG para reimportar el atlas.');
         return;
       }
-      if (!atlasJson.text) {
-        if (atlasMsg) atlasMsg.textContent = 'Error: carga el JSON de frames (Aseprite o TexturePacker).';
+      const atlasKind = format.value;
+      const isGrid = atlasKind === 'grid';
+      if (isGrid && !grid) return;
+      if (!isGrid && !atlasJson.text) {
+        atlasMsg.textContent = 'Error: carga el JSON de frames (Aseprite o TexturePacker).';
         this.onToast('Carga el JSON de frames.');
         return;
       }
-      const atlasKind = this.bodyEl.querySelector('#importAtlasKind')?.value || 'aseprite';
       try {
-        const res = importAtlasSheet(atlasKind, atlasJson.text, pngPending.image, this.engine, this.game);
-        this._rememberAtlasImport({
-          name: pngPending.name || 'atlas.png',
-          kind: res.kind,
-          jsonName: atlasJson.name || 'frames.json',
-          jsonText: atlasJson.text,
+        const rec = {
+          name: isGrid ? `grid:${grid.meta.grid.prefix}` : pngPending.name || 'atlas.png',
+          kind: atlasKind,
+          jsonName: isGrid ? '' : atlasJson.name || 'frames.json',
+          jsonText: isGrid ? JSON.stringify(grid) : atlasJson.text,
           imageDataURL: pngPending.dataURL,
-          frameNames: res.names.slice(),
-        });
+        };
+        const res = this._registerAtlasRecord(rec, pngPending.image);
+        this._rememberAtlasImport(rec);
         this._refreshImportAtlasUi();
-        if (atlasMsg) atlasMsg.textContent = res.message;
-        this.onToast(res.message);
+        if (isGrid) {
+          imported = rec;
+          frameSelect.value = selected;
+        }
+        const message = isGrid ? `${res.frameCount} frames en el atlas y la galería pixel.` : res.message;
+        atlasMsg.textContent = message;
+        this.onToast(message);
         this.onAtlasEdit?.('Importar hoja');
         this.audio?.ui('click');
       } catch (err) {

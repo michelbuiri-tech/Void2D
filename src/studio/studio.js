@@ -1803,8 +1803,8 @@ export class Studio {
       }
       // Sin shader guardado el proyecto vuelve a la plantilla de fábrica.
       this.shaderGraph?.setState(project.shaderGraph || null);
-      if (Array.isArray(project.atlasImports) && this.editor?.applyAtlasImports) {
-        this.editor.applyAtlasImports(project.atlasImports).catch((err) => {
+      if (this.editor?.applyAtlasImports) {
+        this.editor.applyAtlasImports(project.atlasImports || []).catch((err) => {
           this.log(`No se pudieron restaurar los atlas externos: ${err.message}`, 'err');
           this.diagnostics?.capture(err, { source: 'proyecto', hint: 'Reimporta el PNG + JSON desde Editor → Importar.' });
         });

@@ -11,7 +11,10 @@ import { ModManager } from '../mods/mods.js';
 import { SaveManager } from '../core/save.js';
 import { UISystem } from '../ui/ui.js';
 import { createDefaultShaderGraph, compileShaderGraph, ShaderGraph } from '../studio/shader-graph.js';
-import { validateExternalAtlas } from '../editor/importers.js';
+import { validateExternalAtlas, gridAtlas, importAtlasSheet } from '../editor/importers.js';
+import { createAtlas } from '../render/atlas.js';
+import { Engine } from '../engine.js';
+import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { parseAIResponse, AI_ROLES, AIBridge } from '../studio/ai-bridge.js';
 import { EngineCode } from '../studio/engine-code.js';
 import { SDFFont } from '../ui/sdf-font.js';
@@ -349,6 +352,69 @@ export function runTests(engine = null, game = null) {
     if (dissolve.errors.length) return `disolver: ${dissolve.errors[0].message}`;
     if (!dissolve.uniformDefs.some((u) => u.key === 'dissolve')) return 'falta el uniform Disolver';
     if (!dissolve.fragmentSource.includes('u_mix_dissolve')) return 'la mezcla no incluye el modo disolver';
+    return true;
+  });
+
+  test('cuadrícula PNG: 4×4 en orden de lectura, con margen y separación', () => {
+    const image = { width: 71, height: 39 };
+    const grid = { prefix: 'hoja', columns: 4, rows: 4, margin: 2, spacing: 1 };
+    const data = gridAtlas(image, grid);
+    const { frames } = validateExternalAtlas('grid', JSON.parse(JSON.stringify(data)), image);
+    if (frames.length !== 16 || frames[0].name !== 'hoja_01' || frames[15].name !== 'hoja_16') return 'faltan frames o nombres';
+    for (const [i, cell] of frames.entries()) {
+      if (cell.x !== 2 + i % 4 * 17 || cell.y !== 2 + Math.floor(i / 4) * 9 || cell.w !== 16 || cell.h !== 8) return `recorte ${cell.name} incorrecto`;
+    }
+    for (const patch of [{ columns: 0 }, { rows: 1.5 }, { margin: -1 }, { spacing: 50 }, { spacing: 0 }]) {
+      let rejected = false;
+      try { gridAtlas(image, { ...grid, ...patch }); } catch { rejected = true; }
+      if (!rejected) return `aceptó ${JSON.stringify(patch)}`;
+    }
+    return true;
+  });
+
+  test('cuadrícula PNG: vista previa, atlas, galería, sprite en vivo y proyecto', () => {
+    if (typeof document === 'undefined') return true;
+    const png = document.createElement('canvas');
+    png.width = png.height = 64;
+    const ctx = png.getContext('2d');
+    ctx.fillStyle = '#d43382';
+    ctx.fillRect(16, 32, 8, 8);
+    const json = gridAtlas(png, { prefix: 'prueba', columns: 4, rows: 4 });
+    const preview = document.createElement('div');
+    let chosen;
+    renderSpriteCells(preview, png, validateExternalAtlas('grid', json, png).frames, 4, (name) => { chosen = name; });
+    if (preview.children.length !== 16) return 'vista previa incompleta';
+    preview.children[9].click();
+    const e = Object.create(Engine.prototype);
+    let uploads = 0;
+    e.atlas = createAtlas();
+    e.ecs = new ECS(16);
+    e._defineCoreComponents();
+    e.renderer = { refreshAtlas: () => { uploads++; } };
+    const gallery = new PixelGallery();
+    const ed = Object.assign(Object.create(Editor.prototype), {
+      engine: e, game: {}, getStudio: () => ({ gallery }), atlasImports: [], readyGridSheets: new WeakSet(), onToast: () => {},
+    });
+    const rec = { name: 'grid:prueba', kind: 'grid', imageDataURL: png.toDataURL(), jsonText: JSON.stringify(json) };
+    ed._registerAtlasRecord(rec, png);
+    ed._rememberAtlasImport(rec);
+    ed._refreshImportAtlasUi();
+    const dock = document.createElement('div');
+    gallery.mount(dock);
+    const cells = dock.querySelectorAll('#pxSheets canvas');
+    if (cells.length !== 16 || uploads !== 1 || chosen !== 'prueba_10') return 'faltan celdas en la galería o la textura';
+    const pixel = cells[9].getContext('2d');
+    if (pixel.getImageData(0, 0, 1, 1).data[0] !== 212 || pixel.getImageData(15, 15, 1, 1).data[3] !== 0) return 'cambió el color o la transparencia';
+    const expected = e.atlas.frameId(chosen);
+    cells[9].parentNode.click();
+    dock.querySelector('#pxSheets .btn').click();
+    if (!Array.from(e.ecs.component('sprite').frame).includes(expected)) return 'el sprite no usa la celda seleccionada';
+    const store = new ProjectStore({ storage: memoryStorage() });
+    store.save({ atlasImports: ed.getAtlasImports(), pixel: gallery.toJSON() });
+    const saved = store.load().atlasImports[0];
+    if (saved.imageDataURL !== rec.imageDataURL || saved.frameNames[9] !== chosen) return 'se perdió la hoja al guardar';
+    const restored = importAtlasSheet(saved.kind, saved.jsonText, png, e, ed.game);
+    if (restored.updated !== 16 || e.atlas.frameId(chosen) !== expected || uploads !== 2) return 'la reimportación duplicó frames';
     return true;
   });
 

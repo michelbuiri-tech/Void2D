@@ -119,7 +119,34 @@ export function importTexturePacker(json, game) {
   return `TexturePacker: ${frames.length} frames de atlas leídos (metadatos).`;
 }
 
-const ATLAS_KIND_LABELS = { aseprite: 'Aseprite', texturepacker: 'TexturePacker' };
+const ATLAS_KIND_LABELS = { aseprite: 'Aseprite', texturepacker: 'TexturePacker', grid: 'Cuadrícula' };
+
+// La vista previa, el registro y el .probon comparten los mismos rectángulos.
+// Se conserva la celda completa, incluidos sus píxeles transparentes.
+export function gridAtlas(image, { prefix, columns, rows, margin = 0, spacing = 0 }) {
+  const width = image.naturalWidth ?? image.width;
+  const height = image.naturalHeight ?? image.height;
+  const name = String(prefix || '').trim();
+  if (!name) throw new Error('Escribe un nombre para los frames.');
+  if (![columns, rows].every((n) => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error('Columnas y filas deben ser enteros mayores que cero.');
+  }
+  if (![margin, spacing].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+    throw new Error('Margen y separación deben ser píxeles enteros no negativos.');
+  }
+  const w = (width - 2 * margin - (columns - 1) * spacing) / columns;
+  const h = (height - 2 * margin - (rows - 1) * spacing) / rows;
+  if (w < 1 || h < 1) throw new Error('No queda espacio para las celdas. Revisa el margen y la separación.');
+  if (!Number.isInteger(w) || !Number.isInteger(h)) {
+    throw new Error(`El PNG de ${width}×${height} no se divide en ${columns}×${rows} celdas enteras. Revisa el margen y la separación.`);
+  }
+  if (columns * rows > 1024) throw new Error('La vista previa admite hasta 1024 celdas por hoja.');
+  const frames = Array.from({ length: columns * rows }, (_, i) => ({
+    filename: `${name}_${String(i + 1).padStart(2, '0')}`,
+    frame: { x: margin + (i % columns) * (w + spacing), y: margin + Math.floor(i / columns) * (h + spacing), w, h },
+  }));
+  return { meta: { size: { w: width, h: height }, grid: { prefix: name, columns, rows, margin, spacing } }, frames };
+}
 
 // Valida un JSON de frames de Aseprite/TexturePacker contra el tamaño real del
 // PNG y devuelve las regiones normalizadas para registrarlas en el atlas.
@@ -131,6 +158,15 @@ export function validateExternalAtlas(kind, json, image) {
   const ih = Math.round(Number(image?.naturalHeight ?? image?.height ?? 0));
   if (!(iw > 0) || !(ih > 0)) throw new Error(`${label}: el PNG no tiene dimensiones válidas.`);
   const meta = json.meta && typeof json.meta === 'object' ? json.meta : null;
+  if (kind === 'grid') {
+    if (!meta?.grid) throw new Error('Faltan los ajustes de la cuadrícula.');
+    const expected = gridAtlas(image, meta.grid);
+    if (!Array.isArray(json.frames) || json.frames.length !== expected.frames.length ||
+        expected.frames.some(({ filename, frame }, i) => {
+          const cell = json.frames[i];
+          return cell?.filename !== filename || ['x', 'y', 'w', 'h'].some((k) => frame[k] !== cell.frame?.[k]);
+        })) throw new Error('Los frames no coinciden con la cuadrícula del PNG.');
+  }
   if (meta && meta.size !== undefined) {
     const mw = Number(meta.size?.w ?? meta.size?.width);
     const mh = Number(meta.size?.h ?? meta.size?.height);

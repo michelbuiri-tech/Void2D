@@ -2,6 +2,7 @@
 // (visibilidad y opacidad), huesos con pesos por píxel, varios timelines
 // por sprite, vista previa de la animación y exportación PNG.
 import { localPointer } from '../ui/orientation.js';
+import { renderSpriteCells } from '../ui/sprite-cells.js';
 const PALETTE = [
   '#1b1d2b', '#3d405b', '#6b7280', '#d9e2e8', '#7a4b2a',
   '#b57a45', '#2e7d4f', '#4caf50', '#9ccc65', '#4a90d9',
@@ -74,6 +75,7 @@ export class PixelGallery {
     this.onToast = options.onToast || (() => {});
     this.onSaveProject = options.onSaveProject || null;
     this.onUseInUI = options.onUseInUI || null;
+    this.gridSheets = [];
     this.onChange = options.onChange || null;
     this.exportScale = 16;
     this.weightValue = 1;
@@ -815,6 +817,40 @@ export class PixelGallery {
     else if (e.buttons) this.paintAt(x, y);
   }
 
+  // Los PNG se guardan una sola vez en atlasImports. Se muestran como recursos
+  // independientes para no cuantizar el color ni redimensionar las celdas al
+  // tamaño y la paleta del dibujo activo.
+  setGridSheets(atlas, sheets, onUse) {
+    this.gridSheets = sheets;
+    this.gridAtlas = atlas;
+    this.onUseGridFrame = onUse;
+    this._renderGridSheets();
+  }
+
+  _renderGridSheets() {
+    const root = this.dom?.root.querySelector('#pxSheets');
+    if (!root) return;
+    root.replaceChildren();
+    for (const sheet of this.gridSheets || []) {
+      const frames = sheet.frameNames.map((name) => this.gridAtlas.frames[name]);
+      const section = document.createElement('section');
+      section.className = 'px-section px-sheets';
+      const title = document.createElement('h4');
+      title.textContent = `${sheet.grid.prefix} · ${frames.length} frames`;
+      const cells = document.createElement('div');
+      cells.className = 'sheet-cells';
+      const use = document.createElement('button');
+      use.type = 'button';
+      use.className = 'btn accent small';
+      use.textContent = 'Crear sprite en el juego';
+      let selected;
+      renderSpriteCells(cells, this.gridAtlas.canvas, frames, sheet.grid.columns, (name) => { selected = name; });
+      use.addEventListener('click', () => this.onUseGridFrame(selected));
+      section.append(title, cells, use);
+      root.appendChild(section);
+    }
+  }
+
   mount(container, options = {}) {
     if (!container) return;
     this.onSaveProject = options.onSaveProject || this.onSaveProject;
@@ -825,6 +861,7 @@ export class PixelGallery {
     const palette = this.palette.map((c, i) => `<button type="button" class="px-swatch" data-pxcolor="${i + 1}" style="background:${c}" aria-label="Color ${i + 1}" data-focusable></button>`).join('');
     container.innerHTML = `
       <div class="pixel-gallery">
+        <div id="pxSheets"></div>
         <div class="tool-row">
           <button type="button" class="btn ghost small px-tool" data-pxtool="pencil" data-focusable>Lápiz</button>
           <button type="button" class="btn ghost small px-tool" data-pxtool="eraser" data-focusable>Borrador</button>
@@ -991,6 +1028,7 @@ export class PixelGallery {
     });
     q('#pxExport')?.addEventListener('click', () => this.downloadPNG());
     q('#pxExportAnim')?.addEventListener('click', () => this.downloadTimelinePNG());
+    this._renderGridSheets();
     this._refresh();
   }
 
