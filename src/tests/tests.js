@@ -19,7 +19,9 @@ import { History } from '../studio/history.js';
 import { VersionStore } from '../studio/versions.js';
 import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
-import { SampleGame } from '../game/sample.js';
+import {
+  SampleGame, SPECTATE_BLEND_S, SPECTATE_ZOOM_MIN, SPECTATE_ZOOM_MAX, SPECTATE_ZOOM_STEP,
+} from '../game/sample.js';
 import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP, normTurn } from '../core/fixed.js';
@@ -2610,7 +2612,7 @@ export function runTests(engine = null, game = null) {
   test('multijugador: modo espectador con seguimiento al morir', () => {
     if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     if (typeof document !== 'undefined') {
-      for (const id of ['spectatePanel', 'spectateText', 'spectatePrev', 'spectateNext', 'spectateRespawn']) {
+      for (const id of ['spectatePanel', 'spectateText', 'spectatePrev', 'spectateNext', 'spectateRespawn', 'spectateZoom', 'spectateZoomOut', 'spectateZoomIn']) {
         if (!document.getElementById(id)) return `falta el elemento #${id} del modo espectador`;
       }
     }
@@ -2662,7 +2664,90 @@ export function runTests(engine = null, game = null) {
     game.hooks = { spectateEnd: () => { ended++; } };
     game._respawnPlayer = () => { respawned++; };
     if (SampleGame.prototype.respawnSpectator.call(game) !== true) return 'reaparecer no salió del modo espectador';
+    if (SampleGame.prototype.respawnSpectator.call(game) !== true) return 'reaparecer no salió del modo espectador';
     if (game.spectating || ended !== 1 || respawned !== 1) return 'reaparecer no avisó o no devolvió el cuerpo';
+    return true;
+  });
+
+  test('modo espectador: la cámara desliza al cambiar de objetivo y el zoom tiene límites', () => {
+    if (SPECTATE_BLEND_S !== 0.5) return `el deslizamiento debe durar medio segundo: ${SPECTATE_BLEND_S}`;
+    if (!(SPECTATE_ZOOM_MIN > 0 && SPECTATE_ZOOM_MIN < SPECTATE_ZOOM_MAX)) return `límites de zoom inesperados: ${SPECTATE_ZOOM_MIN}, ${SPECTATE_ZOOM_MAX}`;
+    if (!(SPECTATE_ZOOM_STEP > 1)) return 'el paso de zoom debe acercar o alejar por igual';
+    // Al cambiar de objetivo con los botones, la cámara desliza desde donde está
+    // hasta el nuevo jugador en medio segundo (curva suave) y no corta.
+    const cam = { x: 0, y: 0, zoom: 1.55 };
+    const game = {
+      spectating: true, spectateTargets: [{ id: 2, name: 'Beto' }, { id: 3, name: 'Carla' }],
+      spectateIndex: 0, spectateTargetId: 2, spectateZoom: 1.55, cameraZoom: 1.55,
+      spectateBlend: 0, spectateFrom: null, playerId: 5, shake: 0, _hudDirty: false,
+      engine: { camera: cam }, hooks: {}, _subtitle: () => {},
+    };
+    game.spectateTarget = () => game.spectateTargets[game.spectateIndex] || null;
+    game.hooks.spectatePos = (id) => (id === 3 ? { x: 10, y: 0 } : { x: 0, y: 0 });
+    const target = SampleGame.prototype.cycleSpectate.call(game, 1);
+    if (!target || target.id !== 3 || game.spectateTargetId !== 3) return 'cambiar de objetivo no apuntó a Carla';
+    if (game.spectateBlend !== SPECTATE_BLEND_S || !game.spectateFrom) return 'cambiar de objetivo no empezó el deslizamiento';
+    SampleGame.prototype._spectateCameraStep.call(game, cam, 0.125, 10, 0);
+    const ease = 0.25 * 0.25 * (3 - 2 * 0.25);
+    if (Math.abs(cam.x - 10 * ease) > 1e-6) return `el deslizamiento no arranca suave: ${cam.x}`;
+    if (Math.abs(cam.x - 10) < 0.5) return 'la cámara cortó al nuevo objetivo en vez de deslizar';
+    SampleGame.prototype._spectateCameraStep.call(game, cam, 0.125, 10, 0);
+    if (Math.abs(cam.x - 5) > 1e-6) return `a mitad del deslizamiento la cámara no va por la mitad: ${cam.x}`;
+    SampleGame.prototype._spectateCameraStep.call(game, cam, 0.25, 10, 0);
+    if (Math.abs(cam.x - 10) > 1e-6 || game.spectateBlend !== 0) return `el deslizamiento no llegó al nuevo objetivo en medio segundo: ${cam.x}, ${game.spectateBlend}`;
+    if (game.spectateFrom !== null) return 'el deslizamiento no limpió su origen al terminar';
+    // Después del deslizamiento sigue al jugador observado con suavizado.
+    SampleGame.prototype._spectateCameraStep.call(game, cam, 0.016, 11, 0);
+    if (!(cam.x > 10 && cam.x < 11)) return `tras el deslizamiento no sigue al jugador con suavizado: ${cam.x}`;
+    // Si el objetivo cambia solo (el observado salió), también desliza.
+    const g2 = {
+      spectating: true, spectateTargets: [{ id: 2, name: 'Beto' }, { id: 3, name: 'Carla' }],
+      spectateIndex: 0, spectateTargetId: 2, spectateZoom: 1.55, cameraZoom: 1.55,
+      spectateBlend: 0, spectateFrom: null, playerId: 5, _hudDirty: false,
+      engine: { camera: { x: 2, y: 3, zoom: 1.55 } }, hooks: {}, _subtitle: () => {},
+    };
+    SampleGame.prototype.setSpectateTargets.call(g2, [{ id: 3, name: 'Carla' }]);
+    if (g2.spectateTargetId !== 3 || g2.spectateBlend !== SPECTATE_BLEND_S) return 'el cambio de objetivo del servidor no deslizó la cámara';
+    if (!g2.spectateFrom || g2.spectateFrom.x !== 2 || g2.spectateFrom.y !== 3) return 'el deslizamiento no arrancó desde la cámara actual';
+    // Zoom del espectador: alejar reduce el zoom (ve más de la sala) y acercar
+    // lo aumenta; ninguno de los dos se sale de los límites.
+    const z = { spectating: true, spectateZoom: 1.55, cameraZoom: 1.55, _hudDirty: false };
+    let out = SampleGame.prototype.zoomSpectate.call(z, -1);
+    if (!(out < 1.55)) return `alejar no redujo el zoom: ${out}`;
+    out = SampleGame.prototype.zoomSpectate.call(z, 1);
+    if (!(out > 1.55)) return `acercar no aumentó el zoom: ${out}`;
+    for (let i = 0; i < 40; i++) SampleGame.prototype.zoomSpectate.call(z, -1);
+    if (z.spectateZoom !== SPECTATE_ZOOM_MIN) return `alejar no respetó el límite mínimo: ${z.spectateZoom}`;
+    for (let i = 0; i < 60; i++) SampleGame.prototype.zoomSpectate.call(z, 1);
+    if (z.spectateZoom !== SPECTATE_ZOOM_MAX) return `acercar no respetó el límite máximo: ${z.spectateZoom}`;
+    // La cámara usa el zoom del espectador durante el modo espectador.
+    cam.zoom = 1.55;
+    z.spectateZoom = SPECTATE_ZOOM_MIN;
+    z.spectateBlend = 0;
+    SampleGame.prototype._spectateCameraStep.call(z, cam, 0.016, cam.x, cam.y);
+    if (Math.abs(cam.zoom - SPECTATE_ZOOM_MIN) > 1e-9) return `la cámara no usa el zoom del espectador: ${cam.zoom}`;
+    // Al reaparecer se restaura el zoom normal de la cámara.
+    z.spectateZoom = SPECTATE_ZOOM_MIN;
+    z.spectating = true;
+    z.spectateTargets = [{ id: 2, name: 'Beto' }];
+    z.spectateIndex = 0;
+    z.spectateTargetId = 2;
+    z.spectateBlend = 0.25;
+    z.spectateFrom = { x: 1, y: 2 };
+    z.hooks = { spectateEnd: () => {} };
+    z._respawnPlayer = () => {};
+    if (SampleGame.prototype.respawnSpectator.call(z) !== true) return 'reaparecer no volvió al cuerpo';
+    if (z.spectateZoom !== 1.55 || z.spectateBlend !== 0 || z.spectateFrom !== null) return `reaparecer no restauró el zoom normal: ${z.spectateZoom}, ${z.spectateBlend}`;
+    // Al entrar en modo espectador se parte del zoom normal, sin deslizamiento.
+    const dead = {
+      spectating: false, spectateTargets: [], spectateIndex: -1, spectateTargetId: 0,
+      spectateZoom: 0.9, cameraZoom: 1.55, spectateBlend: 0.3, spectateFrom: { x: 1, y: 2 },
+      playerId: 5, shake: 0, _hudDirty: false,
+      ecs: { alive: [0, 0, 0, 0, 0, 1], component: () => ({ state: {} }) },
+      hooks: {}, _subtitle: () => {},
+    };
+    SampleGame.prototype._enterSpectator.call(dead);
+    if (dead.spectateZoom !== 1.55 || dead.spectateBlend !== 0 || dead.spectateFrom !== null) return `entrar en modo espectador no puso el zoom normal: ${dead.spectateZoom}`;
     return true;
   });
 

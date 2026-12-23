@@ -18,6 +18,12 @@ import {
 const DIR_NAMES = ['down', 'left', 'right', 'up'];
 const ACTOR_KIND = { player: 0, colonist: 1, enemy: 2, elder: 3 };
 const ACTOR_STATE = { idle: 0, walk: 1, attack: 2, hurt: 3, sleep: 4, dead: 5 };
+// Modo espectador: medio segundo de deslizamiento de la cámara al cambiar de
+// objetivo y zoom para alejar o acercar la vista (vuelve al normal al morir).
+export const SPECTATE_BLEND_S = 0.5;
+export const SPECTATE_ZOOM_MIN = 0.8;
+export const SPECTATE_ZOOM_MAX = 2.6;
+export const SPECTATE_ZOOM_STEP = 1.18;
 const COLONIST_ROLES = ['Recolector', 'Leñador', 'Minero', 'Descanso'];
 const ROLE_NAMES = COLONIST_ROLES;
 const PRIORITY_NAMES = ['Baja', 'Normal', 'Alta'];
@@ -103,6 +109,11 @@ export class SampleGame {
     this.spectateTargets = [];
     this.spectateIndex = -1;
     this.spectateTargetId = 0;
+    // Cámara del espectador: deslizamiento al cambiar de objetivo y zoom
+    // propio (dentro de límites) que se restaura al reaparecer.
+    this.spectateZoom = this.cameraZoom;
+    this.spectateBlend = 0;
+    this.spectateFrom = null;
     // Mientras se aplica el mundo de la sala no se reenvían los cambios.
     this._applyingRoomWorld = false;
     this.colonistSerial = 0;
@@ -1285,6 +1296,9 @@ export class SampleGame {
     this.spectateTargets = [];
     this.spectateIndex = -1;
     this.spectateTargetId = 0;
+    this.spectateZoom = Number.isFinite(this.cameraZoom) ? this.cameraZoom : this.spectateZoom;
+    this.spectateBlend = 0;
+    this.spectateFrom = null;
     const actor = this.ecs.component('actor');
     if (this.ecs.alive[this.playerId]) actor.state[this.playerId] = ACTOR_STATE.dead;
     this.shake = Math.min(1.2, this.shake + 0.3);
@@ -1314,6 +1328,8 @@ export class SampleGame {
       if (idx < 0) idx = 0;
       this.spectateIndex = idx;
       this.spectateTargetId = out[idx].id;
+      // Si el objetivo cambió solo (p. ej. el observado salió), también desliza.
+      if (this.spectating && prevId && prevId !== this.spectateTargetId) this._beginSpectateBlend();
     }
     this._hudDirty = true;
     return out;
@@ -1324,7 +1340,8 @@ export class SampleGame {
     return this.spectateTargets[this.spectateIndex];
   }
 
-  // Cambia el objetivo que sigue la cámara (-1 anterior, +1 siguiente).
+  // Cambia el objetivo que sigue la cámara (-1 anterior, +1 siguiente). La
+  // cámara desliza desde el objetivo anterior hasta el nuevo en medio segundo.
   cycleSpectate(dir = 1) {
     const list = this.spectateTargets;
     if (!this.spectating || !list.length) return null;
@@ -1333,18 +1350,41 @@ export class SampleGame {
     let idx = this.spectateIndex < 0 ? 0 : (this.spectateIndex + step + n) % n;
     this.spectateIndex = idx;
     this.spectateTargetId = list[idx].id;
+    this._beginSpectateBlend();
     this._subtitle(`Observando a ${list[idx].name}.`, 1.5);
     this._hudDirty = true;
     return list[idx];
   }
 
-  // Vuelve al cuerpo: reaparece en el campamento y sale del modo espectador.
+  // Empieza el deslizamiento de medio segundo desde donde está la cámara.
+  _beginSpectateBlend() {
+    const cam = this.engine?.camera;
+    const ok = !!cam && Number.isFinite(cam.x) && Number.isFinite(cam.y);
+    this.spectateFrom = ok ? { x: cam.x, y: cam.y } : null;
+    this.spectateBlend = SPECTATE_BLEND_S;
+  }
+
+  // Botones del espectador: -1 aleja la vista (ve más de la sala) y +1 acerca.
+  zoomSpectate(dir = 1) {
+    const cur = Number.isFinite(this.spectateZoom) ? this.spectateZoom : (this.cameraZoom || 1);
+    const step = dir < 0 ? 1 / SPECTATE_ZOOM_STEP : SPECTATE_ZOOM_STEP;
+    const next = Math.max(SPECTATE_ZOOM_MIN, Math.min(SPECTATE_ZOOM_MAX, cur * step));
+    this.spectateZoom = Math.round(next * 1000) / 1000;
+    this._hudDirty = true;
+    return this.spectateZoom;
+  }
+
+  // Vuelve al cuerpo: reaparece en el campamento, sale del modo espectador y
+  // restaura el zoom normal de la cámara.
   respawnSpectator() {
     if (!this.spectating) return false;
     this.spectating = false;
     this.spectateTargets = [];
     this.spectateIndex = -1;
     this.spectateTargetId = 0;
+    if (Number.isFinite(this.cameraZoom)) this.spectateZoom = this.cameraZoom;
+    this.spectateBlend = 0;
+    this.spectateFrom = null;
     this._respawnPlayer();
     if (this.hooks.spectateEnd) {
       try { this.hooks.spectateEnd(); } catch (err) { /* ignorar */ }
@@ -2058,6 +2098,9 @@ export class SampleGame {
       spectateTarget: (this.spectateTarget() || {}).name || '',
       spectateTargetId: this.spectateTargetId,
       spectateCount: this.spectateTargets.length,
+      spectateZoom: Number.isFinite(this.spectateZoom) ? this.spectateZoom : this.cameraZoom,
+      spectateZoomMin: SPECTATE_ZOOM_MIN,
+      spectateZoomMax: SPECTATE_ZOOM_MAX,
       paused: this.engine?.paused || false,
       quests: this.getQuestsForHud(),
       colonists: this.getColonistsInfo(),
@@ -2285,6 +2328,40 @@ export class SampleGame {
     return { ...this.telemetry, counters: { ...this.telemetry.counters } };
   }
 
+  // Un paso de la cámara normal: sigue al jugador con suavizado exponencial
+  // y usa el zoom normal.
+  _followCamera(cam, dt, x, y) {
+    const follow = 1 - Math.exp(-dt * 8);
+    cam.x += (x - cam.x) * follow;
+    cam.y += (y - cam.y) * follow;
+    cam.zoom = this.cameraZoom;
+  }
+
+  // Un paso de la cámara del espectador: si cambió el objetivo, desliza desde
+  // la posición anterior hasta el nuevo en medio segundo (curva suave); si no,
+  // sigue al jugador observado. El zoom es el del espectador, con sus límites.
+  _spectateCameraStep(cam, dt, x, y) {
+    const zoom = Number.isFinite(this.spectateZoom) ? this.spectateZoom : this.cameraZoom;
+    const blend = Number.isFinite(this.spectateBlend) ? this.spectateBlend : 0;
+    if (blend > 0) {
+      const from = this.spectateFrom || {};
+      const fx = Number.isFinite(from.x) ? from.x : cam.x;
+      const fy = Number.isFinite(from.y) ? from.y : cam.y;
+      const t = Math.max(0, Math.min(SPECTATE_BLEND_S, SPECTATE_BLEND_S - blend + dt));
+      const u = t / SPECTATE_BLEND_S;
+      const k = u * u * (3 - 2 * u);
+      cam.x = fx + (x - fx) * k;
+      cam.y = fy + (y - fy) * k;
+      this.spectateBlend = Math.max(0, blend - dt);
+      if (this.spectateBlend === 0) this.spectateFrom = null;
+    } else {
+      const follow = 1 - Math.exp(-dt * 8);
+      cam.x += (x - cam.x) * follow;
+      cam.y += (y - cam.y) * follow;
+    }
+    cam.zoom = Number.isFinite(zoom) ? zoom : this.cameraZoom;
+  }
+
   // ---------- presentación (frame) ----------
   frame(engine, dt, alpha) {
     if (!this.ready) return;
@@ -2292,7 +2369,8 @@ export class SampleGame {
     const cam = engine.camera;
     const t = this.ecs.component('transform');
     let pt = t.x[this.playerId] / FP, py = t.y[this.playerId] / FP;
-    // En modo espectador la cámara sigue al jugador observado de la sala.
+    // En modo espectador la cámara sigue al jugador observado de la sala,
+    // deslizando al cambiar de objetivo y con su zoom propio.
     if (this.spectating) {
       const target = this.spectateTarget();
       let pos = null;
@@ -2300,11 +2378,10 @@ export class SampleGame {
         try { pos = this.hooks.spectatePos(target.id); } catch (err) { pos = null; }
       }
       if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) { pt = pos.x; py = pos.y; }
+      this._spectateCameraStep(cam, dt, pt, py);
+    } else {
+      this._followCamera(cam, dt, pt, py);
     }
-    const follow = 1 - Math.exp(-dt * 8);
-    cam.x += (pt - cam.x) * follow;
-    cam.y += (py - cam.y) * follow;
-    cam.zoom = this.cameraZoom;
     this.shake *= Math.exp(-dt * 5.5);
     if (this.shake < 0.002) this.shake = 0;
     cam.shakeX = Math.sin(engine.simTime * 74) * this.shake * 9;

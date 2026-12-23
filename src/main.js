@@ -560,6 +560,13 @@ function syncSpectateUi(state) {
   const next = $('spectateNext');
   if (prev) prev.disabled = count < 2;
   if (next) next.disabled = count < 2;
+  // Zoom del espectador: valor visible y botones desactivados en sus límites.
+  const zoom = Number.isFinite(state.spectateZoom) ? state.spectateZoom : 0;
+  const zoomText = $('spectateZoom');
+  if (zoomText) zoomText.textContent = zoom > 0 ? `Zoom ${zoom.toFixed(2)}×` : '';
+  const zoomOut = $('spectateZoomOut'), zoomIn = $('spectateZoomIn');
+  if (zoomOut) zoomOut.disabled = zoom > 0 && zoom <= (Number(state.spectateZoomMin) || 0);
+  if (zoomIn) zoomIn.disabled = zoom > 0 && zoom >= (Number(state.spectateZoomMax) || 0);
 }
 
 function drawItemCanvas(canvasEl, itemId, size = 32) {
@@ -1359,6 +1366,14 @@ function bindUi() {
     audio.ui('click');
     updateHud(game.getHudState());
   });
+  const zoomSpectate = (dir) => {
+    if (!game || !game.spectating) return;
+    game.zoomSpectate(dir);
+    audio.ui('click');
+    updateHud(game.getHudState());
+  };
+  $('spectateZoomOut')?.addEventListener('click', () => zoomSpectate(-1));
+  $('spectateZoomIn')?.addEventListener('click', () => zoomSpectate(1));
   $('btnSettings')?.addEventListener('click', () => { openSettings(); });
   $('btnMultiplayer')?.addEventListener('click', () => { toggleMultiplayer(); });
   $('btnChat')?.addEventListener('click', () => { toggleChat(); });
