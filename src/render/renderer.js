@@ -870,8 +870,8 @@ export class Renderer {
     if (this.quadCount === 0) return;
     const gl = this.gl;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.vbo);
-    const used = this.vertices.subarray(0, this.quadCount * 4 * STRIDE);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, used);
+    // WebGL2: sube sólo los vértices usados sin crear un subarray por cuadro.
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.vertices, 0, this.quadCount * 4 * STRIDE);
     gl.bindVertexArray(this.vao);
     gl.useProgram(this.worldProgram);
     const loc = this.worldLoc;
