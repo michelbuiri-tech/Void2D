@@ -6,7 +6,7 @@ import {
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
   RECONNECT_BASE_MS, RECONNECT_MAX_MS,
   INTEREST_RADIUS, VOICE_CHUNK_MS, VOICE_SAMPLE_RATE, VOICE_ACTIVITY_MS, VOICE_MAX_BASE64,
-  cleanVoiceData,
+  cleanVoiceData, NET_SIM_MAX_LAG_MS, NET_SIM_MAX_LOSS, parseNetLag, parseNetLoss,
 } from './protocol.js';
 import { reconcileJointSnapshot } from './map-sync.js';
 import { normalizeRoomWorld } from './room-world.js';
@@ -43,15 +43,84 @@ export function decodeVoiceChunk(base64) {
   }
   return out;
 }
+
+// Comandos de consola para probar la red: netlag retrasa los mensajes del
+// WebSocket, netloss descarta un porcentaje y netclear quita los dos.
+export function runNetSimCommand(client, command, argument = '') {
+  const cmd = String(command || '').toLowerCase();
+  if (cmd !== 'netlag' && cmd !== 'netloss' && cmd !== 'netclear') {
+    return { handled: false, ok: false, text: '' };
+  }
+  if (!client || typeof client.setSimLag !== 'function') {
+    return { handled: true, ok: false, text: 'No hay cliente multijugador: abre el panel Multijugador.' };
+  }
+  if (cmd === 'netlag') {
+    const ms = parseNetLag(argument);
+    if (ms === null) return { handled: true, ok: false, text: 'Uso: netlag <ms> | netlag off' };
+    client.setSimLag(ms);
+    return { handled: true, ok: true, text: ms > 0 ? `Latencia simulada: ${ms} ms.` : 'Latencia simulada quitada.' };
+  }
+  if (cmd === 'netloss') {
+    const pct = parseNetLoss(argument);
+    if (pct === null) return { handled: true, ok: false, text: 'Uso: netloss <porcentaje 1..100> | netloss off' };
+    client.setSimLoss(pct);
+    return { handled: true, ok: true, text: pct > 0 ? `Pérdida simulada: ${pct} %.` : 'Pérdida simulada quitada.' };
+  }
+  client.clearNetSim();
+  return { handled: true, ok: true, text: 'Latencia y pérdida simuladas quitadas.' };
+}
+
 const DIR_NAMES = ['down', 'left', 'right', 'up'];
 // Jugadores remotos: búfer de snapshots, retraso de ~100 ms e interpolación a
 // 60 FPS; la dirección va por el camino corto y un salto grande se corrige en
-// seco (sin interpolar el error).
+// seco (sin interpolar el error). Si el snapshot siguiente falta (retrasado o
+// perdido), la posición se extrapola hasta REMOTE_EXTRAP_MS con la velocidad
+// del último tramo conocido.
 const REMOTE_INTERP_MS = 100;
 const REMOTE_SNAP_TILES = 2;
 const REMOTE_BUFFER = 6;
+export const REMOTE_EXTRAP_MS = 150;
 const DIR_TURNS = [TURNS / 4, TURNS / 2, 0, (TURNS * 3) / 4];
 const TURN_DIRS = [2, 0, 1, 3];
+
+// Muestrea el búfer de snapshots de un jugador remoto en el instante de
+// render (ya sin el retraso): interpola entre los dos snapshots que lo rodean
+// y, si el siguiente todavía no llegó, extrapola la posición con la velocidad
+// del último tramo hasta maxExtrapMs; pasado el tope se queda quieta. Sin dos
+// snapshots no hay velocidad que aplicar y se queda en el último.
+function sampleRemote(buf, renderTime, maxExtrapMs = REMOTE_EXTRAP_MS) {
+  let a = buf[0];
+  let b = null;
+  if (renderTime > a.t) {
+    for (let i = 1; i < buf.length; i++) {
+      if (buf[i].t >= renderTime) { b = buf[i]; break; }
+      a = buf[i];
+    }
+  }
+  if (b && b !== a && b.t > a.t) {
+    const f = Math.max(0, Math.min(1, (renderTime - a.t) / (b.t - a.t)));
+    const sample = {
+      x: a.x + (b.x - a.x) * f,
+      y: a.y + (b.y - a.y) * f,
+    };
+    // La dirección se interpola por el camino corto.
+    if (Number.isFinite(a.turn) && Number.isFinite(b.turn)) sample.turn = lerpTurn(a.turn, b.turn, f);
+    return sample;
+  }
+  const last = b || a;
+  const sample = { x: last.x, y: last.y };
+  if (Number.isFinite(last.turn)) sample.turn = last.turn;
+  if (renderTime > last.t && buf.length >= 2) {
+    const prev = buf[buf.length - 2];
+    const dt = last.t - prev.t;
+    const elapsed = Math.min(renderTime - last.t, Math.max(0, maxExtrapMs));
+    if (dt > 0 && elapsed > 0) {
+      sample.x = last.x + ((last.x - prev.x) / dt) * elapsed;
+      sample.y = last.y + ((last.y - prev.y) / dt) * elapsed;
+    }
+  }
+  return sample;
+}
 
 // Identificador de sesión del cliente: el servidor lo usa para liberar la
 // plaza vieja cuando la misma sesión vuelve tras una caída de red.
@@ -86,6 +155,7 @@ export class NetClient {
     this.onWatch = options.onWatch || (() => {});
     this.onWorld = options.onWorld || (() => {});
     this.onSaved = options.onSaved || (() => {});
+    this.onNetSim = options.onNetSim || (() => {});
     this.ws = null;
     this.url = '';
     this.name = 'Explorador';
@@ -116,6 +186,7 @@ export class NetClient {
     this.everOpened = false;
     this.intentionalClose = false;
     this.interp = new Map();
+    this.roomInterp = new Map();
     this.voiceMuted = new Set();
     this.voiceSpeaking = new Map();
     this.voiceAvailable = null;
@@ -129,6 +200,13 @@ export class NetClient {
     this.playCtx = null;
     this.spectating = false;
     this.watch = [];
+    // Red simulada desde la consola (netlag y netloss): latencia en ms,
+    // pérdida en %, contadores de descarte y mensajes retrasados en espera.
+    this.simLagMs = 0;
+    this.simLoss = 0;
+    this.simOutAcc = 0;
+    this.simInAcc = 0;
+    this.simPending = [];
   }
 
   // Abre el WebSocket y pide la lista de salas; para entrar o crear una sala
@@ -161,7 +239,7 @@ export class NetClient {
       if (this.ws !== ws) return;
       let msg;
       try { msg = JSON.parse(String(ev.data)); } catch (err) { return; }
-      this._onMessage(msg);
+      this._receiveMessage(ws, msg);
     });
     ws.addEventListener('error', () => {
       if (this.ws !== ws) return;
@@ -203,6 +281,7 @@ export class NetClient {
     clearInterval(this.timer);
     this.timer = null;
     this.id = 0;
+    this._clearSimPending();
     this._clearRemote();
     if (!this.everOpened || this.intentionalClose || !this.url) {
       this.room = null;
@@ -267,6 +346,7 @@ export class NetClient {
     this.rejoin = null;
     this.world = null;
     this.roomSavedAt = 0;
+    this._clearSimPending();
     this._clearRemote();
     this.onStatus('Reconexión cancelada.', 'warn');
     this.onRoom(null);
@@ -295,6 +375,7 @@ export class NetClient {
     this.rooms = [];
     this.world = null;
     this.roomSavedAt = 0;
+    this._clearSimPending();
     this._clearRemote();
     this.onStatus('Sin conexión', 'warn');
     this.onReconnect(false);
@@ -693,9 +774,112 @@ export class NetClient {
     return out;
   }
 
+  // ---------- red simulada (consola: netlag, netloss, netclear) ----------
+  netSimState() {
+    return { lagMs: this.simLagMs, loss: this.simLoss, active: this.simLagMs > 0 || this.simLoss > 0 };
+  }
+
+  // netlag: retrasa los mensajes del WebSocket (ida y vuelta) los milisegundos
+  // indicados; 0 los quita y entrega ya los que estaban en espera.
+  setSimLag(ms) {
+    const n = Number(ms);
+    this.simLagMs = Number.isFinite(n) ? Math.max(0, Math.min(NET_SIM_MAX_LAG_MS, Math.round(n))) : 0;
+    if (!(this.simLagMs > 0)) this._flushSimPending();
+    this.onNetSim(this.netSimState());
+    return this.simLagMs;
+  }
+
+  // netloss: descarta ese porcentaje de mensajes del WebSocket en cada
+  // sentido; 0 lo quita.
+  setSimLoss(percent) {
+    const n = Number(percent);
+    this.simLoss = Number.isFinite(n) ? Math.max(0, Math.min(NET_SIM_MAX_LOSS, Math.round(n))) : 0;
+    this.simOutAcc = 0;
+    this.simInAcc = 0;
+    this.onNetSim(this.netSimState());
+    return this.simLoss;
+  }
+
+  // netclear: quita la latencia y la pérdida simuladas y entrega lo pendiente.
+  clearNetSim() {
+    this.simLagMs = 0;
+    this.simLoss = 0;
+    this.simOutAcc = 0;
+    this.simInAcc = 0;
+    this._flushSimPending();
+    const state = this.netSimState();
+    this.onNetSim(state);
+    return state;
+  }
+
+  // Descarte por porcentaje: cada 100/loss mensajes se va uno, con contadores
+  // separados para lo que sale y lo que entra.
+  _simDrop(direction) {
+    if (!(this.simLoss > 0)) return false;
+    if (direction === 'in') {
+      this.simInAcc += this.simLoss;
+      if (this.simInAcc >= 100) { this.simInAcc -= 100; return true; }
+      return false;
+    }
+    this.simOutAcc += this.simLoss;
+    if (this.simOutAcc >= 100) { this.simOutAcc -= 100; return true; }
+    return false;
+  }
+
+  _simLater(fn) {
+    const ms = this.simLagMs;
+    if (!(ms > 0)) { fn(); return; }
+    const entry = { timer: 0, fn };
+    entry.timer = setTimeout(() => {
+      const i = this.simPending.indexOf(entry);
+      if (i < 0) return;
+      this.simPending.splice(i, 1);
+      fn();
+    }, ms);
+    this.simPending.push(entry);
+  }
+
+  _flushSimPending() {
+    if (!this.simPending.length) return;
+    const pending = this.simPending;
+    this.simPending = [];
+    for (const entry of pending) {
+      clearTimeout(entry.timer);
+      entry.fn();
+    }
+  }
+
+  _clearSimPending() {
+    for (const entry of this.simPending) clearTimeout(entry.timer);
+    this.simPending = [];
+  }
+
   _send(obj) {
     if (!this.ws || this.ws.readyState !== 1) return;
+    if (this._simDrop('out')) return;
+    if (this.simLagMs > 0) {
+      const ws = this.ws;
+      this._simLater(() => {
+        if (this.ws !== ws || !ws || ws.readyState !== 1) return;
+        try { ws.send(JSON.stringify(obj)); } catch (err) { /* se pierde un mensaje */ }
+      });
+      return;
+    }
     try { this.ws.send(JSON.stringify(obj)); } catch (err) { /* se pierde un mensaje */ }
+  }
+
+  // Entrega un mensaje recibido del WebSocket con la pérdida y la latencia
+  // simuladas si están activas; si el socket cambia, el mensaje viejo se cae.
+  _receiveMessage(ws, msg) {
+    if (this._simDrop('in')) return;
+    if (this.simLagMs > 0) {
+      this._simLater(() => {
+        if (this.ws !== ws) return;
+        this._onMessage(msg);
+      });
+      return;
+    }
+    this._onMessage(msg);
   }
 
   _sendInput() {
@@ -882,6 +1066,21 @@ export class NetClient {
     for (const id of [...this.interp.keys()]) {
       if (!seen.has(id)) this.interp.delete(id);
     }
+    // Jugadores de la sala para el minimapa: incluye a los que quedan fuera del
+    // interés espacial; su posición se interpola entre snapshots.
+    if (Array.isArray(msg.roomPlayers)) {
+      const seenRoom = new Set();
+      for (const p of msg.roomPlayers) {
+        if (!p || typeof p !== 'object') continue;
+        const id = Number(p.id) || 0;
+        if (!id) continue;
+        seenRoom.add(id);
+        this._bufferRoomPlayer(p, now);
+      }
+      for (const id of [...this.roomInterp.keys()]) {
+        if (!seenRoom.has(id)) this.roomInterp.delete(id);
+      }
+    }
     const list = [];
     for (const id of seen) {
       const rec = this.interp.get(id);
@@ -922,6 +1121,31 @@ export class NetClient {
     if (rec.buffer.length > REMOTE_BUFFER) rec.buffer.shift();
   }
 
+  // Búfer de posición de cada jugador de la sala para el minimapa; recibe a
+  // todos (también a los que quedan fuera del interés espacial). Si el salto
+  // respecto a lo dibujado es grande, se corrige en seco.
+  _bufferRoomPlayer(p, now = performance.now()) {
+    if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) return;
+    const id = Number(p.id) || 0;
+    if (!id) return;
+    const name = String(p.name || `Jugador ${id}`).slice(0, 16);
+    let rec = this.roomInterp.get(id);
+    if (!rec) {
+      rec = { id, name, x: p.x, y: p.y, buffer: [] };
+      this.roomInterp.set(id, rec);
+    }
+    rec.name = name;
+    if (Math.hypot(p.x - rec.x, p.y - rec.y) > REMOTE_SNAP_TILES) {
+      rec.buffer.length = 0;
+      rec.x = p.x;
+      rec.y = p.y;
+      rec.buffer.push({ t: now, x: p.x, y: p.y });
+      return;
+    }
+    rec.buffer.push({ t: now, x: p.x, y: p.y });
+    if (rec.buffer.length > REMOTE_BUFFER) rec.buffer.shift();
+  }
+
   _ensureRemoteEntity(rec) {
     const game = this.game;
     if (!game || !game.engine) return 0;
@@ -936,40 +1160,41 @@ export class NetClient {
   }
 
   // Dibuja cada jugador remoto en el instante actual menos el retraso (~100 ms),
-  // interpolando entre los dos snapshots que lo rodean.
+  // interpolando entre los dos snapshots que lo rodean y extrapolando hasta
+  // REMOTE_EXTRAP_MS con la velocidad del último tramo si falta el siguiente.
   interpolateRemotes(now = performance.now(), delay = REMOTE_INTERP_MS) {
     const renderTime = now - delay;
     const views = [];
     for (const rec of this.interp.values()) {
       const buf = rec.buffer;
       if (!buf.length) continue;
-      let a = buf[0];
-      let b = null;
-      if (renderTime > a.t) {
-        for (let i = 1; i < buf.length; i++) {
-          if (buf[i].t >= renderTime) { b = buf[i]; break; }
-          a = buf[i];
-        }
-      }
-      let x, y, turn;
-      if (!b || b === a || b.t <= a.t) {
-        const s = b || a;
-        x = s.x;
-        y = s.y;
-        turn = s.turn;
-      } else {
-        const f = Math.max(0, Math.min(1, (renderTime - a.t) / (b.t - a.t)));
-        x = a.x + (b.x - a.x) * f;
-        y = a.y + (b.y - a.y) * f;
-        // La dirección se interpola por el camino corto.
-        turn = lerpTurn(a.turn, b.turn, f);
-      }
-      rec.x = x;
-      rec.y = y;
+      const s = sampleRemote(buf, renderTime);
+      const turn = Number.isFinite(s.turn) ? s.turn : rec.turn;
+      rec.x = s.x;
+      rec.y = s.y;
       rec.turn = turn;
       rec.dir = TURN_DIRS[Math.round(normTurn(turn) / (TURNS / 4)) % 4];
       while (buf.length > 2 && buf[1].t <= renderTime) buf.shift();
-      views.push({ id: rec.id, name: rec.name, x, y, dir: rec.dir, turn });
+      views.push({ id: rec.id, name: rec.name, x: s.x, y: s.y, dir: rec.dir, turn });
+    }
+    return views;
+  }
+
+  // Posiciones interpoladas (o extrapoladas si falta el snapshot siguiente) de
+  // todos los jugadores de la sala para el minimapa: mismo retraso (~100 ms) y
+  // suavizado que los sprites remotos, para que los puntos no salten entre
+  // snapshots.
+  interpolateRoomPlayers(now = performance.now(), delay = REMOTE_INTERP_MS) {
+    const renderTime = now - delay;
+    const views = [];
+    for (const rec of this.roomInterp.values()) {
+      const buf = rec.buffer;
+      if (!buf.length) continue;
+      const s = sampleRemote(buf, renderTime);
+      rec.x = s.x;
+      rec.y = s.y;
+      while (buf.length > 2 && buf[1].t <= renderTime) buf.shift();
+      views.push({ id: rec.id, name: rec.name, x: s.x, y: s.y });
     }
     return views;
   }
@@ -1003,6 +1228,7 @@ export class NetClient {
     }
     this.remote.clear();
     this.interp.clear();
+    this.roomInterp.clear();
     this.bubbles.clear();
     this.voiceSpeaking.clear();
     this.voiceMuted.clear();

@@ -23,18 +23,24 @@ import { SampleGame } from '../game/sample.js';
 import { QuestManager } from '../core/quests.js';
 import { HomeHub } from '../ui/home-hub.js';
 import { FP, normTurn } from '../core/fixed.js';
-import { PROTOCOL_VERSION, NetClient, voiceGainFor, encodeVoiceChunk, decodeVoiceChunk } from '../net/client.js';
+import { PROTOCOL_VERSION, NetClient, voiceGainFor, encodeVoiceChunk, decodeVoiceChunk, runNetSimCommand, REMOTE_EXTRAP_MS } from '../net/client.js';
 import {
   CHAT_MAX_LENGTH, CHAT_HISTORY, CHAT_BUBBLE_MS, cleanChatText,
   ROOM_DEFAULT_MAX, ROOM_MAX_PLAYERS, cleanRoomName, cleanRoomPassword, cleanMaxPlayers,
   RECONNECT_BASE_MS, RECONNECT_MAX_MS,
   INTEREST_RADIUS, VOICE_CHUNK_MS, VOICE_SAMPLE_RATE, VOICE_ACTIVITY_MS, VOICE_MAX_BASE64, cleanVoiceData,
+  NET_SIM_MAX_LAG_MS, NET_SIM_MAX_LOSS, parseNetLag, parseNetLoss, netSimText,
 } from '../net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
 import {
   ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_AUTOSAVE_MS,
   normalizeRoomWorld, roomWorldKey,
 } from '../net/room-world.js';
+import {
+  drawMinimapPlayers, minimapMarker, minimapPoint, minimapPlayerColor,
+  MINIMAP_MARKER_COLORS,
+} from '../ui/minimap.js';
+import { Editor } from '../editor/editor.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -1459,7 +1465,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: colliders y joints del mapa se sincronizan con el servidor', () => {
-    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     const camp = (id, tx, ty) => ({ type: 'building', id, kind: 'campfire', tx, ty });
     const door = (id, tx, ty) => ({ type: 'building', id, kind: 'door', tx, ty });
     const defs = {
@@ -1550,14 +1556,14 @@ export function runTests(engine = null, game = null) {
     const sent = [];
     nc._send = (obj) => { sent.push(obj); };
     nc.connected = true;
-    nc._onMessage({ t: 'welcome', v: 7, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
+    nc._onMessage({ t: 'welcome', v: 8, id: 2, seed: 1337, timeOfDay: 0.3, weather: 'clear', mapPhysics: defs });
     if (!netApply.length || !netApply[0].remote || !netApply[0].applying) return 'la bienvenida no aplicó el mapa como remoto';
     if (netApply[0].echo !== false) return 'aplicar el mapa del servidor devolvió un eco al servidor';
     if (!nc.physics || nc.physics.colliders.length !== 2 || nc.physics.joints.length !== 3) return 'el cliente no guardó las definiciones recibidas';
     if (!nc.sendMapPhysics(defs) || sent.length !== 1) return 'el cliente no envió los cambios locales del mapa';
     if (sent[0].t !== 'physics' || sent[0].v !== PROTOCOL_VERSION) return `mensaje de física inesperado: ${sent[0].t} v${sent[0].v}`;
     const hot = { ...defs, colliders: defs.colliders.slice(0, 1) };
-    nc._onMessage({ t: 'physics', v: 7, definitions: hot });
+    nc._onMessage({ t: 'physics', v: 8, definitions: hot });
     if (netGame.mapPhysics.colliders.length !== 1) return `el cambio en caliente no se aplicó: ${netGame.mapPhysics.colliders.length}`;
     if (netApply.length !== 2) return `la física se aplicó ${netApply.length} veces en lugar de 2`;
 
@@ -1620,7 +1626,7 @@ export function runTests(engine = null, game = null) {
     nc.id = 2;
     const t0 = Date.now();
     // Mensaje de otro jugador: queda en el historial y muestra su burbuja.
-    nc._onMessage({ t: 'chat', v: 7, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
+    nc._onMessage({ t: 'chat', v: 8, id: 5, name: 'Ana', text: '¡Hola a todos!', time: t0 });
     if (received.length !== 1 || received[0].own || received[0].name !== 'Ana' || received[0].text !== '¡Hola a todos!' || received[0].time !== t0) return 'el chat no recibió el mensaje del servidor';
     if (nc.chatLog.length !== 1) return 'el mensaje recibido no quedó en el historial';
     if (!nc.bubbles.has(5)) return 'el mensaje del jugador remoto no creó su burbuja';
@@ -1631,17 +1637,17 @@ export function runTests(engine = null, game = null) {
     if (fading.length !== 1 || Math.abs(fading[0].alpha - 0.5) > 0.02) return `la burbuja no se desvanece al final: ${fading[0] ? fading[0].alpha : 'sin burbuja'}`;
     if (nc.getBubbles(until + 1).length !== 0 || nc.bubbles.size !== 0) return 'la burbuja no desaparece al cumplir su tiempo';
     // El eco del propio mensaje va al historial pero no crea burbuja propia.
-    nc._onMessage({ t: 'chat', v: 7, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
+    nc._onMessage({ t: 'chat', v: 8, id: 2, name: 'Yo', text: 'mío', time: t0 + 10 });
     if (!received[1] || !received[1].own) return 'el eco del propio mensaje no se marcó como propio';
     if (nc.bubbles.has(2)) return 'el propio mensaje creó una burbuja sobre el jugador local';
     // Un mensaje vacío o de protocolo viejo no ensucia el historial.
     const before = nc.chatLog.length;
-    nc._onMessage({ t: 'chat', v: 7, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
+    nc._onMessage({ t: 'chat', v: 8, id: 5, name: 'Ana', text: '   ', time: t0 + 20 });
     if (nc.chatLog.length !== before) return 'un mensaje vacío entró en el historial';
     nc._onMessage({ t: 'chat', v: 1, id: 5, name: 'Ana', text: 'viejo', time: t0 + 20 });
     if (nc.chatLog.length !== before) return 'un mensaje de protocolo viejo entró en el historial';
     // El historial se queda con los últimos mensajes y la burbuja con el último.
-    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 7, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
+    for (let i = 0; i < CHAT_HISTORY + 5; i++) nc._onMessage({ t: 'chat', v: 8, id: 5, name: 'Ana', text: `m${i}`, time: t0 + 30 + i });
     if (nc.chatLog.length !== CHAT_HISTORY) return `el historial no se limitó: ${nc.chatLog.length}`;
     if (nc.chatLog[nc.chatLog.length - 1].text !== `m${CHAT_HISTORY + 4}`) return 'el historial no conservó el último mensaje';
     const lastBub = nc.getBubbles(performance.now());
@@ -1655,7 +1661,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: salas con contraseña, jugadores máximos y mundos separados', () => {
-    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     if (ROOM_DEFAULT_MAX !== 4 || ROOM_MAX_PLAYERS !== 16) return 'límites de jugadores inesperados';
     // Limpieza compartida entre servidor y cliente.
     if (cleanRoomName('  Sala\nA  ') !== 'Sala A') return 'cleanRoomName no limpia el nombre';
@@ -1692,7 +1698,7 @@ export function runTests(engine = null, game = null) {
     nc.name = 'Ana';
     // Lista de salas del servidor.
     if (!nc.requestRooms() || sent[0].t !== 'rooms' || sent[0].v !== PROTOCOL_VERSION) return 'el cliente no pidió la lista de salas';
-    nc._onMessage({ t: 'roomList', v: 7, rooms: [
+    nc._onMessage({ t: 'roomList', v: 8, rooms: [
       { id: 4, name: 'Sala A', players: 1, maxPlayers: 4, locked: true, password: 'secreto' },
       { id: 5, name: 'Sala B', players: 0, maxPlayers: 8, locked: false },
     ] });
@@ -1715,7 +1721,7 @@ export function runTests(engine = null, game = null) {
     // Bienvenida con la sala y su mundo: tiempo, clima y definiciones activas.
     const before = roomChanges.length;
     nc._onMessage({
-      t: 'welcome', v: 7, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain',
+      t: 'welcome', v: 8, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain',
       room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 },
       mapPhysics: { colliders: [], joints: [] },
     });
@@ -1734,13 +1740,13 @@ export function runTests(engine = null, game = null) {
     // Un error del servidor (contraseña incorrecta) llega al estado.
     let lastStatus = null;
     nc.onStatus = (text, kind) => { lastStatus = { text, kind }; };
-    nc._onMessage({ t: 'error', v: 7, code: 'room-password', message: 'Contraseña incorrecta para la sala «Sala A».' });
+    nc._onMessage({ t: 'error', v: 8, code: 'room-password', message: 'Contraseña incorrecta para la sala «Sala A».' });
     if (!lastStatus || lastStatus.kind !== 'err' || !lastStatus.text.includes('Contraseña incorrecta')) return 'el error de contraseña no llegó al cliente';
     return true;
   });
 
   test('multijugador: reconexión automática con espera creciente y sin duplicados', () => {
-    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     if (RECONNECT_BASE_MS !== 1000 || RECONNECT_MAX_MS < RECONNECT_BASE_MS) return 'constantes de reconexión inesperadas';
     // El panel Multijugador existe; el aviso y el botón de cancelar se crean al abrirlo.
     if (typeof document !== 'undefined') {
@@ -1815,10 +1821,10 @@ export function runTests(engine = null, game = null) {
       if (!nc.joinRoom(4, ' clave ')) return 'no se pudo entrar en la sala';
       const jr = f1.sent.find((m) => m.t === 'hello');
       if (!jr || jr.room !== 4 || jr.password !== 'clave' || !jr.session) return 'entrar en la sala no mandó sala, contraseña y sesión';
-      f1.message({ t: 'welcome', v: 7, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
+      f1.message({ t: 'welcome', v: 8, id: 7, seed: 1337, timeOfDay: 0.4, weather: 'rain', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
       if (!nc.room || nc.room.id !== 4) return 'la bienvenida no guardó la sala';
       if (!gameStub.lastRemote) return 'la bienvenida no aplicó el mapa como remoto';
-      f1.message({ t: 'snapshot', v: 7, tick: 1, timeOfDay: 0.4, weather: 'rain', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
+      f1.message({ t: 'snapshot', v: 8, tick: 1, timeOfDay: 0.4, weather: 'rain', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
       if (nc.remote.size !== 1 || !nc.lastPeers.length) return 'el snapshot no creó el jugador remoto';
       const remoteEnt = [...nc.remote.values()][0];
       if (!ecs.alive[remoteEnt]) return 'el jugador remoto no es una entidad viva';
@@ -1855,15 +1861,15 @@ export function runTests(engine = null, game = null) {
       const rejoin = f2.sent.find((m) => m.t === 'hello');
       if (!rejoin || rejoin.room !== 4 || rejoin.password !== 'clave' || rejoin.session !== nc.session || rejoin.name !== 'Ana') return 'la vuelta no repitió la entrada en la sala';
       if (!rejoin.mapPhysics || rejoin.mapPhysics.joints.length !== 1) return 'la vuelta no reenvió las definiciones locales';
-      f2.message({ t: 'welcome', v: 7, id: 11, seed: 1337, timeOfDay: 0.45, weather: 'cloudy', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
+      f2.message({ t: 'welcome', v: 8, id: 11, seed: 1337, timeOfDay: 0.45, weather: 'cloudy', room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: true, players: 2 }, mapPhysics: defs });
       if (nc.reconnecting || nc.reconnectAttempt !== 0 || nc.id !== 11 || !nc.room) return 'la bienvenida repetida no cerró la reconexión';
       if (gameStub.timeOfDay !== 0.45 || gameStub.weather.kind !== 'cloudy') return 'la bienvenida repetida no aplicó tiempo y clima';
       if (!gameStub.lastRemote) return 'la bienvenida repetida no aplicó el mapa como remoto';
       gameStub.mapPhysics.frame();
       if (gameStub.mapPhysics.bindings.size !== bindings0) return `los joints se duplicaron al volver: ${gameStub.mapPhysics.bindings.size}`;
       // Los snapshots vuelven y los jugadores remotos aparecen una sola vez.
-      f2.message({ t: 'snapshot', v: 7, tick: 10, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
-      f2.message({ t: 'snapshot', v: 7, tick: 11, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
+      f2.message({ t: 'snapshot', v: 8, tick: 10, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
+      f2.message({ t: 'snapshot', v: 8, tick: 11, timeOfDay: 0.45, weather: 'cloudy', players: [{ id: 9, name: 'Beto', x: 3, y: 3, dir: 0 }], joints: [] });
       if (nc.remote.size !== 1) return `los jugadores remotos se duplicaron: ${nc.remote.size}`;
       // Si la sala se cerró mientras tanto, se vuelve a crear con lo guardado.
       f2.drop();
@@ -1875,10 +1881,10 @@ export function runTests(engine = null, game = null) {
       f3.open();
       const h3 = f3.sent.find((m) => m.t === 'hello');
       if (!h3 || h3.room !== 4) return 'la segunda vuelta no pidió entrar en la sala';
-      f3.message({ t: 'error', v: 7, code: 'room-missing', message: 'La sala ya no existe.' });
+      f3.message({ t: 'error', v: 8, code: 'room-missing', message: 'La sala ya no existe.' });
       const cr = f3.sent.find((m) => m.t === 'createRoom');
       if (!cr || cr.roomName !== 'Sala A' || cr.password !== 'clave' || cr.maxPlayers !== 4 || !cr.session) return 'la sala cerrada no se volvió a crear con lo guardado';
-      f3.message({ t: 'welcome', v: 7, id: 12, seed: 1337, timeOfDay: 0.34, weather: 'clear', room: { id: 8, name: 'Sala A', maxPlayers: 4, locked: true, players: 1 }, mapPhysics: defs });
+      f3.message({ t: 'welcome', v: 8, id: 12, seed: 1337, timeOfDay: 0.34, weather: 'clear', room: { id: 8, name: 'Sala A', maxPlayers: 4, locked: true, players: 1 }, mapPhysics: defs });
       if (nc.reconnecting || !nc.room || nc.room.id !== 8) return 'la sala recreada no cerró la reconexión';
       // Si la sala está llena al volver, se deja la conexión abierta y se avisa.
       f3.drop();
@@ -1888,7 +1894,7 @@ export function runTests(engine = null, game = null) {
       nc._openSocket();
       const f4 = FakeWS.last;
       f4.open();
-      f4.message({ t: 'error', v: 7, code: 'room-full', message: 'La sala está llena.' });
+      f4.message({ t: 'error', v: 8, code: 'room-full', message: 'La sala está llena.' });
       if (nc.reconnecting || !nc.connected || nc.room) return 'la sala llena no dejó la conexión abierta en la lista';
       if (!f4.sent.some((m) => m.t === 'rooms')) return 'la sala llena no volvió a pedir la lista';
       if (!statuses.some((s) => s.kind === 'err' && s.text.includes('llena'))) return 'la sala llena no avisó del error';
@@ -1940,11 +1946,13 @@ export function runTests(engine = null, game = null) {
     const mid = A.nc.interpolateRemotes(1000 + 100 + 33);
     if (mid.length !== 1 || Math.abs(mid[0].x - 0.5) > 0.001 || Math.abs(mid[0].y - 0.5) > 0.001) return `la posición no se interpoló: ${mid[0] ? mid[0].x : 'sin vista'}`;
     if (mid[0].name !== 'Beto') return 'la vista interpolada perdió el nombre del jugador';
-    // Antes del primer snapshot se queda en el primero; después del último, en el último.
+    // Antes del primer snapshot se queda en el primero; después del último se
+    // extrapola con la velocidad del último tramo hasta 150 ms y luego se para.
     const first = A.nc.interpolateRemotes(500);
     if (Math.abs(first[0].x) > 0.001 || Math.abs(first[0].y) > 0.001) return 'antes del primer snapshot no se quedó en el primero';
     const last = A.nc.interpolateRemotes(2000);
-    if (Math.abs(last[0].x - 1) > 0.001 || Math.abs(last[0].y - 1) > 0.001) return 'después del último snapshot no se quedó en el último';
+    const held = 1 + REMOTE_EXTRAP_MS / 66;
+    if (Math.abs(last[0].x - held) > 0.001 || Math.abs(last[0].y - held) > 0.001) return `después del último snapshot no se quedó en el tope de extrapolación: ${last[0].x}, ${last[0].y}`;
     // Un paso de render a 60 FPS mueve el sprite y su frame a la pose interpolada.
     A.nc.updateRemotes(1000 + 100 + 33);
     const ent = A.nc.remote.get(2);
@@ -1986,8 +1994,350 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('multijugador: el minimapa muestra a los jugadores de la sala con su nombre', () => {
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
+    if (typeof document !== 'undefined') {
+      for (const id of ['minimap', 'playerLabels']) {
+        if (!document.getElementById(id)) return `falta el elemento #${id} del minimapa`;
+      }
+    }
+    // Proyección, color por jugador y marcador dentro o fuera del radio.
+    const point = minimapPoint(15, 10, { tx: 10, ty: 10 }, 132, 132, 3);
+    if (Math.abs(point.x - 81) > 1e-6 || Math.abs(point.y - 66) > 1e-6) return 'el minimapa no proyecta el punto del jugador';
+    if (minimapPlayerColor(3) !== minimapPlayerColor(3)) return 'el color del jugador no es estable';
+    if (minimapPlayerColor(2) === minimapPlayerColor(3)) return 'dos jugadores comparten color en el minimapa';
+    if (!MINIMAP_MARKER_COLORS.includes(minimapPlayerColor(7))) return 'el color del jugador no sale de la paleta';
+    const inside = minimapMarker(15, 10, { tx: 10, ty: 10 }, 132, 132, 3);
+    if (!inside.inside || Math.abs(inside.x - 81) > 1e-6 || Math.abs(inside.y - 66) > 1e-6) return 'el jugador dentro del radio no se marca en su punto';
+    const right = minimapMarker(40, 10, { tx: 10, ty: 10 }, 132, 132, 3);
+    if (right.inside) return 'un jugador fuera del radio no salió del radio';
+    if (Math.abs(right.x - 124) > 1e-6 || Math.abs(right.y - 66) > 1e-6 || Math.abs(right.angle) > 1e-6) return `la flecha del borde derecho no apunta al jugador: ${right.x}, ${right.y}, ${right.angle}`;
+    if (right.x < 0 || right.x > 132 || right.y < 0 || right.y > 132) return 'la flecha se sale del minimapa';
+    const corner = minimapMarker(-20, -20, { tx: 10, ty: 10 }, 132, 132, 3);
+    if (corner.inside || Math.abs(corner.x - 8) > 1e-6 || Math.abs(corner.y - 8) > 1e-6) return `la flecha diagonal no queda en el borde: ${corner.x}, ${corner.y}`;
+    if (Math.abs(corner.angle + Math.PI * 0.75) > 1e-6) return `la flecha diagonal no apunta al jugador: ${corner.angle}`;
+    // Dibujo: punto de color y nombre dentro; flecha y nombre fuera; sin el propio.
+    const ops = [];
+    const fakeCtx = {
+      fillStyle: '', strokeStyle: '', lineWidth: 0, font: '', textAlign: 'left', textBaseline: 'alphabetic',
+      save() { ops.push({ op: 'save' }); },
+      restore() { ops.push({ op: 'restore' }); },
+      beginPath() { ops.push({ op: 'begin' }); },
+      arc(x, y, r) { ops.push({ op: 'arc', x, y, r }); },
+      moveTo(x, y) { ops.push({ op: 'move', x, y }); },
+      lineTo(x, y) { ops.push({ op: 'line', x, y }); },
+      closePath() { ops.push({ op: 'close' }); },
+      fill() { ops.push({ op: 'fill', color: this.fillStyle }); },
+      stroke() { ops.push({ op: 'stroke' }); },
+      fillText(text, x, y) { ops.push({ op: 'text', text, x, y, color: this.fillStyle }); },
+      strokeText(text) { ops.push({ op: 'strokeText', text }); },
+      measureText(text) { return { width: String(text).length * 4.5 }; },
+    };
+    const peers = [
+      { id: 2, name: 'Beto', x: 15, y: 10 },
+      { id: 3, name: 'Carla', x: 40, y: 10 },
+      { id: 1, name: 'Yo', x: 10, y: 10 },
+    ];
+    const drawn = drawMinimapPlayers(fakeCtx, 132, 132, { tx: 10, ty: 10 }, 3, peers, { ownId: 1 });
+    if (drawn !== 2) return `el minimapa dibujó ${drawn} jugadores en lugar de 2`;
+    if (!ops.some((o) => o.op === 'arc' && Math.abs(o.x - 81) < 1e-6 && Math.abs(o.y - 66) < 1e-6)) return 'el jugador cercano no tiene su punto en el minimapa';
+    if (!ops.some((o) => o.op === 'fill' && o.color === minimapPlayerColor(2))) return 'el punto del jugador cercano no usa su color';
+    if (!ops.some((o) => o.op === 'text' && o.text === 'Beto' && o.color === minimapPlayerColor(2))) return 'el jugador cercano no muestra su nombre con su color';
+    if (!ops.some((o) => o.op === 'move' && Math.abs(o.x - 130) < 1e-6 && Math.abs(o.y - 66) < 1e-6)) return 'el jugador fuera del radio no tiene flecha en el borde';
+    if (!ops.some((o) => o.op === 'close') || !ops.some((o) => o.op === 'text' && o.text === 'Carla')) return 'la flecha del jugador lejano no se dibujó con su nombre';
+    if (!ops.some((o) => o.op === 'fill' && o.color === minimapPlayerColor(3))) return 'la flecha del jugador lejano no usa su color';
+    if (ops.some((o) => (o.op === 'text' && o.text === 'Yo'))) return 'el minimapa dibujó al propio jugador como remoto';
+    // Con nombres desactivados no se escribe ningún nombre.
+    const names = [];
+    const noNames = { ...fakeCtx, fillText(text) { names.push(text); } };
+    drawMinimapPlayers(noNames, 132, 132, { tx: 10, ty: 10 }, 3, [{ id: 2, name: 'Beto', x: 15, y: 10 }], { names: false });
+    if (names.length) return 'names:false siguió escribiendo nombres';
+    // El cliente recibe a todos los jugadores de la sala y los interpola como
+    // a los remotos, aunque queden fuera del interés espacial.
+    const mkStub = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', { frame: ['u16', 0] });
+      const gameStub = {
+        weather: { kind: 'clear', timer: 0 }, timeOfDay: 0.4, playerId: 0, ecs,
+        mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+        setMapPhysics() { return this.mapPhysics; },
+        engine: {
+          spawnSprite: (o) => ecs.create({ transform: { x: Math.round(o.x * FP), y: Math.round(o.y * FP), rot: 0 }, sprite: { frame: 0 } }),
+          atlas: { frameId: () => 1 },
+        },
+      };
+      const nc = new NetClient({ game: gameStub, engine: {} });
+      nc.id = 1;
+      return { nc, ecs };
+    };
+    const snapMsg = (bx, lx, tick) => ({
+      t: 'snapshot', v: 8, tick, timeOfDay: 0.4, weather: 'clear', joints: [],
+      players: [{ id: 2, name: 'Beto', x: bx, y: 0, dir: 0 }, { id: 1, name: 'Yo', x: 0, y: 0, dir: 0 }],
+      roomPlayers: [
+        { id: 2, name: 'Beto', x: bx, y: 0 },
+        { id: 3, name: 'Carla', x: lx, y: 0 },
+        { id: 1, name: 'Yo', x: 0, y: 0 },
+      ],
+    });
+    const C = mkStub();
+    C.nc._onSnapshot(snapMsg(0, 40, 1), 1000);
+    C.nc._onSnapshot(snapMsg(1, 40, 2), 1066);
+    const views = C.nc.interpolateRoomPlayers(1000 + 100 + 33);
+    const beto = views.find((p) => p.id === 2);
+    const carla = views.find((p) => p.id === 3);
+    if (!beto || !carla) return 'el cliente no guardó a todos los jugadores de la sala para el minimapa';
+    if (Math.abs(beto.x - 0.5) > 0.001 || Math.abs(beto.y) > 0.001) return `la posición interpolada del minimapa no es la mitad: ${beto.x}`;
+    if (Math.abs(carla.x - 40) > 0.001) return 'el jugador fuera del interés no llegó al minimapa';
+    if (beto.name !== 'Beto' || carla.name !== 'Carla') return 'el minimapa perdió los nombres de los jugadores';
+    // A 60 FPS los puntos se mueven entre snapshots, sin saltar.
+    const early = C.nc.interpolateRoomPlayers(1000 + 100 + 16).find((p) => p.id === 2);
+    const late = C.nc.interpolateRoomPlayers(1000 + 100 + 49).find((p) => p.id === 2);
+    if (!early || !late || !(early.x < late.x && Math.abs(late.x - early.x) > 0.1)) return `el punto del minimapa salta entre snapshots: ${early ? early.x : 'sin punto'} → ${late ? late.x : 'sin punto'}`;
+    // Un jugador que se va de la sala desaparece; al limpiar los remotos también.
+    C.nc._onSnapshot({ t: 'snapshot', v: 8, tick: 3, timeOfDay: 0.4, weather: 'clear', joints: [], players: [], roomPlayers: [{ id: 2, name: 'Beto', x: 1, y: 0 }] }, 1200);
+    if (C.nc.roomInterp.has(3)) return 'el jugador que salió de la sala siguió en el minimapa';
+    C.nc._clearRemote();
+    if (C.nc.roomInterp.size !== 0 || C.nc.interpolateRoomPlayers(2000).length !== 0) return 'limpiar los remotos no vació el minimapa';
+    return true;
+  });
+
+  test('multijugador: extrapolación breve cuando falta un snapshot', () => {
+    if (REMOTE_EXTRAP_MS !== 150) return `el tope de extrapolación debe ser 150 ms: ${REMOTE_EXTRAP_MS}`;
+    const ecs = new ECS(64);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    const gameStub = {
+      weather: { kind: 'clear', timer: 0 }, timeOfDay: 0.4, playerId: 0, ecs,
+      mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+      setMapPhysics() { return this.mapPhysics; },
+      engine: {
+        spawnSprite: (o) => ecs.create({ transform: { x: Math.round(o.x * FP), y: Math.round(o.y * FP), rot: 0 }, sprite: { frame: 0 } }),
+        atlas: { frameId: () => 1 },
+      },
+    };
+    const nc = new NetClient({ game: gameStub, engine: {} });
+    nc.id = 1;
+    const snap = (x, tick) => ({
+      t: 'snapshot', v: 8, tick, timeOfDay: 0.4, weather: 'clear', joints: [],
+      players: [{ id: 2, name: 'Beto', x, y: 0, dir: 2 }, { id: 1, name: 'Yo', x: 0, y: 0, dir: 0 }],
+      roomPlayers: [
+        { id: 2, name: 'Beto', x, y: 0 },
+        { id: 3, name: 'Carla', x: 40, y: 0 },
+        { id: 1, name: 'Yo', x: 0, y: 0 },
+      ],
+    });
+    // El instante de render es ahora menos el retraso de ~100 ms.
+    const at = (renderTime) => renderTime + 100;
+    const point = (views) => (views ? views.find((p) => p.id === 2) : null);
+    // Sin pérdida (snapshots cada 66 ms) la interpolación no cambia.
+    nc._onSnapshot(snap(0, 1), 1000);
+    nc._onSnapshot(snap(1, 2), 1066);
+    nc._onSnapshot(snap(2, 3), 1132);
+    const noLossMid = point(nc.interpolateRoomPlayers(at(1033)));
+    const noLossMid2 = point(nc.interpolateRoomPlayers(at(1099)));
+    if (!noLossMid || Math.abs(noLossMid.x - 0.5) > 0.001 || !noLossMid2 || Math.abs(noLossMid2.x - 1.5) > 0.001) return `sin pérdida la interpolación cambió: ${noLossMid ? noLossMid.x : 'sin punto'}, ${noLossMid2 ? noLossMid2.x : 'sin punto'}`;
+    const noLossSprite = nc.interpolateRemotes(at(1033)).find((p) => p.id === 2);
+    if (!noLossSprite || Math.abs(noLossSprite.x - 0.5) > 0.001 || noLossSprite.dir !== 2) return `sin pérdida el sprite cambió: ${noLossSprite ? noLossSprite.x : 'sin vista'}`;
+    // Con pérdida (no llegan snapshots después de 1132) el punto y el sprite
+    // siguen avanzando con la velocidad del último tramo (1 tile cada 66 ms).
+    const lostEarly = point(nc.interpolateRoomPlayers(at(1132 + 16)));
+    const lostMid = point(nc.interpolateRoomPlayers(at(1132 + 33)));
+    const lostLate = point(nc.interpolateRoomPlayers(at(1132 + 99)));
+    const expectedMid = 2 + 33 / 66, expectedLate = 2 + 99 / 66;
+    if (!lostEarly || !lostMid || !lostLate) return 'con pérdida el minimapa perdió al jugador';
+    if (!(lostMid.x > lostEarly.x && lostLate.x > lostMid.x)) return `con pérdida el punto del minimapa no avanza: ${lostEarly.x} → ${lostMid.x} → ${lostLate.x}`;
+    if (Math.abs(lostMid.x - expectedMid) > 0.001 || Math.abs(lostLate.x - expectedLate) > 0.001) return `con pérdida la extrapolación no usa la velocidad del último tramo: ${lostMid.x}, ${lostLate.x}`;
+    const lostSprite = nc.interpolateRemotes(at(1132 + 33)).find((p) => p.id === 2);
+    if (!lostSprite || Math.abs(lostSprite.x - expectedMid) > 0.001 || Math.abs(lostSprite.y) > 0.001 || lostSprite.dir !== 2) return `con pérdida el sprite no sigue moviéndose: ${lostSprite ? lostSprite.x : 'sin vista'}`;
+    // Pasado el tope de 150 ms se queda quieto, no sigue de largo.
+    const cap = point(nc.interpolateRoomPlayers(at(1132 + 150)));
+    const beyond = point(nc.interpolateRoomPlayers(at(1132 + 400)));
+    const capX = 2 + REMOTE_EXTRAP_MS / 66;
+    if (!cap || !beyond || Math.abs(cap.x - capX) > 0.001 || Math.abs(beyond.x - capX) > 0.001) return `la extrapolación no se detuvo a los 150 ms: ${cap ? cap.x : 'sin punto'}, ${beyond ? beyond.x : 'sin punto'}`;
+    // Al llegar el snapshot siguiente se corrige con el suavizado normal.
+    nc._onSnapshot(snap(3, 4), 1200);
+    const resumed = point(nc.interpolateRoomPlayers(at(1166)));
+    if (!resumed || Math.abs(resumed.x - 2.5) > 0.001) return `el snapshot siguiente no volvió a la interpolación normal: ${resumed ? resumed.x : 'sin punto'}`;
+    const resumedEarly = point(nc.interpolateRoomPlayers(at(1148)));
+    const resumedLate = point(nc.interpolateRoomPlayers(at(1184)));
+    if (!resumedEarly || !resumedLate || !(resumedEarly.x < resumedLate.x && resumedLate.x <= 3.001)) return `el suavizado normal no se reanudó: ${resumedEarly ? resumedEarly.x : 'sin punto'}, ${resumedLate ? resumedLate.x : 'sin punto'}`;
+    // Un salto grande corta la extrapolación: descarta el búfer viejo y se
+    // queda en la nueva pose sin aplicar la velocidad anterior.
+    nc._onSnapshot(snap(20, 5), 2000);
+    const afterJump = nc.roomInterp.get(2);
+    if (!afterJump || afterJump.buffer.length !== 1) return `el salto grande no cortó la extrapolación: ${afterJump ? afterJump.buffer.length : 'sin registro'}`;
+    const jumped = point(nc.interpolateRoomPlayers(at(2300)));
+    if (!jumped || Math.abs(jumped.x - 20) > 0.001) return `tras el salto grande se extrapoló con la velocidad vieja: ${jumped ? jumped.x : 'sin punto'}`;
+    const jumpedSprite = nc.interpolateRemotes(at(2300)).find((p) => p.id === 2);
+    if (!jumpedSprite || Math.abs(jumpedSprite.x - 20) > 0.001) return `el sprite tras el salto grande no se quedó en la nueva pose: ${jumpedSprite ? jumpedSprite.x : 'sin vista'}`;
+    // Con dos snapshots nuevos vuelve a interpolar normalmente.
+    nc._onSnapshot(snap(20.5, 6), 2066);
+    const afterJumpMid = point(nc.interpolateRoomPlayers(at(2033)));
+    if (!afterJumpMid || Math.abs(afterJumpMid.x - 20.25) > 0.001) return `tras el salto grande no volvió la interpolación: ${afterJumpMid ? afterJumpMid.x : 'sin punto'}`;
+    return true;
+  });
+
+  test('multijugador: latencia y pérdida simuladas desde la consola', () => {
+    // Valores de los comandos: número, off/0 para quitar, límites y valores inválidos.
+    if (parseNetLag('off') !== 0 || parseNetLag('0') !== 0 || parseNetLag('250') !== 250 || parseNetLag('250ms') !== 250) return 'parseNetLag no interpreta netlag';
+    if (parseNetLag('99999') !== NET_SIM_MAX_LAG_MS || parseNetLag('0.4') !== 1) return 'parseNetLag no limita la latencia';
+    if (parseNetLag('') !== null || parseNetLag('pronto') !== null) return 'parseNetLag aceptó un valor inválido';
+    if (parseNetLoss('off') !== 0 || parseNetLoss('0') !== 0 || parseNetLoss('25') !== 25 || parseNetLoss('25%') !== 25) return 'parseNetLoss no interpreta netloss';
+    if (parseNetLoss('150') !== NET_SIM_MAX_LOSS || parseNetLoss('0.4') !== 1) return 'parseNetLoss no limita la pérdida';
+    if (parseNetLoss('') !== null || parseNetLoss('mucho') !== null) return 'parseNetLoss aceptó un valor inválido';
+    // El panel muestra la latencia y la pérdida sólo mientras están activas.
+    if (netSimText(0, 0) !== '') return 'el panel mostraría red simulada sin valores activos';
+    if (netSimText(250, 0) !== 'Red simulada: 250 ms de latencia.') return `texto de latencia inesperado: ${netSimText(250, 0)}`;
+    if (netSimText(0, 20) !== 'Red simulada: 20 % de pérdida.') return `texto de pérdida inesperado: ${netSimText(0, 20)}`;
+    if (netSimText(250, 20) !== 'Red simulada: 250 ms de latencia · 20 % de pérdida.') return `texto de red simulada inesperado: ${netSimText(250, 20)}`;
+    // runNetSimCommand: netlag, netloss, netclear, usos incorrectos y otros comandos.
+    const calls = [];
+    const fakeNet = {
+      setSimLag(ms) { calls.push(['lag', ms]); return ms; },
+      setSimLoss(pct) { calls.push(['loss', pct]); return pct; },
+      clearNetSim() { calls.push(['clear']); },
+    };
+    const run = (cmd, a) => runNetSimCommand(fakeNet, cmd, a);
+    let r = run('netlag', '300');
+    if (!r.handled || !r.ok || calls[calls.length - 1].join(':') !== 'lag:300') return 'netlag no configuró la latencia';
+    r = run('netloss', '30%');
+    if (!r.handled || !r.ok || calls[calls.length - 1].join(':') !== 'loss:30') return 'netloss no configuró la pérdida';
+    r = run('netlag', 'off');
+    if (!r.ok || calls[calls.length - 1][1] !== 0) return 'netlag off no quitó la latencia';
+    r = run('netloss', '0');
+    if (!r.ok || calls[calls.length - 1][1] !== 0) return 'netloss 0 no quitó la pérdida';
+    r = run('netclear', '');
+    if (!r.ok || calls[calls.length - 1][0] !== 'clear') return 'netclear no quitó la red simulada';
+    r = run('netlag', '');
+    if (r.ok || !r.handled) return 'netlag sin valor debía avisar del uso';
+    r = run('netloss', 'mucho');
+    if (r.ok || !r.handled) return 'netloss inválido debía avisar del uso';
+    r = runNetSimCommand(null, 'netlag', '100');
+    if (r.ok || !r.handled || !r.text.includes('Multijugador')) return 'sin cliente debía avisar de abrir el panel';
+    r = runNetSimCommand(fakeNet, 'give', 'wood');
+    if (r.handled) return 'runNetSimCommand atrapó un comando que no es de red';
+    // La consola del editor ejecuta los tres comandos y avisa del uso.
+    const logs = [];
+    const consoleCalls = [];
+    const consoleNet = {
+      setSimLag(ms) { consoleCalls.push(`lag:${ms}`); return ms; },
+      setSimLoss(pct) { consoleCalls.push(`loss:${pct}`); return pct; },
+      clearNetSim() { consoleCalls.push('clear'); },
+    };
+    const fakeEditor = {
+      engine: {}, game: { _hudDirty: false }, mods: {},
+      consoleLog: [], getNet: () => consoleNet,
+      _log(text, type) { logs.push({ text, type }); },
+      _renderConsoleLog() {},
+    };
+    Editor.prototype.executeCommand.call(fakeEditor, 'netlag 400');
+    Editor.prototype.executeCommand.call(fakeEditor, 'netloss 15');
+    Editor.prototype.executeCommand.call(fakeEditor, 'netclear');
+    if (consoleCalls.join('|') !== 'lag:400|loss:15|clear') return `la consola no ejecutó los comandos de red simulada: ${consoleCalls.join('|')}`;
+    if (!logs.some((l) => l.type === 'ok' && l.text.includes('400 ms')) || !logs.some((l) => l.type === 'ok' && l.text.includes('15 %'))) return 'la consola no confirmó la red simulada';
+    Editor.prototype.executeCommand.call(fakeEditor, 'netlag');
+    if (logs[logs.length - 1].type !== 'err' || !logs[logs.length - 1].text.includes('netlag')) return 'la consola no avisó del uso de netlag';
+    // Cliente con WebSocket falso: netlag retrasa los mensajes en cada sentido.
+    class SimWS {
+      constructor(url) {
+        this.url = url;
+        this.listeners = {};
+        this.readyState = 0;
+        this.sent = [];
+        SimWS.last = this;
+      }
+      addEventListener(type, fn) { (this.listeners[type] || (this.listeners[type] = [])).push(fn); }
+      send(text) { this.sent.push(JSON.parse(text)); }
+      close() { this.closed = true; this.readyState = 3; }
+      fire(type, ev = {}) { for (const fn of (this.listeners[type] || []).slice()) fn(ev); }
+      open() { this.readyState = 1; this.fire('open'); }
+      message(obj) { this.fire('message', { data: JSON.stringify(obj) }); }
+      drop() { this.readyState = 3; this.fire('close'); }
+    }
+    const origWS = globalThis.WebSocket;
+    globalThis.WebSocket = SimWS;
+    try {
+      const simNotices = [];
+      const received = [];
+      const nc = new NetClient({
+        game: null, engine: {},
+        onNetSim: (s) => simNotices.push(s),
+        onRooms: (rooms) => received.push(rooms),
+      });
+      nc.connect('wss://probon.test/ws');
+      const f = SimWS.last;
+      f.open();
+      if (!nc.connected || !f.sent.some((m) => m.t === 'rooms')) return 'el cliente no conectó con el WebSocket falso';
+      const before = f.sent.length;
+      nc.setSimLag(300);
+      if (nc.simLagMs !== 300 || !nc.netSimState().active) return 'setSimLag no activó la latencia';
+      if (!simNotices.length || simNotices[simNotices.length - 1].lagMs !== 300 || !simNotices[simNotices.length - 1].active) return 'setSimLag no avisó al panel';
+      nc._send({ t: 'rooms', v: PROTOCOL_VERSION });
+      if (f.sent.length !== before) return 'netlag no retrasó el mensaje saliente';
+      if (nc.simPending.length !== 1) return `el mensaje saliente retrasado no quedó en espera: ${nc.simPending.length}`;
+      f.message({ t: 'roomList', v: PROTOCOL_VERSION, rooms: [{ id: 9, name: 'Sala Lenta', players: 1, maxPlayers: 4, locked: false }] });
+      if (nc.rooms.length !== 0) return 'netlag no retrasó el mensaje entrante';
+      if (nc.simPending.length !== 2) return `el mensaje entrante retrasado no quedó en espera: ${nc.simPending.length}`;
+      nc._flushSimPending();
+      if (f.sent.length !== before + 1 || f.sent[f.sent.length - 1].t !== 'rooms') return 'el mensaje saliente retrasado no salió al vaciar la espera';
+      if (nc.rooms.length !== 1 || nc.rooms[0].name !== 'Sala Lenta') return 'el mensaje entrante retrasado no llegó al vaciar la espera';
+      if (nc.simPending.length !== 0) return 'vaciar la espera no limpió los pendientes';
+      // Quitar la latencia entrega ya lo que estaba en espera.
+      nc._send({ t: 'rooms', v: PROTOCOL_VERSION });
+      f.message({ t: 'roomList', v: PROTOCOL_VERSION, rooms: [] });
+      if (nc.simPending.length !== 2) return 'la latencia no volvió a retener mensajes';
+      nc.setSimLag(0);
+      if (nc.simLagMs !== 0 || nc.simPending.length !== 0) return 'netlag 0 no quitó la latencia';
+      if (f.sent.length !== before + 2 || nc.rooms.length !== 0) return 'quitar la latencia no entregó lo pendiente';
+      // netloss descarta el porcentaje exacto en cada sentido.
+      nc.setSimLoss(50);
+      if (nc.simLoss !== 50 || !nc.netSimState().active) return 'setSimLoss no activó la pérdida';
+      const beforeLoss = f.sent.length;
+      for (let i = 0; i < 4; i++) nc._send({ t: 'rooms', v: PROTOCOL_VERSION });
+      if (f.sent.length !== beforeLoss + 2) return `netloss 50 no descartó la mitad de los mensajes: ${f.sent.length - beforeLoss} de 4`;
+      received.length = 0;
+      for (let i = 1; i <= 4; i++) {
+        f.message({ t: 'roomList', v: PROTOCOL_VERSION, rooms: Array.from({ length: i }, (_, j) => ({ id: j + 1, name: `S${j + 1}`, players: 0, maxPlayers: 4, locked: false })) });
+      }
+      if (received.length !== 2 || nc.rooms.length !== 3) return `netloss 50 no descartó la mitad de los entrantes: ${received.length} entregas, ${nc.rooms.length} salas`;
+      nc.setSimLoss(0);
+      if (nc.simLoss !== 0 || nc.netSimState().active) return 'netloss 0 no quitó la pérdida';
+      received.length = 0;
+      const beforeAll = f.sent.length;
+      for (let i = 0; i < 3; i++) nc._send({ t: 'rooms', v: PROTOCOL_VERSION });
+      if (f.sent.length !== beforeAll + 3) return 'quitar la pérdida siguió descartando mensajes';
+      for (let i = 0; i < 3; i++) f.message({ t: 'roomList', v: PROTOCOL_VERSION, rooms: [] });
+      if (received.length !== 3) return 'quitar la pérdida siguió descartando mensajes entrantes';
+      // Límites y netclear: quita las dos y avisa al panel.
+      if (nc.setSimLag(99999) !== NET_SIM_MAX_LAG_MS) return 'setSimLag no limitó la latencia';
+      nc.setSimLag(0);
+      if (nc.setSimLoss(150) !== NET_SIM_MAX_LOSS) return 'setSimLoss no limitó la pérdida';
+      nc.setSimLoss(0);
+      nc.setSimLag(120);
+      nc.setSimLoss(25);
+      const cleared = nc.clearNetSim();
+      if (cleared.active || nc.simLagMs !== 0 || nc.simLoss !== 0) return 'clearNetSim no quitó la red simulada';
+      if (simNotices[simNotices.length - 1].active) return 'clearNetSim no avisó al panel';
+      // Cerrar el socket limpia los mensajes retrasados en espera.
+      nc.setSimLag(200);
+      nc._send({ t: 'rooms', v: PROTOCOL_VERSION });
+      if (nc.simPending.length !== 1) return 'la latencia no retuvo el mensaje antes de cerrar';
+      f.drop();
+      if (nc.simPending.length !== 0) return 'cerrar el socket no limpió los mensajes en espera';
+      clearTimeout(nc.reconnectTimer);
+      nc.reconnectTimer = null;
+      clearInterval(nc.timer);
+      nc.timer = null;
+      nc.intentionalClose = true;
+    } finally {
+      globalThis.WebSocket = origWS;
+    }
+    return true;
+  });
+
   test('multijugador: chat de voz con pulsar para hablar y atenuación', () => {
-    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     if (!(VOICE_CHUNK_MS > 0) || !(VOICE_SAMPLE_RATE > 0) || !(VOICE_MAX_BASE64 > 0)) return 'constantes de voz inesperadas';
     // PCM de 16 bits va y vuelve por base64 sin perder muestras.
     const pcm = new Int16Array([0, 1, -1, 12345, -12345, -32768, 32767]);
@@ -2040,7 +2390,7 @@ export function runTests(engine = null, game = null) {
     const played = [];
     nc._playVoice = (samples, gain) => { played.push({ n: samples.length, gain }); };
     const before = voiceNotices;
-    nc._onMessage({ t: 'voice', v: 7, id: 2, name: 'Beto', data: enc });
+    nc._onMessage({ t: 'voice', v: 8, id: 2, name: 'Beto', data: enc });
     if (played.length !== 1 || played[0].n !== pcm.length || Math.abs(played[0].gain - 0.5) > 1e-6) return `la voz no se reprodujo atenuada: ${played[0] ? played[0].gain : 'sin audio'}`;
     if (voiceNotices !== before + 1) return 'la voz no avisó al panel';
     const sp = nc.getSpeaking();
@@ -2048,10 +2398,10 @@ export function runTests(engine = null, game = null) {
     if (nc.getSpeaking(performance.now() + VOICE_ACTIVITY_MS + 100).length !== 0) return 'el indicador de habla no se apagó';
     // Silenciar a un jugador: su voz no se reproduce.
     if (!nc.toggleMute(2) || !nc.isMuted(2)) return 'no se pudo silenciar al jugador';
-    nc._onVoice({ t: 'voice', v: 7, id: 2, name: 'Beto', data: enc });
+    nc._onVoice({ t: 'voice', v: 8, id: 2, name: 'Beto', data: enc });
     if (played.length !== 1) return 'la voz de un jugador silenciado se reprodujo';
     if (nc.toggleMute(2) || nc.isMuted(2)) return 'no se pudo quitar el silencio';
-    nc._onVoice({ t: 'voice', v: 7, id: 2, name: 'Beto', data: enc });
+    nc._onVoice({ t: 'voice', v: 8, id: 2, name: 'Beto', data: enc });
     if (played.length !== 2) return 'la voz no volvió tras quitar el silencio';
     // Al limpiar los remotos se apaga el indicador de habla.
     nc._clearRemote();
@@ -2060,7 +2410,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: modo espectador con seguimiento al morir', () => {
-    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     if (typeof document !== 'undefined') {
       for (const id of ['spectatePanel', 'spectateText', 'spectatePrev', 'spectateNext', 'spectateRespawn']) {
         if (!document.getElementById(id)) return `falta el elemento #${id} del modo espectador`;
@@ -2078,13 +2428,13 @@ export function runTests(engine = null, game = null) {
     nc.room = { id: 3, name: 'Sala', maxPlayers: 4, players: 2, locked: false };
     if (!nc.sendDied() || sent[0].t !== 'died' || sent[0].v !== PROTOCOL_VERSION) return 'no mandó el aviso de muerte';
     if (nc.watchTarget(2) !== false) return 'pidió observar sin ser espectador';
-    nc._onMessage({ t: 'spectate', v: 7, id: 1, name: 'Ana', spectating: true });
+    nc._onMessage({ t: 'spectate', v: 8, id: 1, name: 'Ana', spectating: true });
     if (!nc.spectating) return 'el cliente no entró en modo espectador';
     if (!nc.watchTarget(2) || sent[1].t !== 'watch' || sent[1].id !== 2) return 'no mandó el objetivo a observar';
-    nc._onMessage({ t: 'watch', v: 7, players: [{ id: 2, name: 'Beto' }, { id: 0, name: 'mal' }] });
+    nc._onMessage({ t: 'watch', v: 8, players: [{ id: 2, name: 'Beto' }, { id: 0, name: 'mal' }] });
     if (nc.watch.length !== 1 || nc.watch[0].id !== 2 || nc.watch[0].name !== 'Beto') return 'la lista de observables no se guardó';
     if (!nc.sendRespawn() || sent[2].t !== 'respawn') return 'no mandó el respawn';
-    nc._onMessage({ t: 'spectate', v: 7, id: 1, name: 'Ana', spectating: false });
+    nc._onMessage({ t: 'spectate', v: 8, id: 1, name: 'Ana', spectating: false });
     if (nc.spectating || nc.watch.length !== 0) return 'salir del modo espectador no limpió el estado';
     // Juego: al morir pasa a espectador; el HUD cambia de objetivo y reaparece.
     const actorComp = { state: {} };
@@ -2119,7 +2469,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('multijugador: el servidor guarda y restaura el mundo de la sala', () => {
-    if (PROTOCOL_VERSION !== 7) return `el protocolo compartido debe ser v7: ${PROTOCOL_VERSION}`;
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
     if (ROOM_AUTOSAVE_MS !== 60000) return `el autoguardado debe ser cada minuto: ${ROOM_AUTOSAVE_MS}`;
     if (typeof document !== 'undefined') {
       for (const id of ['multiplayerPanel', 'multiplayerBody']) {
@@ -2178,7 +2528,7 @@ export function runTests(engine = null, game = null) {
     let roomNotices = 0;
     nc.onRoom = () => { roomNotices++; };
     nc._onMessage({
-      t: 'welcome', v: 7, id: 7, seed: 1337, timeOfDay: 0.45, weather: 'rain',
+      t: 'welcome', v: 8, id: 7, seed: 1337, timeOfDay: 0.45, weather: 'rain',
       room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: false, players: 2 },
       mapPhysics: { colliders: [], joints: [] },
       world: { removedResources: ['3,4'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 1 }] },
@@ -2190,17 +2540,17 @@ export function runTests(engine = null, game = null) {
     if (local.removedResources[0] !== '3,4' || local.buildings.length !== 1 || local.buildings[0].kind !== 'campfire') return 'el juego no recibió el mundo restaurado';
     if (!nc.world || nc.world.buildings.length !== 1) return 'el cliente no guardó el mundo de la sala';
     // Un cambio en caliente se aplica; el eco idéntico no vuelve a tocar el juego.
-    nc._onMessage({ t: 'world', v: 7, world: { removedResources: ['3,4', '8,8'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 0 }] } });
+    nc._onMessage({ t: 'world', v: 8, world: { removedResources: ['3,4', '8,8'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 0 }] } });
     if (applied.length !== 2 || !local.removedResources.includes('8,8')) return 'el cambio en caliente del mundo no se aplicó';
-    nc._onMessage({ t: 'world', v: 7, world: { removedResources: ['3,4', '8,8'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 0 }] } });
+    nc._onMessage({ t: 'world', v: 8, world: { removedResources: ['3,4', '8,8'], buildings: [{ kind: 'campfire', tx: 5, ty: 6, opened: 0 }] } });
     if (applied.length !== 2) return 'el eco del mundo volvió a tocar el juego';
     // El servidor avisa de cada autoguardado y del borrado; salir limpia la hora.
-    nc._onMessage({ t: 'roomSaved', v: 7, savedAt: 987654 });
+    nc._onMessage({ t: 'roomSaved', v: 8, savedAt: 987654 });
     if (nc.roomSavedAt !== 987654 || savedNotices[savedNotices.length - 1] !== 987654) return 'el autoguardado no actualizó la hora del panel';
     if (!nc.deleteRoomSave()) return 'el cliente no pidió borrar el guardado';
     const del = sent[sent.length - 1];
     if (del.t !== 'deleteSave' || del.v !== PROTOCOL_VERSION || del.room !== 4) return 'borrar el guardado no mandó la sala';
-    nc._onMessage({ t: 'roomSaved', v: 7, savedAt: 0 });
+    nc._onMessage({ t: 'roomSaved', v: 8, savedAt: 0 });
     if (nc.roomSavedAt !== 0) return 'borrar el guardado no limpió la hora';
     nc.leaveRoom();
     if (nc.roomSavedAt !== 0 || nc.world !== null) return 'salir de la sala no limpió el mundo guardado';

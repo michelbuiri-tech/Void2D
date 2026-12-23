@@ -17,6 +17,7 @@ import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
 import { icon } from '../ui/icons.js';
+import { runNetSimCommand } from '../net/client.js';
 
 const EDITOR_TABS = [
   ['mapa', 'Mapa', 'map'],
@@ -113,6 +114,8 @@ export class Editor {
     this.onSubtitle = options.onSubtitle || (() => {});
     this.onClose = options.onClose || (() => {});
     this.onHome = options.onHome || null;
+    // Cliente multijugador para los comandos de red simulada de la consola.
+    this.getNet = typeof options.getNet === 'function' ? options.getNet : null;
     this.root = document.getElementById('editorDrawer');
     this.tabsEl = document.getElementById('editorTabs');
     this.bodyEl = document.getElementById('editorBody');
@@ -2177,6 +2180,7 @@ export class Editor {
         ok('give <item> [n] · weather <clear|cloudy|rain|storm|snow> · time <0..1|day|night> · tp <x> <y>');
         ok('spawn colonist|enemy · stress sprites [n] · stress clear · mods · reload_script [id] · eval <código>');
         ok('save · seed · profile · inspect [id] · test · clear · pause · resume');
+        ok('netlag <ms> · netloss <porcentaje> · netclear — red simulada (off o 0 la quita)');
         break;
       case 'give': {
         const id = arg(1), n = Math.max(1, parseInt(arg(2, '1'), 10) || 1);
@@ -2274,6 +2278,13 @@ export class Editor {
         break;
       }
       case 'clear': this.consoleLog = []; this._renderConsoleLog(); break;
+      case 'netlag':
+      case 'netloss':
+      case 'netclear': {
+        const res = runNetSimCommand(this.getNet ? this.getNet() : null, cmd, arg(1));
+        if (res.ok) ok(res.text); else err(res.text || 'No se pudo configurar la red simulada.');
+        break;
+      }
       case 'pause': this.engine.setPaused(true); ok('Simulación pausada.'); break;
       case 'resume': this.engine.setPaused(false); ok('Simulación reanudada.'); break;
       case 'eval': {

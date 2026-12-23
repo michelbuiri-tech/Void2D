@@ -6,6 +6,7 @@ import { ModManager } from './mods/mods.js';
 import { AudioSystem } from './audio/audio.js';
 import { UISystem, FocusNavigator } from './ui/ui.js';
 import { HomeHub } from './ui/home-hub.js';
+import { drawMinimapPlayers } from './ui/minimap.js';
 import { icon, hydrateIcons } from './ui/icons.js';
 import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
@@ -14,6 +15,7 @@ import { Optimizer } from './core/optimizer.js';
 import { WEATHER_NAMES } from './game/data.js';
 import { ACTION_LABELS } from './core/input.js';
 import { NetClient } from './net/client.js';
+import { netSimText } from './net/protocol.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('game');
@@ -51,6 +53,9 @@ let subtitleTimer = 0;
 let hudState = null;
 let lastHudDraw = 0;
 let minimapLast = 0;
+const MINIMAP_SPAN = 44; // tiles visibles en el minimapa
+let minimapBase = null; // lienzo fuera de pantalla con el mapa base
+let minimapCenter = { tx: 0, ty: 0 };
 let musicMoodLast = 0;
 let uiPadPrev = new Set();
 let settings = {
@@ -624,16 +629,23 @@ function renderColony(colonists) {
   }
 }
 
+// Dibuja el mapa base del minimapa (terreno, edificios, colonos, limos, anciano
+// y el marcador propio) en un lienzo fuera de pantalla. Los jugadores de la
+// sala se ponen encima cada cuadro con su posición interpolada.
 function drawMinimap(state) {
   const c = $('minimap');
   if (!c || !engine || !game) return;
-  const ctx = c.getContext('2d');
+  if (!minimapBase) minimapBase = document.createElement('canvas');
+  if (minimapBase.width !== c.width) minimapBase.width = c.width;
+  if (minimapBase.height !== c.height) minimapBase.height = c.height;
+  const ctx = minimapBase.getContext('2d');
   if (!ctx) return;
-  const W = c.width, H = c.height;
-  const span = 44; // tiles visibles en el minimapa
+  const W = minimapBase.width, H = minimapBase.height;
+  const span = MINIMAP_SPAN; // tiles visibles en el minimapa
   const step = Math.max(1, Math.ceil(W / span));
   const cells = Math.ceil(W / step);
   const p = state.playerTile || { tx: 0, ty: 0 };
+  minimapCenter = { tx: p.tx, ty: p.ty };
   const colors = ['#0b3042', '#155e70', '#c9b579', '#4f9d64', '#3d7e55', '#87939a', '#d6e5e4', '#8f7c59', '#805e3c', '#6e7d79', '#646a6d'];
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#06120f';
@@ -678,6 +690,29 @@ function drawMinimap(state) {
   ctx.fillRect(Math.floor(W / 2) - 2, Math.floor(H / 2) - 2, 4, 4);
   ctx.strokeStyle = 'rgba(255,255,255,.35)';
   ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+  updateMinimapPlayers();
+}
+
+// Copia el mapa base al minimapa y dibuja encima a los jugadores de la sala:
+// punto de color con su nombre si están dentro del radio y flecha en el borde
+// si quedan fuera. Se llama cada cuadro para usar la posición interpolada.
+function updateMinimapPlayers() {
+  const c = $('minimap');
+  if (!c || !minimapBase) return;
+  const ctx = c.getContext('2d');
+  if (!ctx) return;
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  if (minimapBase.width === W && minimapBase.height === H) ctx.drawImage(minimapBase, 0, 0);
+  else ctx.drawImage(minimapBase, 0, 0, W, H);
+  if (!net || !net.room || !game) return;
+  let peers = [];
+  try {
+    peers = typeof net.interpolateRoomPlayers === 'function' ? net.interpolateRoomPlayers() : (net.lastPeers || []);
+  } catch (err) { peers = []; }
+  if (!peers.length) return;
+  const step = Math.max(1, Math.ceil(W / MINIMAP_SPAN));
+  drawMinimapPlayers(ctx, W, H, minimapCenter, step, peers, { ownId: net.id });
 }
 
 // ---------- Crafteo ----------
@@ -975,47 +1010,66 @@ function toggleMultiplayer() {
   buildMultiplayer();
 }
 
+// Crea el cliente multijugador la primera vez que hace falta (panel o consola)
+// con los avisos del panel; la consola puede así configurar la red simulada
+// antes de abrir Amigos.
+function ensureNet() {
+  if (net) return net;
+  if (!game || !engine) return null;
+  net = new NetClient({
+    game, engine,
+    onStatus: (text, kind = '') => {
+      const s = $('netStatus');
+      if (s) { s.textContent = text; s.className = kind === 'err' ? 'badge err' : kind === 'ok' ? 'badge' : 'badge warn'; }
+      if (kind === 'err') toast(text);
+    },
+    onPeers: (peers) => {
+      const list = $('netPeers');
+      if (!list) return;
+      list.innerHTML = '';
+      if (!peers.length) { list.textContent = 'Sin jugadores remotos.'; return; }
+      for (const p of peers) {
+        const d = document.createElement('div');
+        d.textContent = `Jugador ${p.id} · (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) · ${p.name || 'colono'}`;
+        list.appendChild(d);
+      }
+      if (activeModal?.id === 'multiplayerPanel') syncVoiceUi();
+    },
+    onRooms: () => { syncRoomUi(); },
+    onRoom: () => { syncRoomUi(); },
+    onReconnect: () => { syncRoomUi(); },
+    onSaved: () => { syncRoomUi(); },
+    onLog: (m) => { toast(m); },
+    onChat: () => { if (chatOpen) renderChatHistory(); },
+    onVoice: () => { if (activeModal?.id === 'multiplayerPanel') syncVoiceUi(); },
+    onWatch: (players) => { if (game) game.setSpectateTargets(players); },
+    onNetSim: () => { syncNetSimUi(); },
+    onPhysics: (defs) => {
+      const s = $('netPhysics');
+      if (!s) return;
+      const colliders = Array.isArray(defs?.colliders) ? defs.colliders.length : 0;
+      const joints = Array.isArray(defs?.joints) ? defs.joints.length : 0;
+      s.textContent = `Mapa sincronizado: ${colliders} colliders y ${joints} joints.`;
+      s.className = 'badge';
+    },
+  });
+  return net;
+}
+
+// Red simulada de la consola: el panel Multijugador muestra la latencia y la
+// pérdida mientras están activas (netlag y netloss).
+function syncNetSimUi() {
+  const el = $('netSim');
+  if (!el) return;
+  const text = net ? netSimText(net.simLagMs, net.simLoss) : '';
+  el.textContent = text;
+  el.classList.toggle('hidden', !text);
+}
+
 function buildMultiplayer() {
   const body = $('multiplayerBody');
   if (!body) return;
-  if (!net) {
-    net = new NetClient({
-      game, engine,
-      onStatus: (text, kind = '') => {
-        const s = $('netStatus');
-        if (s) { s.textContent = text; s.className = kind === 'err' ? 'badge err' : kind === 'ok' ? 'badge' : 'badge warn'; }
-        if (kind === 'err') toast(text);
-      },
-      onPeers: (peers) => {
-        const list = $('netPeers');
-        if (!list) return;
-        list.innerHTML = '';
-        if (!peers.length) { list.textContent = 'Sin jugadores remotos.'; return; }
-        for (const p of peers) {
-          const d = document.createElement('div');
-          d.textContent = `Jugador ${p.id} · (${p.x.toFixed(1)}, ${p.y.toFixed(1)}) · ${p.name || 'colono'}`;
-          list.appendChild(d);
-        }
-        if (activeModal?.id === 'multiplayerPanel') syncVoiceUi();
-      },
-      onRooms: () => { syncRoomUi(); },
-      onRoom: () => { syncRoomUi(); },
-      onReconnect: () => { syncRoomUi(); },
-      onSaved: () => { syncRoomUi(); },
-      onLog: (m) => { toast(m); },
-      onChat: () => { if (chatOpen) renderChatHistory(); },
-      onVoice: () => { if (activeModal?.id === 'multiplayerPanel') syncVoiceUi(); },
-      onWatch: (players) => { if (game) game.setSpectateTargets(players); },
-      onPhysics: (defs) => {
-        const s = $('netPhysics');
-        if (!s) return;
-        const colliders = Array.isArray(defs?.colliders) ? defs.colliders.length : 0;
-        const joints = Array.isArray(defs?.joints) ? defs.joints.length : 0;
-        s.textContent = `Mapa sincronizado: ${colliders} colliders y ${joints} joints.`;
-        s.className = 'badge';
-      },
-    });
-  }
+  if (!ensureNet()) return;
   const defaultUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   body.innerHTML = `
     <p class="muted">Servidor autoritativo de Probon con varias partidas a la vez: cada sala tiene nombre, jugadores máximos y contraseña opcional, y mantiene su propio mundo, tiempo, clima y definiciones activas de colliders y joints. El servidor guarda en disco el mundo de cada sala (tiempo, clima, recursos retirados, edificaciones y definiciones activas) cada minuto y al cerrarse; al volver a crear una sala con el mismo nombre y contraseña se restaura su mundo en vez de empezar de cero. Elige una sala de la lista o crea una nueva; al salir se libera el puesto y la sala se cierra cuando queda vacía.</p>
@@ -1023,6 +1077,7 @@ function buildMultiplayer() {
       <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
       <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
     </div>
+    <p class="muted hidden" id="netSim"></p>
     <div id="netReconnect" class="net-reconnect hidden">
       <div id="netReconnectText" class="net-reconnect-text">Conexión perdida · reintentando…</div>
       <div class="tool-row">
@@ -1150,6 +1205,7 @@ function buildMultiplayer() {
   });
   syncRoomUi();
   syncVoiceUi();
+  syncNetSimUi();
   if (net.connected) net.requestRooms();
 }
 
@@ -1508,6 +1564,7 @@ async function boot() {
     onSubtitle: (t, s) => subtitle(t, s),
     onHome: () => openHomeHub(),
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
+    getNet: () => ensureNet(),
   });
   studio = new Studio({
     engine, game, mods, audio, ui, editor, focus, diagnostics, optimizer,
@@ -1553,6 +1610,7 @@ async function boot() {
     if (net && gameReady) net.updateRemotes();
     updateChatBubbles();
     updatePlayerLabels();
+    updateMinimapPlayers();
   });
   handleViewportChange();
   setLoading('Listo · colonia de Probon', 100);

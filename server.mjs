@@ -970,10 +970,14 @@ setInterval(() => {
       const players = all
         .filter((p) => Math.hypot(p.x - cx, p.y - cy) <= INTEREST_RADIUS)
         .map((p) => ({ id: p.id, name: p.name, x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000, dir: p.dir }));
+      // Todos los jugadores de la sala (también los que quedan fuera del
+      // interés espacial) para el minimapa; los sprites del mundo siguen
+      // usando sólo los cercanos de «players».
+      const roomPlayers = all.map((p) => ({ id: p.id, name: p.name, x: Math.round(p.x * 1000) / 1000, y: Math.round(p.y * 1000) / 1000 }));
       sendJson(client, {
         t: 'snapshot', v: PROTOCOL, tick,
         timeOfDay: Math.round(room.timeOfDay * 10000) / 10000,
-        weather: room.weather, players,
+        weather: room.weather, players, roomPlayers,
         joints: jointsInInterest(jointStates, cx, cy),
       });
     }

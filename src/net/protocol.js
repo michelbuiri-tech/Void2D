@@ -1,5 +1,5 @@
 // Protocolo versionado de Probon para el multijugador autoritativo.
-export const PROTOCOL_VERSION = 7;
+export const PROTOCOL_VERSION = 8;
 export const INTEREST_RADIUS = 24;
 export const SNAPSHOT_MS = 66;
 // Reconexión automática tras caer la conexión: espera inicial y tope (1, 2, 4… s).
@@ -49,4 +49,44 @@ export function cleanVoiceData(raw) {
   const s = raw.slice(0, VOICE_MAX_BASE64);
   if (!s.length || s.length % 4 !== 0) return '';
   return /^[A-Za-z0-9+/]+={0,2}$/.test(s) ? s : '';
+}
+
+// Red simulada para probar a mano desde la consola: netlag retrasa los
+// mensajes del WebSocket (ms) y netloss descarta un porcentaje (0..100).
+export const NET_SIM_MAX_LAG_MS = 5000;
+export const NET_SIM_MAX_LOSS = 100;
+
+// Convierte el valor de netlag: número de ms (o «250ms»), 0/off para quitarla;
+// null si no es un valor válido.
+export function parseNetLag(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/ms$/, '').trim();
+  if (!s) return null;
+  if (s === 'off' || s === 'no' || s === 'ninguna' || s === 'quitar' || s === 'clear') return 0;
+  const n = Number(s.replace(',', '.'));
+  if (!Number.isFinite(n)) return null;
+  if (n <= 0) return 0;
+  return Math.max(1, Math.min(NET_SIM_MAX_LAG_MS, Math.round(n)));
+}
+
+// Convierte el valor de netloss: porcentaje (con o sin «%»), 0/off para
+// quitarla; null si no es un valor válido.
+export function parseNetLoss(raw) {
+  const s = String(raw ?? '').trim().toLowerCase().replace(/%$/, '').trim();
+  if (!s) return null;
+  if (s === 'off' || s === 'no' || s === 'ninguna' || s === 'quitar' || s === 'clear') return 0;
+  const n = Number(s.replace(',', '.'));
+  if (!Number.isFinite(n)) return null;
+  if (n <= 0) return 0;
+  return Math.max(1, Math.min(NET_SIM_MAX_LOSS, Math.round(n)));
+}
+
+// Texto que muestra el panel Multijugador mientras la red simulada está
+// activa; devuelve '' si no hay latencia ni pérdida simuladas.
+export function netSimText(lagMs, loss) {
+  const lag = Number(lagMs) || 0;
+  const pct = Number(loss) || 0;
+  const parts = [];
+  if (lag > 0) parts.push(`${Math.round(lag)} ms de latencia`);
+  if (pct > 0) parts.push(`${Math.round(pct)} % de pérdida`);
+  return parts.length ? `Red simulada: ${parts.join(' · ')}.` : '';
 }
