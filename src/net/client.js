@@ -150,6 +150,8 @@ export class NetClient {
     this.onChat = options.onChat || (() => {});
     this.onRooms = options.onRooms || (() => {});
     this.onRoom = options.onRoom || (() => {});
+    this.onRoster = options.onRoster || (() => {});
+    this.onNotice = options.onNotice || (() => {});
     this.onReconnect = options.onReconnect || (() => {});
     this.onVoice = options.onVoice || (() => {});
     this.onSpectate = options.onSpectate || (() => {});
@@ -177,6 +179,8 @@ export class NetClient {
     this.bubbles = new Map();
     this.rooms = [];
     this.room = null;
+    // Lista de jugadores de la sala: creador, jugadores actuales y bloqueados.
+    this.roster = null;
     this.seed = 0;
     this.session = makeSession();
     this.reconnecting = false;
@@ -268,6 +272,7 @@ export class NetClient {
       if (!this._sendRejoin()) {
         this._stopReconnect();
         this.room = null;
+        this.roster = null;
         this.onRoom(null);
         this.requestRooms();
       }
@@ -289,6 +294,7 @@ export class NetClient {
     this._clearRemote();
     if (!this.everOpened || this.intentionalClose || !this.url) {
       this.room = null;
+      this.roster = null;
       this.world = null;
       this.roomSavedAt = 0;
       this.onStatus('Desconectado del servidor.', 'warn');
@@ -353,6 +359,7 @@ export class NetClient {
     this.connected = false;
     this.id = 0;
     this.room = null;
+    this.roster = null;
     this.rejoin = null;
     this.world = null;
     this.roomSavedAt = 0;
@@ -382,6 +389,7 @@ export class NetClient {
     this.connected = false;
     this.id = 0;
     this.room = null;
+    this.roster = null;
     this.rooms = [];
     this.world = null;
     this.roomSavedAt = 0;
@@ -426,6 +434,7 @@ export class NetClient {
   _failReconnect(message) {
     this._stopReconnect();
     this.room = null;
+    this.roster = null;
     this.rejoin = null;
     this.world = null;
     this.roomSavedAt = 0;
@@ -483,6 +492,7 @@ export class NetClient {
     this.stopTalking();
     this.id = 0;
     this.room = null;
+    this.roster = null;
     this.rejoin = null;
     this.physics = null;
     this.world = null;
@@ -492,6 +502,31 @@ export class NetClient {
     this.onRoom(null);
     this.requestRooms();
     return true;
+  }
+
+  isRoomOwner() {
+    if (!this.connected || !this.room || !this.id) return false;
+    if (this.roster && this.roster.ownerId) return this.roster.ownerId === this.id;
+    return (this.room.ownerId || 0) === this.id;
+  }
+
+  // El creador de la sala expulsa o bloquea a otro jugador: el servidor
+  // decide y avisa al resto; aquí solo se manda la orden.
+  _orderPlayer(kind, id) {
+    if (!this.connected || !this.room || !this.id) return false;
+    if (!this.isRoomOwner()) return false;
+    const target = Number(id) || 0;
+    if (!target || target === this.id) return false;
+    this._send({ t: kind, v: PROTOCOL_VERSION, id: target });
+    return true;
+  }
+
+  kickPlayer(id) {
+    return this._orderPlayer('kick', id);
+  }
+
+  banPlayer(id) {
+    return this._orderPlayer('ban', id);
   }
 
   // Chat de voz: manda un fragmento PCM (base64) al servidor para que lo
@@ -918,6 +953,7 @@ export class NetClient {
     }
     if (msg.t === 'welcome') {
       this.id = msg.id;
+      this.roster = null;
       const info = msg.room && typeof msg.room === 'object' ? msg.room : null;
       this.room = info ? {
         id: Number(info.id) || 0,
@@ -925,6 +961,7 @@ export class NetClient {
         maxPlayers: Number(info.maxPlayers) || 0,
         players: Number(info.players) || 0,
         locked: !!info.locked,
+        ownerId: Number(info.owner) || 0,
         seed: Number.isFinite(msg.seed) ? msg.seed : 0,
       } : null;
       this.seed = Number.isFinite(msg.seed) ? msg.seed : 0;
@@ -985,6 +1022,54 @@ export class NetClient {
     if (msg.t === 'roomSaved') {
       this.roomSavedAt = Number.isFinite(msg.savedAt) && msg.savedAt > 0 ? msg.savedAt : 0;
       this.onSaved(this.roomSavedAt);
+      return;
+    }
+    if (msg.t === 'roster') {
+      const players = (Array.isArray(msg.players) ? msg.players : [])
+        .filter((p) => p && typeof p === 'object')
+        .map((p) => ({
+          id: Number(p.id) || 0,
+          name: String(p.name || 'Jugador').slice(0, 16),
+          owner: !!p.owner,
+        }))
+        .filter((p) => p.id > 0);
+      const blocked = (Array.isArray(msg.blocked) ? msg.blocked : [])
+        .map((b) => (typeof b === 'string' ? b : b && b.name))
+        .filter((n) => typeof n === 'string' && n.trim())
+        .map((n) => n.trim().slice(0, 16));
+      const ownerId = Number(msg.owner) || 0;
+      const roomId = Number(msg.room) || (this.room ? this.room.id : 0);
+      this.roster = { room: roomId, ownerId, players, blocked };
+      if (this.room && roomId === this.room.id) {
+        this.room.ownerId = ownerId;
+        this.room.players = players.length;
+      }
+      this.onRoster(this.roster);
+      return;
+    }
+    if (msg.t === 'notice') {
+      const text = String(msg.text || '').slice(0, 160);
+      if (text) this.onNotice(text);
+      return;
+    }
+    if (msg.t === 'kicked') {
+      const message = String(msg.message || 'Te sacaron de la sala.').slice(0, 160);
+      this.stopTalking();
+      this.id = 0;
+      this.room = null;
+      this.roster = null;
+      this.rejoin = null;
+      this.physics = null;
+      this.world = null;
+      this.roomSavedAt = 0;
+      this.spectating = false;
+      this.watch = [];
+      this._clearSimPending();
+      this._clearRemote();
+      this.onRoom(null);
+      this.onStatus(message, 'warn');
+      this.onNotice(message);
+      this.requestRooms();
       return;
     }
     if (msg.t === 'chat') {

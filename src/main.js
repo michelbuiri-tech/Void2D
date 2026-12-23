@@ -1205,6 +1205,79 @@ function roomSavedText(ts) {
   }
 }
 
+// Lista de jugadores de la sala: el creador ve junto a cada jugador los
+// botones de expulsar y bloquear; los bloqueados quedan marcados en la lista.
+function renderRoomRoster() {
+  const list = $('netRoster');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!net || !net.room || !net.roster) {
+    list.textContent = 'Sin jugadores en la sala.';
+    return;
+  }
+  const roster = net.roster;
+  const players = Array.isArray(roster.players) ? roster.players : [];
+  const blocked = Array.isArray(roster.blocked) ? roster.blocked : [];
+  if (!players.length && !blocked.length) {
+    list.textContent = 'Sin jugadores en la sala.';
+    return;
+  }
+  const mine = !!roster.ownerId && roster.ownerId === net.id;
+  for (const p of players) {
+    const row = document.createElement('div');
+    row.className = 'net-roster-row';
+    row.dataset.player = String(p.id);
+    const name = document.createElement('span');
+    name.className = 'net-roster-name';
+    const self = p.id === net.id;
+    const owner = p.owner || p.id === roster.ownerId;
+    name.textContent = `${p.name}${self ? ' (tú)' : ''}`;
+    const tags = document.createElement('span');
+    tags.className = 'net-roster-tags';
+    if (owner) {
+      const badge = document.createElement('span');
+      badge.className = 'badge warn';
+      badge.textContent = 'Creador';
+      tags.appendChild(badge);
+    }
+    row.append(name, tags);
+    if (mine && !self) {
+      const actions = document.createElement('span');
+      actions.className = 'net-roster-actions';
+      const kick = document.createElement('button');
+      kick.type = 'button';
+      kick.className = 'btn ghost small';
+      kick.dataset.kick = String(p.id);
+      kick.dataset.focusable = '';
+      kick.textContent = 'Expulsar';
+      kick.setAttribute('aria-label', `Expulsar a ${p.name}`);
+      const ban = document.createElement('button');
+      ban.type = 'button';
+      ban.className = 'btn danger small';
+      ban.dataset.ban = String(p.id);
+      ban.dataset.focusable = '';
+      ban.textContent = 'Bloquear';
+      ban.setAttribute('aria-label', `Bloquear a ${p.name}`);
+      actions.append(kick, ban);
+      row.appendChild(actions);
+    }
+    list.appendChild(row);
+  }
+  for (const b of blocked) {
+    const row = document.createElement('div');
+    row.className = 'net-roster-row blocked';
+    row.dataset.blocked = String(b.name || '');
+    const name = document.createElement('span');
+    name.className = 'net-roster-name';
+    name.textContent = String(b.name || 'Jugador');
+    const badge = document.createElement('span');
+    badge.className = 'badge err';
+    badge.textContent = 'Bloqueado';
+    row.append(name, badge);
+    list.appendChild(row);
+  }
+}
+
 // La sala actual, la lista de salas o la reconexión según el estado del
 // cliente; los botones se apagan cuando no se pueden usar.
 function syncRoomUi() {
@@ -1225,8 +1298,10 @@ function syncRoomUi() {
   const info = $('netRoomInfo');
   if (info && net.room) {
     const listed = (net.rooms || []).find((r) => r.id === net.room.id);
-    const count = listed ? listed.players : (net.room.players || 0);
-    info.textContent = `Sala «${net.room.name}» · ${count}/${net.room.maxPlayers} jugadores${net.room.locked ? ' · con contraseña' : ''}`;
+    const rosterCount = net.roster && Array.isArray(net.roster.players) ? net.roster.players.length : 0;
+    const count = listed ? listed.players : (rosterCount || net.room.players || 0);
+    const owner = net.isRoomOwner?.() ? ' · eres el creador' : '';
+    info.textContent = `Sala «${net.room.name}» · ${count}/${net.room.maxPlayers} jugadores${net.room.locked ? ' · con contraseña' : ''}${owner}`;
   }
   const saved = $('netRoomSaved');
   if (saved) saved.textContent = roomSavedText(net.roomSavedAt);
@@ -1241,6 +1316,7 @@ function syncRoomUi() {
   setDisabled('netRooms', noLobby);
   setDisabled('netJoinRoom', noLobby);
   renderRoomList();
+  renderRoomRoster();
   updateChatStatus();
 }
 
@@ -1279,6 +1355,8 @@ function ensureNet() {
     },
     onRooms: () => { syncRoomUi(); },
     onRoom: () => { syncRoomUi(); },
+    onRoster: () => { syncRoomUi(); },
+    onNotice: (text) => { if (text) toast(text); },
     onReconnect: () => { syncRoomUi(); },
     onSaved: () => { syncRoomUi(); },
     onLog: (m) => { toast(m); },
@@ -1358,6 +1436,8 @@ function buildMultiplayer() {
       <div class="tool-row">
         <button type="button" class="btn ghost small" id="netDeleteSave" data-focusable>Borrar guardado</button>
       </div>
+      <div class="net-section-title">Jugadores de la sala</div>
+      <div id="netRoster" class="log-list net-roster">Sin jugadores en la sala.</div>
       <div class="net-section-title">Jugadores remotos</div>
       <div class="log-list" id="netPeers" style="max-height:150px">Sin jugadores remotos.</div>
       <div class="net-section-title">Voz</div>
@@ -1396,6 +1476,15 @@ function buildMultiplayer() {
     audio.ui('click');
   });
   $('netLeaveRoom')?.addEventListener('click', () => { net.leaveRoom(); audio.ui('click'); });
+  $('netRoster')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-kick], button[data-ban]');
+    if (!btn || !net) return;
+    const id = Number(btn.dataset.kick || btn.dataset.ban) || 0;
+    if (!id) return;
+    const ok = btn.dataset.ban ? net.banPlayer(id) : net.kickPlayer(id);
+    if (!ok) { toast('Solo el creador de la sala puede expulsar o bloquear.'); return; }
+    audio.ui('click');
+  });
   $('netDeleteSave')?.addEventListener('click', () => {
     if (!net) return;
     if (!net.room) { toast('Entra en una sala para borrar su guardado.'); return; }

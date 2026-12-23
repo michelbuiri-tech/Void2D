@@ -41,6 +41,7 @@ import {
   NET_SIM_MAX_LAG_MS, NET_SIM_MAX_LOSS, parseNetLag, parseNetLoss, netSimText,
 } from '../net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from '../net/map-sync.js';
+import { cleanPlayerName, playerNameKey, isPlayerBanned, nextOwnerId, makeRoster } from '../net/room-roster.js';
 import {
   ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_AUTOSAVE_MS,
   normalizeRoomWorld, roomWorldKey,
@@ -1797,6 +1798,82 @@ export function runTests(engine = null, game = null) {
     nc.onStatus = (text, kind) => { lastStatus = { text, kind }; };
     nc._onMessage({ t: 'error', v: 8, code: 'room-password', message: 'Contraseña incorrecta para la sala «Sala A».' });
     if (!lastStatus || lastStatus.kind !== 'err' || !lastStatus.text.includes('Contraseña incorrecta')) return 'el error de contraseña no llegó al cliente';
+    return true;
+  });
+
+  test('multijugador: expulsión y bloqueo de jugadores en la sala', () => {
+    if (PROTOCOL_VERSION !== 8) return `el protocolo compartido debe ser v8: ${PROTOCOL_VERSION}`;
+    // Lista y bloqueos compartidos: nombre limpio, sesión y nombre bloqueados.
+    if (cleanPlayerName('  Beto\n ') !== 'Beto') return 'cleanPlayerName no limpia el nombre';
+    if (playerNameKey('  BÉTO ') !== 'béto') return 'playerNameKey no normaliza el nombre';
+    const names = new Map([['beto', 'Beto']]);
+    const sessions = new Set(['ses-1']);
+    if (!isPlayerBanned(names, sessions, 'Beto', 'otra')) return 'el nombre bloqueado no impidió entrar';
+    if (!isPlayerBanned(names, sessions, 'Otro', 'ses-1')) return 'la sesión bloqueada no impidió entrar';
+    if (isPlayerBanned(names, sessions, 'Otro', 'otra')) return 'un jugador normal salió bloqueado';
+    if (isPlayerBanned(names, sessions, '', '')) return 'un nombre vacío salió bloqueado';
+    if (nextOwnerId([{ id: 5 }, { id: 3 }, { id: 8 }], 5) !== 3) return 'el papel de creador no pasó al siguiente jugador';
+    if (nextOwnerId([{ id: 5 }], 5) !== 0) return 'sin más jugadores no debe haber creador';
+    const roster = makeRoster(
+      [{ id: 5, name: ' Ana ' }, { id: 3, name: 'Beto' }],
+      new Map([['beto', 'Beto'], ['carla', 'Carla']]),
+      5, 4
+    );
+    if (roster.owner !== 5 || roster.room !== 4) return 'la lista no guardó creador y sala';
+    if (roster.players.length !== 2 || roster.players[0].id !== 3) return 'la lista no ordenó a los jugadores';
+    if (!roster.players.some((p) => p.id === 5 && p.owner) || !roster.players.some((p) => p.id === 3 && !p.owner)) return 'la lista no marcó al creador';
+    if (roster.blocked.map((b) => b.name).join(',') !== 'Beto,Carla') return `los bloqueados no salen en la lista: ${JSON.stringify(roster.blocked)}`;
+    if (JSON.stringify(roster).includes('ses-')) return 'la lista expuso la sesión bloqueada';
+    // Cliente: solo el creador manda expulsar o bloquear; no a sí mismo.
+    const sent = [];
+    const notices = [];
+    const roomChanges = [];
+    const rosterChanges = [];
+    const gameStub = {
+      weather: { kind: 'clear', timer: 0 }, timeOfDay: 0,
+      mapPhysics: { setDefinitions() {}, getState() { return { colliders: [], joints: [] }; } },
+      setMapPhysics() { return this.mapPhysics; },
+    };
+    const nc = new NetClient({
+      game: gameStub, engine: {},
+      onRoom: (room) => roomChanges.push(room),
+      onRoster: (r) => rosterChanges.push(r),
+      onNotice: (text) => notices.push(text),
+    });
+    nc._send = (obj) => { sent.push(obj); };
+    if (nc.kickPlayer(3) !== false || nc.banPlayer(3) !== false) return 'expulsó o bloqueó sin sala';
+    nc.connected = true;
+    nc._onMessage({
+      t: 'welcome', v: 8, id: 2, seed: 1337, timeOfDay: 0.4, weather: 'clear',
+      room: { id: 4, name: 'Sala A', maxPlayers: 4, locked: false, players: 2, owner: 2 },
+      mapPhysics: { colliders: [], joints: [] },
+    });
+    if (nc.room.ownerId !== 2 || !nc.isRoomOwner()) return 'la bienvenida no guardó al creador';
+    nc._onMessage({
+      t: 'roster', v: 8, room: 4, owner: 2,
+      players: [{ id: 2, name: 'Ana', owner: true }, { id: 3, name: 'Beto' }],
+      blocked: [{ name: 'Carla' }],
+    });
+    if (!nc.isRoomOwner() || !nc.roster || nc.roster.players.length !== 2 || nc.roster.blocked[0] !== 'Carla') return 'el cliente no leyó la lista de la sala';
+    if (rosterChanges.length !== 1 || rosterChanges[0].ownerId !== 2) return 'la lista no avisó al panel';
+    if (!nc.kickPlayer(3) || sent[sent.length - 1].t !== 'kick' || sent[sent.length - 1].id !== 3 || sent[sent.length - 1].v !== PROTOCOL_VERSION) return 'el cliente no mandó expulsar';
+    if (!nc.banPlayer(3) || sent[sent.length - 1].t !== 'ban' || sent[sent.length - 1].id !== 3) return 'el cliente no mandó bloquear';
+    if (nc.kickPlayer(2) !== false) return 'el creador pudo expulsarse a sí mismo';
+    nc._onMessage({
+      t: 'roster', v: 8, room: 4, owner: 3,
+      players: [{ id: 3, name: 'Beto', owner: true }, { id: 2, name: 'Ana' }],
+      blocked: [{ name: 'Carla' }],
+    });
+    if (nc.isRoomOwner() || rosterChanges[rosterChanges.length - 1].ownerId !== 3) return 'el cambio de creador no se aplicó';
+    if (nc.kickPlayer(3) !== false || nc.banPlayer(3) !== false) return 'ya no es creador y siguió mandando expulsar';
+    nc._onMessage({ t: 'notice', v: 8, text: 'Beto expulsó a Carla de la sala «Sala A».' });
+    if (!notices.some((t) => t.includes('expulsó a Carla'))) return 'el aviso del servidor no llegó al cliente';
+    // Expulsado o bloqueado: vuelve a la lista de salas con un aviso.
+    nc._onMessage({ t: 'kicked', v: 8, id: 2, name: 'Ana', banned: true, message: 'Te bloqueó Beto de la sala «Sala A».' });
+    if (nc.room || nc.roster || nc.id !== 0 || nc.roomSavedAt !== 0) return 'expulsar no limpió la sala';
+    if (roomChanges[roomChanges.length - 1] !== null) return 'expulsar no avisó al panel';
+    if (!notices.some((t) => t.includes('Te bloqueó Beto'))) return 'expulsar no mostró el aviso';
+    if (sent[sent.length - 1].t !== 'rooms') return 'expulsar no pidió la lista de salas';
     return true;
   });
 

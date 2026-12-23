@@ -14,6 +14,7 @@ import {
 } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
 import { normalizeRoomWorld, roomWorldKey, ROOM_AUTOSAVE_MS } from './src/net/room-world.js';
+import { cleanPlayerName, isPlayerBanned, nextOwnerId, makeRoster } from './src/net/room-roster.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8080;
@@ -86,7 +87,7 @@ function verifyPassword(password, stored) {
 }
 
 // Límite de ritmo por cliente: evita spam de chat, voz, watch y cambios.
-const RATE_LIMITS_MS = { chat: 250, voice: 40, watch: 180, world: 80, physics: 80, died: 800, respawn: 800 };
+const RATE_LIMITS_MS = { chat: 250, voice: 40, watch: 180, world: 80, physics: 80, died: 800, respawn: 800, kick: 250, ban: 250 };
 function allowRate(client, key) {
   const limit = RATE_LIMITS_MS[key] || 0;
   if (!limit) return true;
@@ -264,6 +265,10 @@ function createRoomState(name, maxPlayers, password) {
     passwordKey,
     worldKey,
     restored: !!stored,
+    // Creador de la sala (el primero en entrar) y bloqueados mientras viva.
+    ownerId: 0,
+    bannedNames: new Map(),
+    bannedSessions: new Set(),
     seed: SEED,
     start: { x: START.x, y: START.y },
     tick: 0,
@@ -305,6 +310,34 @@ function broadcastRoomList() {
 function sendRoomError(client, code, message) {
   sendJson(client, { t: 'error', v: PROTOCOL, code, message });
   sendJson(client, { t: 'roomList', v: PROTOCOL, rooms: roomListPayload() });
+}
+
+// Lista de jugadores de la sala (con su creador y los bloqueados) y avisos a
+// todos sus clientes: el creador expulsa o bloquea y el resto se entera.
+function roomRoster(room) {
+  const players = [];
+  if (room && room.clients) {
+    for (const c of room.clients) if (c.player) players.push({ id: c.player.id, name: c.player.name });
+  }
+  return makeRoster(players, room ? room.bannedNames : null, room ? room.ownerId : 0, room ? room.id : 0);
+}
+
+function broadcastRoster(room) {
+  if (!room) return;
+  const roster = roomRoster(room);
+  for (const c of room.clients) {
+    if (!c.player) continue;
+    sendJson(c, { t: 'roster', v: PROTOCOL, ...roster });
+  }
+}
+
+function sendRoomNotice(room, text, except = null) {
+  if (!room || !text) return;
+  const clean = String(text).slice(0, 120);
+  for (const c of room.clients) {
+    if (c === except || !c.player) continue;
+    sendJson(c, { t: 'notice', v: PROTOCOL, text: clean });
+  }
 }
 
 function applyPhysics(room, raw, { broadcast = true, except = null } = {}) {
@@ -394,15 +427,18 @@ function joinRoom(client, room, name, session) {
   client.session = String(session || '').slice(0, 64);
   client.id = player.id;
   room.clients.add(client);
+  // El primero en entrar es el creador; si no hay creador válido, pasa a serlo.
+  if (!room.ownerId || !roomPlayer(room, room.ownerId)) room.ownerId = player.id;
   if (room.clients.size > 1) broadcastWatch(room);
   sendJson(client, {
     t: 'welcome', v: PROTOCOL, id: player.id, seed: room.seed,
     timeOfDay: room.timeOfDay, weather: room.weather,
-    room: { id: room.id, name: room.name, maxPlayers: room.maxPlayers, locked: !!room.passwordHash, players: room.clients.size },
+    room: { id: room.id, name: room.name, maxPlayers: room.maxPlayers, locked: !!room.passwordHash, players: room.clients.size, owner: room.ownerId },
     mapPhysics: room.activePhysics,
     world: roomWorldPayload(room),
     savedAt: room.worldSavedAt,
   });
+  broadcastRoster(room);
   console.log(`[probon] jugador ${player.id} (${player.name}) entró en la sala ${room.id} «${room.name}» (${room.clients.size}/${room.maxPlayers})`);
 }
 
@@ -425,7 +461,19 @@ function leaveRoom(client) {
     rooms.delete(room.id);
     console.log(`[probon] sala ${room.id} «${room.name}» cerrada al quedar vacía`);
   } else {
+    // Si el creador se va, el papel pasa al siguiente jugador (menor id).
+    if (!roomPlayer(room, room.ownerId)) {
+      const players = [];
+      for (const c of room.clients) if (c.player) players.push(c.player);
+      const next = roomPlayer(room, nextOwnerId(players, room.ownerId));
+      room.ownerId = next ? next.id : 0;
+      if (next) {
+        sendRoomNotice(room, `${next.name} es ahora el creador de la sala.`, next.client);
+        if (next.client) sendJson(next.client, { t: 'notice', v: PROTOCOL, text: 'Ahora eres el creador de la sala.' });
+      }
+    }
     broadcastWatch(room);
+    broadcastRoster(room);
   }
   broadcastRoomList();
 }
@@ -477,7 +525,7 @@ function createPlayer(room, id, name) {
     y += (tries % 2 ? 0.8 : -0.8);
   }
   return {
-    id, room, name: String(name || `Colono ${id}`).slice(0, 16),
+    id, room, name: cleanPlayerName(name) || `Colono ${id}`,
     x: x + offset * 0.1, y, dir: 0, dx: 0, dy: 0, seq: 0,
     spectating: false, watchId: 0,
     lastInput: Date.now(), joined: Date.now(), aliveSince: Date.now(), diedAt: 0,
@@ -549,6 +597,48 @@ function handleMessage(client, text) {
     console.log(`[probon] jugador ${p.id} salió${room ? ` de la sala ${room.id}` : ''}`);
     return;
   }
+  // El creador de la sala expulsa o bloquea a otro jugador: el servidor lo
+  // saca con un aviso a la lista de salas, bloquea nombre y sesión mientras
+  // la sala viva y avisa al resto.
+  if ((msg.t === 'kick' || msg.t === 'ban') && client.player) {
+    const p = client.player;
+    const room = client.room || p.room;
+    if (!room) return;
+    if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
+      p.warned = true;
+      sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    if (room.ownerId !== p.id) {
+      sendJson(client, { t: 'error', v: PROTOCOL, message: 'Solo el creador de la sala puede expulsar o bloquear.' });
+      return;
+    }
+    const ban = msg.t === 'ban';
+    if (!allowRate(client, ban ? 'ban' : 'kick')) return;
+    const targetId = Number(msg.id) || 0;
+    const target = targetId && targetId !== p.id ? roomPlayer(room, targetId) : null;
+    if (!target || !target.client) return;
+    const targetClient = target.client;
+    const ownerName = p.name;
+    const targetName = target.name;
+    const roomName = room.name;
+    const message = ban
+      ? `${ownerName} bloqueó a ${targetName} en la sala «${roomName}».`
+      : `${ownerName} expulsó a ${targetName} de la sala «${roomName}».`;
+    sendJson(targetClient, {
+      t: 'kicked', v: PROTOCOL, id: target.id, name: targetName, banned: ban, by: ownerName, room: roomName,
+      message: `Te ${ban ? 'bloqueó' : 'expulsó'} ${ownerName} de la sala «${roomName}».`,
+    });
+    if (ban) {
+      if (!room.bannedNames) room.bannedNames = new Map();
+      if (!room.bannedSessions) room.bannedSessions = new Set();
+      room.bannedNames.set(cleanPlayerName(targetName).toLowerCase(), targetName);
+      if (targetClient.session) room.bannedSessions.add(targetClient.session);
+    }
+    leaveRoom(targetClient);
+    // leaveRoom ya manda la lista de salas y el roster; aquí se avisa del motivo.
+    if (rooms.has(room.id)) sendRoomNotice(room, message);
+    return;
+  }
   if (msg.t === 'hello') {
     if (client.player) return;
     const room = rooms.get(Number(msg.room) || 0);
@@ -559,6 +649,11 @@ function handleMessage(client, text) {
     const password = cleanRoomPassword(msg.password);
     if (room.passwordHash && !verifyPassword(password, room.passwordHash)) {
       sendRoomError(client, 'room-password', `Contraseña incorrecta para la sala «${room.name}».`);
+      return;
+    }
+    // El nombre o la sesión bloqueados no vuelven a entrar en esta sala.
+    if (isPlayerBanned(room.bannedNames, room.bannedSessions, msg.name, msg.session)) {
+      sendRoomError(client, 'room-banned', `Estás bloqueado en la sala «${room.name}».`);
       return;
     }
     // La misma sesión que vuelve libera primero su plaza vieja si seguía ahí.
