@@ -8,9 +8,9 @@ Probon es un motor 2D determinista y un conjunto de herramientas para crear jueg
 - En local: `node server.mjs` (Node 22) y abre `http://localhost:8080`.
 - No hay dependencias npm ni paso de build: todo es JavaScript ES Modules y WebGL2.
 
-## Inicio y uso fácil (identidad Probon: hueso y resina)
+## Inicio y uso fácil (Aurora)
 
-Al abrir la app aparece la pantalla de **Proyectos** (ver más abajo) y, desde **Ir a Inicio**, la pantalla **Inicio**, con un aspecto sobrio y profesional de identidad propia («Hueso y resina»): fondo de pizarra profunda, paneles elevados, texto hueso, teclas de resina ámbar con canto duro, jade para lo que está en vivo y coral para peligro, sin emojis. Cada botón lleva un icono de línea (`src/ui/icons.js`) y su nombre, para entrar a todo sin buscar entre menús:
+Al abrir la app aparece la pantalla de **Proyectos** (ver más abajo) y, desde **Ir a Inicio**, la pantalla **Inicio**, con un aspecto sobrio y profesional de identidad propia («Aurora»): fondo de zafiro profundo con luces de aurora, paneles de vidrio elevados, texto marfil, teclas de resina ámbar con canto duro, jade para lo que está en vivo y coral para peligro, sin emojis. Cada botón lleva un icono de línea (`src/ui/icons.js`) y su nombre, para entrar a todo sin buscar entre menús:
 
 - **Jugar**: entra directo al mundo. Debajo hay doce accesos en tarjetas horizontales con icono de línea: Mapa, Datos, Rig, Animación, UI, Partículas, Física, Galería, Shader, IA, Versiones y Scripts; y al pie **Proyectos**, Guardar, Ajustes y Amigos.
 - **Proyectos (pantalla al entrar)**: al abrir el motor se ve la pantalla de proyectos (`src/ui/project-chooser.js`, `src/studio/project-library.js`) con **Nuevo proyecto** (escribe el nombre o se propone «Proyecto N»), la lista de proyectos guardados en el dispositivo (nombre, fecha, **Abrir**, **Borrar** con confirmación en dos toques y marca de **Activo**), **Importar .probon** e **Ir a Inicio**. Crear o abrir un proyecto recarga el motor con su propio mundo, datos, UI, grafo, galería, mods, guardado `.probon`, partida y versiones (`probon.project.v1:<id>`, `probon.probony.save:<id>` y `probon.project.versions:<id>`; hasta 32 proyectos). El proyecto único del formato anterior (`probon.project.v1`) se migra una sola vez a la lista sin borrar sus claves antiguas, que siguen siendo las suyas. El botón **Proyectos** de Inicio vuelve a esta pantalla y la barra superior, el HUD y los atajos del juego se ocultan mientras está abierta.
@@ -20,7 +20,7 @@ Al abrir la app aparece la pantalla de **Proyectos** (ver más abajo) y, desde *
 - **Controles claros**: barra del juego con iconos de línea (Inicio, Crear, Guardar, Pausa, Ajustes, Amigos), Diario/Vida/Energía/Hambre con iconos y barras más gruesas, botones táctiles grandes con icono y texto (Usar, Construir, Crafteo, Atacar), joystick más grande y hotbar en dos filas (5 + 4) siempre visible.
 - **Editor y Studio cómodos**: pestañas del editor en cuadrícula con icono y nombre (Mapa, Datos, Rig, Animación, UI, Partículas, Física, Script, Importar, Consola, Perfil, Inspector), secciones en tarjetas, controles y textos más grandes, y labels legibles en todos los paneles.
 
-Todo el aspecto visual de Probon se define en `theme-probon.css`, que se carga después de `styles.css` y `theme-godot.css`: paleta propia (pizarra, hueso, ámbar, jade y coral), tipografía redondeada, iconos de trazo de 2 px, teclas con canto duro y paneles con esquina cortada, con las mismas reglas en Inicio, editor, Studio, galería, historial, HUD y multijugador. En teléfono las teclas miden 44-48 px, las pestañas del editor se ven todas en filas completas y legibles (sin cortar nombres) y las acciones del Studio se reparten en dos filas sin cortarse. Cada cambio aplicado en vivo (mapa, datos, UI, tema, shader, galería, código del motor o mod) se ve al instante en el proyecto sin reiniciar y muestra el aviso «En vivo» bajo la barra con lo que se aplicó.
+Todo el aspecto visual de Probon se define en `theme-aurora.css`, que se carga después de `styles.css`, `theme-godot.css` y `theme-probon.css`: paleta zafiro/jade/ámbar, superficies de vidrio con luz superior, tipografía redondeada, iconos de trazo nítidos, teclas con canto duro y paneles con esquina cortada, con las mismas reglas en Inicio, editor, Studio, galería, historial, HUD y multijugador. En Inicio cada herramienta tiene su acento de color y en escritorio la portada coloca la marca y el botón Jugar en la cabecera; en teléfono las teclas miden 44-48 px, las pestañas del editor se ven todas en filas completas y legibles (sin cortar nombres) y las acciones del Studio se reparten en dos filas sin cortarse. Cada cambio aplicado en vivo (mapa, datos, UI, tema, shader, galería, código del motor o mod) se ve al instante en el proyecto sin reiniciar y muestra el aviso «En vivo» bajo la barra con lo que se aplicó.
 
 ## Controles del juego de ejemplo
 
@@ -243,7 +243,7 @@ La consola tiene **ayuda con búsqueda** (`help [búsqueda]` filtra por nombre, 
 ## Estructura
 
 ```text
-index.html, styles.css, theme-godot.css, theme-probon.css, icon.svg, manifest.webmanifest, sw.js
+index.html, styles.css, theme-godot.css, theme-probon.css, theme-aurora.css, icon.svg, manifest.webmanifest, sw.js
 src/main.js                  aplicación, HUD, paneles y arranque
 src/engine.js                orquestador de runtime
 src/core/                    ECS, chunks, física, colliders, sensores, zonas y joints del mapa en runtime, pathfinding, guardado, profiler, scripting base, optimizador y localizador de errores

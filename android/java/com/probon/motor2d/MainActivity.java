@@ -33,7 +33,7 @@ public class MainActivity extends Activity {
     requestWindowFeature(Window.FEATURE_NO_TITLE);
     getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
     webView = new WebView(this);
-    webView.setBackgroundColor(Color.parseColor("#06110e"));
+    webView.setBackgroundColor(Color.parseColor("#050a13"));
     WebSettings settings = webView.getSettings();
     settings.setJavaScriptEnabled(true);
     settings.setDomStorageEnabled(true);

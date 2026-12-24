@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#071512">
+  <meta name="theme-color" content="#050a13">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -15,6 +15,7 @@
   <link rel="stylesheet" href="./styles.css">
   <link rel="stylesheet" href="./theme-godot.css">
   <link rel="stylesheet" href="./theme-probon.css">
+  <link rel="stylesheet" href="./theme-aurora.css">
 </head>
 <body>
   <svg class="svg-defs" aria-hidden="true" focusable="false">
@@ -42,12 +43,12 @@
         <span class="pill hide-narrow" id="statWeather">Despejado</span>
       </div>
       <nav class="top-actions" aria-label="Acciones">
-        <button type="button" class="btn home-btn" id="btnHome" data-focusable aria-label="Inicio"><span class="ico" data-icon="home" aria-hidden="true"></span><span class="btn-label">Inicio</span></button>
-        <button type="button" class="btn ghost" id="btnEditor" data-focusable aria-label="Crear"><span class="ico" data-icon="wrench" aria-hidden="true"></span><span class="btn-label">Crear</span></button>
-        <button type="button" class="btn ghost" id="btnSave" data-focusable aria-label="Guardar"><span class="ico" data-icon="save" aria-hidden="true"></span><span class="btn-label">Guardar</span></button>
-        <button type="button" class="btn accent" id="btnPause" data-focusable aria-label="Pausa"><span class="ico" data-icon="pause" aria-hidden="true"></span><span class="btn-label">Pausa</span></button>
-        <button type="button" class="btn ghost" id="btnSettings" data-focusable aria-label="Ajustes"><span class="ico" data-icon="settings" aria-hidden="true"></span><span class="btn-label">Ajustes</span></button>
-        <button type="button" class="btn ghost" id="btnMultiplayer" data-focusable aria-label="Amigos"><span class="ico" data-icon="globe" aria-hidden="true"></span><span class="btn-label">Amigos</span></button>
+        <button type="button" class="btn home-btn" id="btnHome" data-focusable aria-label="Inicio" title="Inicio: volver a la pantalla principal"><span class="ico" data-icon="home" aria-hidden="true"></span><span class="btn-label">Inicio</span></button>
+        <button type="button" class="btn ghost" id="btnEditor" data-focusable aria-label="Crear" title="Crear: abrir Probon Studio"><span class="ico" data-icon="wrench" aria-hidden="true"></span><span class="btn-label">Crear</span></button>
+        <button type="button" class="btn ghost" id="btnSave" data-focusable aria-label="Guardar" title="Guardar el proyecto y la partida"><span class="ico" data-icon="save" aria-hidden="true"></span><span class="btn-label">Guardar</span></button>
+        <button type="button" class="btn accent" id="btnPause" data-focusable aria-label="Pausa" title="Pausar o reanudar la simulación"><span class="ico" data-icon="pause" aria-hidden="true"></span><span class="btn-label">Pausa</span></button>
+        <button type="button" class="btn ghost" id="btnSettings" data-focusable aria-label="Ajustes" title="Ajustes de audio, accesibilidad y controles"><span class="ico" data-icon="settings" aria-hidden="true"></span><span class="btn-label">Ajustes</span></button>
+        <button type="button" class="btn ghost" id="btnMultiplayer" data-focusable aria-label="Amigos" title="Amigos: salas y multijugador"><span class="ico" data-icon="globe" aria-hidden="true"></span><span class="btn-label">Amigos</span></button>
       </nav>
     </header>
 
