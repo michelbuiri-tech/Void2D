@@ -3326,7 +3326,7 @@ export function runTests(engine = null, game = null) {
     const doorId = ecs.create({ building: { kind: 3, opened: 0 }, sprite: { frame: 0 }, collider: { solid: 1 } });
     const keepId = ecs.create({ building: { kind: 5, opened: 0 }, sprite: { frame: 0 }, collider: { solid: 1 } });
     let hookCalls = 0;
-    const g2 = {
+    const g2 = Object.assign(Object.create(SampleGame.prototype), {
       data: { buildings: { campfire: {}, door: {}, storage: {} } },
       ecs, atlas: { frameId: (name) => (name === 'door1' ? 2 : 1) },
       removedResources: new Set(['9,9']),
@@ -3347,7 +3347,7 @@ export function runTests(engine = null, game = null) {
         return id;
       },
       _respawnChunkResources: () => {},
-    };
+    });
     const before2 = SampleGame.prototype.getRoomWorld.call(g2);
     if (before2.removedResources[0] !== '9,9' || before2.buildings.length !== 2) return 'getRoomWorld no devolvió el mundo local';
     SampleGame.prototype.setRoomWorld.call(g2, {
@@ -3931,11 +3931,11 @@ export function runTests(engine = null, game = null) {
     if (formatFileSize(90) !== '90 B' || !formatFileSize(2048).includes('KB') || !formatFileSize(2 * 1024 * 1024).includes('MB')) return 'formatFileSize no formatea el tamaño';
     // Consola: sin canvas explica el uso; con canvas espera al frame y guarda el PNG.
     const logs = [];
-    const fake = {
+    const fake = Object.assign(Object.create(Editor.prototype), {
       consoleLog: [], engine: {}, game: {},
       _log(text, type) { logs.push({ text, type }); },
       _renderConsoleLog() {},
-    };
+    });
     const run = (line) => Editor.prototype.executeCommand.call(fake, line);
     run('capture');
     if (!logs.some((l) => l.type === 'err' && l.text.includes('canvas') && l.text.includes('Uso: capture'))) return 'capture no explica el uso si el canvas no está listo';
@@ -4050,7 +4050,7 @@ export function runTests(engine = null, game = null) {
       frame() { this.frames++; },
       statusText() { return 'Probando 1 joint y 1 sonda'; },
     };
-    const fake = {
+    const fake = Object.assign(Object.create(Editor.prototype), {
       engine: { fps: 59.5, profiler: { report: () => ({ frameAvg: 16.7, frameP95: 19.2, drawCalls: 8 }) } },
       game: {
         data: { items }, _hudDirty: false, playerId: 5,
@@ -4068,7 +4068,7 @@ export function runTests(engine = null, game = null) {
       _refreshMapPhysicsUi() {},
       _syncMapPhysicsRuntime() {},
       getNet: () => netStub,
-    };
+    });
     const run = (line) => Editor.prototype.executeCommand.call(fake, line);
     const last = () => logs[logs.length - 1] || { text: '', type: '' };
     const ran = (line, needle) => {

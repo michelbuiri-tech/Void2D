@@ -228,7 +228,7 @@ function completionOptions(tokens, context = {}) {
   const ctx = context || {};
   if (count <= 1) return CONSOLE_COMMANDS.map((c) => c.name);
   if (cmd === 'help') return CONSOLE_COMMANDS.map((c) => c.name);
-  if (cmd === 'give') return Object.keys(ctx.items || {});
+  if (cmd === 'give') return Array.isArray(ctx.items) ? ctx.items : Object.keys(ctx.items || {});
   if (cmd === 'weather') return ['clear', 'cloudy', 'rain', 'storm', 'snow'];
   if (cmd === 'time') return ['day', 'night', 'dawn', 'sunset'];
   if (cmd === 'spawn') return count <= 2 ? ['colonist', 'enemy'] : [];
