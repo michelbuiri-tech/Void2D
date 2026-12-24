@@ -1771,8 +1771,12 @@ input[type="color"] { border: 1.5px solid var(--au-glass-line); border-radius: 8
   }
   .home-hub .hub-head { grid-area: head; justify-content: flex-start; align-self: center; }
   .home-hub .hub-play { grid-area: play; align-self: center; width: 100%; min-height: 84px; }
-  .home-hub .hub-grid { grid-area: grid; }
-  .home-hub .hub-foot { grid-area: foot; }
+  .home-hub .hub-grid { grid-area: grid; align-content: center; }
+  .home-hub .hub-foot {
+    grid-area: foot;
+    padding-top: 10px;
+    border-top: 1px solid rgba(178, 210, 244, 0.12);
+  }
 }
 
 @media (max-width: 899px) {
