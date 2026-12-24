@@ -26,7 +26,11 @@ export class ProjectChooser {
     this.onDelete = options.onDelete || (() => {});
     this.onHome = options.onHome || (() => {});
     this.onImport = options.onImport || (() => {});
+    this.onExportBackup = options.onExportBackup || (() => {});
+    this.onImportBackup = options.onImportBackup || (() => {});
     this.root = null;
+    this.backupChoiceResolve = null;
+    this.backupChoiceKeyHandler = null;
     this.openState = false;
     this.projects = [];
     this.activeId = '';
@@ -72,9 +76,25 @@ export class ProjectChooser {
         </div>
         <footer class="chooser-foot">
           <button type="button" class="hub-mini" id="chooserImport" data-focusable aria-label="Importar archivo .probon"><span aria-hidden="true">${icon('download')}</span><b>Importar .probon</b></button>
+          <button type="button" class="hub-mini" id="chooserExportBackup" data-focusable aria-label="Exportar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('save')}</span><b>Exportar copia</b></button>
+          <button type="button" class="hub-mini" id="chooserImportBackup" data-focusable aria-label="Importar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('upload')}</span><b>Importar copia</b></button>
           <button type="button" class="hub-mini" id="chooserHome" data-focusable aria-label="Ir a Inicio"><span aria-hidden="true">${icon('home')}</span><b>Ir a Inicio</b></button>
           <input type="file" id="chooserImportFile" accept=".probon,.json,application/json" hidden>
+          <input type="file" id="chooserBackupFile" accept=".probonbackup,.json,application/json" hidden>
         </footer>
+        <div class="chooser-backup-dialog hidden" id="chooserBackupDialog" role="dialog" aria-modal="true" aria-labelledby="chooserBackupTitle">
+          <section class="chooser-backup-panel">
+            <span class="chooser-backup-kicker">Copia de seguridad</span>
+            <h2 id="chooserBackupTitle">¿Cómo importar los proyectos?</h2>
+            <p id="chooserBackupCount"></p>
+            <p class="chooser-backup-note">Combinar conserva los demás proyectos; si uno tiene el mismo identificador, se actualizará con la copia. Reemplazar elimina los proyectos actuales.</p>
+            <div class="chooser-backup-actions">
+              <button type="button" class="btn accent" data-backup-choice="merge" data-focusable>Combinar</button>
+              <button type="button" class="btn danger" data-backup-choice="replace" data-focusable>Reemplazar todo</button>
+            </div>
+            <button type="button" class="btn ghost chooser-backup-cancel" data-backup-choice="cancel" data-focusable>Cancelar</button>
+          </section>
+        </div>
       </div>
     `;
     (document.getElementById('app') || document.body).appendChild(root);
@@ -122,6 +142,27 @@ export class ProjectChooser {
       if (!f) return;
       this.onImport(f);
       file.value = '';
+    });
+    root.querySelector('#chooserExportBackup')?.addEventListener('click', () => this.onExportBackup());
+    root.querySelector('#chooserImportBackup')?.addEventListener('click', () => {
+      root.querySelector('#chooserBackupFile')?.click();
+    });
+    const backupFile = root.querySelector('#chooserBackupFile');
+    backupFile?.addEventListener('change', () => {
+      const f = backupFile.files && backupFile.files[0];
+      if (!f) return;
+      this.onImportBackup(f);
+      backupFile.value = '';
+    });
+    root.addEventListener('click', (e) => {
+      const choice = e.target.closest('[data-backup-choice]');
+      if (choice && this.backupChoiceResolve) {
+        const value = choice.dataset.backupChoice;
+        this._finishBackupChoice(value === 'merge' || value === 'replace' ? value : null);
+        return;
+      }
+      const dialog = root.querySelector('#chooserBackupDialog');
+      if (dialog && e.target === dialog && this.backupChoiceResolve) this._finishBackupChoice(null);
     });
     root.querySelector('#chooserHome')?.addEventListener('click', () => this.onHome());
   }
@@ -191,6 +232,36 @@ export class ProjectChooser {
     this._renderList();
   }
 
+  chooseBackupImportMode(projectCount = 0) {
+    if (!this.root) return Promise.resolve(null);
+    this._finishBackupChoice(null);
+    const dialog = this.root.querySelector('#chooserBackupDialog');
+    const count = Math.max(0, Math.round(Number(projectCount) || 0));
+    const countEl = this.root.querySelector('#chooserBackupCount');
+    if (countEl) countEl.textContent = `La copia contiene ${count} proyecto${count === 1 ? '' : 's'}.`;
+    dialog?.classList.remove('hidden');
+    const result = new Promise((resolve) => { this.backupChoiceResolve = resolve; });
+    this.backupChoiceKeyHandler = (e) => {
+      if (e.key === 'Escape' && this.backupChoiceResolve) {
+        e.preventDefault();
+        this._finishBackupChoice(null);
+      }
+    };
+    document.addEventListener('keydown', this.backupChoiceKeyHandler);
+    dialog?.querySelector('[data-backup-choice="merge"]')?.focus();
+    return result;
+  }
+
+  _finishBackupChoice(choice) {
+    const resolve = this.backupChoiceResolve;
+    if (!resolve) return;
+    this.backupChoiceResolve = null;
+    if (this.backupChoiceKeyHandler) document.removeEventListener('keydown', this.backupChoiceKeyHandler);
+    this.backupChoiceKeyHandler = null;
+    this.root?.querySelector('#chooserBackupDialog')?.classList.add('hidden');
+    resolve(choice);
+  }
+
   isOpen() { return this.openState; }
 
   open() {
@@ -203,6 +274,7 @@ export class ProjectChooser {
 
   close() {
     if (!this.root) return;
+    this._finishBackupChoice(null);
     this.openState = false;
     this.confirmDelete = '';
     this.root.classList.add('hidden');

@@ -25,6 +25,7 @@ import { ProjectStore, PROJECT_KEY } from '../studio/project-store.js';
 import {
   ProjectLibrary, PROJECTS_KEY, PROJECT_KEY_PREFIX, LEGACY_PROJECT_ID,
   GAME_SAVE_PREFIX, VERSIONS_PREFIX, LEGACY_GAME_SAVE_KEY, LEGACY_VERSIONS_KEY,
+  PROJECT_BACKUP_FORMAT,
 } from '../studio/project-library.js';
 import { Studio } from '../studio/studio.js';
 import { ProjectChooser } from '../ui/project-chooser.js';
@@ -3410,6 +3411,79 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('copias de seguridad: recuperan proyectos, partidas y versiones tras borrar', () => {
+    const storage = memoryStorage();
+    storage.setItem(PROJECT_KEY, JSON.stringify({ format: 'probon-project', version: 1, name: 'Antiguo', data: { items: { old: { count: 1 } } } }));
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const one = lib.create({ name: 'Casa', mode: PROJECT_MODE_BLANK, scene: { x: 4 } }, { name: 'Casa', mode: PROJECT_MODE_BLANK });
+    const two = lib.create({ name: 'Aventura', data: { items: { stone: { count: 5 } } } }, { name: 'Aventura' });
+    const legacy = lib.get(LEGACY_PROJECT_ID);
+    if (!one || !two || !legacy) return 'no se crearon los proyectos de prueba';
+    const saveLegacy = { v: 3, inventory: { old: 1 }, savedAt: 99 };
+    const saveOne = { v: 3, inventory: { wood: 2 }, savedAt: 111 };
+    const saveTwo = { v: 3, inventory: { stone: 5 }, savedAt: 222 };
+    const versionsLegacy = { format: 'probon-versions', version: 1, versions: [{ id: 'v0', project: { name: 'Antiguo anterior' } }] };
+    const versionsOne = { format: 'probon-versions', version: 1, versions: [{ id: 'v1', project: { name: 'Casa anterior' } }] };
+    const versionsTwo = { format: 'probon-versions', version: 1, versions: [{ id: 'v2', project: { name: 'Aventura anterior' } }] };
+    storage.setItem(lib.saveKey(legacy.id), JSON.stringify(saveLegacy));
+    storage.setItem(lib.saveKey(one.id), JSON.stringify(saveOne));
+    storage.setItem(lib.saveKey(two.id), JSON.stringify(saveTwo));
+    storage.setItem(lib.versionsKey(legacy.id), JSON.stringify(versionsLegacy));
+    storage.setItem(lib.versionsKey(one.id), JSON.stringify(versionsOne));
+    storage.setItem(lib.versionsKey(two.id), JSON.stringify(versionsTwo));
+    const backup = lib.createBackup();
+    if (!backup || backup.format !== PROJECT_BACKUP_FORMAT || backup.projectCount !== 3 || backup.projects.length !== 3) return `no exportó todos los proyectos: ${lib.lastError || backup?.projects?.length}`;
+    if (!backup.projects.every((p) => p.project.format === 'probon-project' && p.gameSave && p.versions?.versions?.length === 1)) return 'la copia omitió contenido, partida o versiones';
+    if (!lib.remove(two.id) || lib.get(two.id)) return 'no se pudo borrar el proyecto antes de restaurar';
+    if (!lib.importBackup(backup, 'merge')) return `no restauró la copia: ${lib.lastError}`;
+    const restored = lib.load(two.id);
+    if (!restored || restored.data.items.wood) return 'el proyecto recuperado no coincide con la copia';
+    if (restored.data.items.stone?.count !== 5) return 'el contenido del proyecto no se recuperó';
+    if (storage.getItem(lib.saveKey(two.id)) !== JSON.stringify(saveTwo)) return 'la partida guardada no se recuperó';
+    if (storage.getItem(lib.versionsKey(two.id)) !== JSON.stringify(versionsTwo)) return 'las versiones del proyecto no se recuperaron';
+    if (storage.getItem(lib.saveKey(one.id)) !== JSON.stringify(saveOne) || storage.getItem(lib.versionsKey(one.id)) !== JSON.stringify(versionsOne)) return 'faltaron datos de otro proyecto en la copia';
+    if (storage.getItem(lib.saveKey(legacy.id)) !== JSON.stringify(saveLegacy) || storage.getItem(lib.versionsKey(legacy.id)) !== JSON.stringify(versionsLegacy)) return 'no se restauraron las claves antiguas del proyecto migrado';
+    return true;
+  });
+
+  test('copias de seguridad: combinar conserva proyectos y reemplazar los sustituye', () => {
+    const source = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    const original = source.create({ name: 'Desde copia', data: { items: {} } }, { name: 'Desde copia' });
+    const backup = source.createBackup();
+    if (!original || !backup) return 'no se preparó la copia';
+    const merged = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    const keep = merged.create({ name: 'Conservar', data: { items: {} } }, { name: 'Conservar' });
+    if (!keep || !merged.importBackup(backup, 'merge')) return `combinar falló: ${merged.lastError}`;
+    if (!merged.has(keep.id) || !merged.has(original.id) || merged.list().length !== 2) return 'combinar no conservó y añadió los proyectos';
+    const replaced = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    const remove = replaced.create({ name: 'Quitar', data: { items: {} } }, { name: 'Quitar' });
+    if (!remove || !replaced.importBackup(backup, 'replace')) return `reemplazar falló: ${replaced.lastError}`;
+    if (replaced.has(remove.id) || replaced.list().length !== 1 || !replaced.has(original.id)) return 'reemplazar no dejó solo los proyectos de la copia';
+    return true;
+  });
+
+  test('copias de seguridad incompletas: avisan y no modifican datos', () => {
+    const storage = memoryStorage();
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const current = lib.create({ name: 'Actual', data: { items: { safe: { count: 1 } } } }, { name: 'Actual' });
+    const source = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    source.create({ name: 'Importado', data: { items: {} } }, { name: 'Importado' });
+    const backup = source.createBackup();
+    if (!current || !backup) return 'no se preparó la biblioteca de prueba';
+    const keys = [PROJECTS_KEY, lib.projectKey(current.id), lib.saveKey(current.id), lib.versionsKey(current.id)];
+    const before = keys.map((key) => storage.getItem(key));
+    const missingProject = JSON.parse(JSON.stringify(backup));
+    missingProject.projects.length = 0;
+    if (lib.importBackup(missingProject, 'replace') !== false) return 'aceptó una copia a la que le falta un proyecto';
+    if (keys.some((key, i) => storage.getItem(key) !== before[i])) return 'la copia sin proyecto modificó datos existentes';
+    delete backup.projects[0].versions;
+    if (lib.importBackup(backup, 'replace') !== false) return 'aceptó una copia a la que le faltan versiones';
+    if (!/incompleta/.test(lib.lastError || '')) return 'no informó que la copia estaba incompleta';
+    if (keys.some((key, i) => storage.getItem(key) !== before[i])) return 'la copia incompleta modificó datos existentes';
+    if (lib.load(current.id)?.data.items.safe?.count !== 1) return 'el proyecto local cambió tras rechazar la copia';
+    return true;
+  });
+
   test('biblioteca de proyectos: migra el proyecto único anterior', () => {
     const storage = memoryStorage();
     storage.setItem(PROJECT_KEY, JSON.stringify({ format: 'probon-project', version: 1, name: 'Antiguo', savedAt: 1234, data: { items: { old: {} } } }));
@@ -3464,6 +3538,8 @@ export function runTests(engine = null, game = null) {
       onDelete: (id) => calls.push(`delete:${id}`),
       onHome: () => calls.push('home'),
       onImport: (file) => calls.push(`import:${file?.name || ''}`),
+      onExportBackup: () => calls.push('backup:export'),
+      onImportBackup: (file) => calls.push(`backup:import:${file?.name || ''}`),
     });
     try {
       if (!chooser.root || chooser.root.id !== 'projectChooser') return 'la pantalla de proyectos no se creó';
@@ -3505,12 +3581,27 @@ export function runTests(engine = null, game = null) {
       chooser.nameInput.value = 'Nueva aventura';
       submit();
       if (!calls.includes('new:Nueva aventura:colony')) return 'Crear no usó el nombre o el tipo escrito';
-      // Importar: entrega el archivo elegido al motor.
+      // Probar el modal de combinación/reemplazo y los controles de copias.
+      if (!chooser.root.querySelector('#chooserExportBackup') || !chooser.root.querySelector('#chooserImportBackup') || !chooser.root.querySelector('#chooserBackupFile')) return 'faltan los controles de copia de seguridad';
+      chooser.root.querySelector('#chooserExportBackup')?.click();
+      if (!calls.includes('backup:export')) return 'Exportar copia no avisó al motor';
+      const choicePromise = chooser.chooseBackupImportMode(2);
+      const dialog = chooser.root.querySelector('#chooserBackupDialog');
+      if (!dialog || dialog.classList.contains('hidden') || !chooser.root.querySelector('#chooserBackupCount')?.textContent.includes('2 proyectos')) return 'no mostró la elección de importación';
+      dialog.querySelector('[data-backup-choice="replace"]')?.click();
+      if (!dialog.classList.contains('hidden')) return 'elegir Reemplazar no cerró el diálogo';
+      void choicePromise;
+      // Importar .probon individual mantiene su flujo y la copia se entrega aparte.
       const fileInput = chooser.root.querySelector('#chooserImportFile');
       const fakeFile = new File(['{}'], 'mapa.probon', { type: 'application/json' });
       Object.defineProperty(fileInput, 'files', { value: [fakeFile], configurable: true });
       fileInput.dispatchEvent(new Event('change', { bubbles: true }));
-      if (!calls.includes('import:mapa.probon')) return 'Importar no avisó el archivo';
+      if (!calls.includes('import:mapa.probon')) return 'Importar .probon no avisó el archivo';
+      const backupInput = chooser.root.querySelector('#chooserBackupFile');
+      const fakeBackup = new File(['{}'], 'probon-backup.probonbackup', { type: 'application/json' });
+      Object.defineProperty(backupInput, 'files', { value: [fakeBackup], configurable: true });
+      backupInput.dispatchEvent(new Event('change', { bubbles: true }));
+      if (!calls.includes('backup:import:probon-backup.probonbackup')) return 'Importar copia no avisó el archivo';
       chooser.root.querySelector('#chooserHome')?.click();
       if (!calls.includes('home')) return 'Ir a Inicio no avisó';
       chooser.close();

@@ -1703,6 +1703,17 @@ input[type="color"] { border: 1.5px solid var(--au-glass-line); border-radius: 8
   background: rgba(255, 138, 138, 0.16);
   color: #ffd9d9;
 }
+.chooser-backup-dialog { background: rgba(2, 7, 15, 0.76); }
+.chooser-backup-panel {
+  border-color: var(--au-glass-line-strong);
+  border-radius: 22px 22px 8px 22px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.06), transparent 42%),
+    linear-gradient(160deg, rgba(24, 44, 70, 0.99), rgba(7, 16, 29, 0.99));
+  box-shadow: 0 24px 70px rgba(0, 3, 10, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+}
+.chooser-backup-kicker { color: var(--pb-amber-2); }
+.chooser-backup-panel .chooser-backup-note { color: var(--pb-muted); }
 
 /* ---------- Carga: portada de marca ---------- */
 .loading {

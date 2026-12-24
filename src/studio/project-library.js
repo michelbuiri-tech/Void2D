@@ -9,6 +9,8 @@ export const PROJECTS_KEY = 'probon.projects.v1';
 export const PROJECTS_FORMAT = 'probon-projects';
 export const PROJECTS_VERSION = 1;
 export const PROJECTS_LIMIT = 32;
+export const PROJECT_BACKUP_FORMAT = 'probon-project-backup';
+export const PROJECT_BACKUP_VERSION = 1;
 export const PROJECT_KEY_PREFIX = 'probon.project.v1:';
 export const GAME_SAVE_PREFIX = 'probon.probony.save:';
 export const VERSIONS_PREFIX = 'probon.project.versions:';
@@ -19,6 +21,25 @@ export const LAUNCH_KEY = 'probon.launch';
 
 function cleanName(value) {
   return String(value || '').trim().slice(0, 40);
+}
+
+function isRecord(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function storageKeysFor(entry) {
+  return entry.legacy
+    ? { project: PROJECT_KEY, save: LEGACY_GAME_SAVE_KEY, versions: LEGACY_VERSIONS_KEY }
+    : {
+      project: PROJECT_KEY_PREFIX + entry.id,
+      save: GAME_SAVE_PREFIX + entry.id,
+      versions: VERSIONS_PREFIX + entry.id,
+    };
+}
+
+function validVersions(value) {
+  const versions = Array.isArray(value) ? value : (isRecord(value) ? value.versions : null);
+  return Array.isArray(versions) && versions.every((item) => isRecord(item) && isRecord(item.project));
 }
 
 export class ProjectLibrary {
@@ -306,6 +327,234 @@ export class ProjectLibrary {
     } catch (err) { /* los datos sueltos no impiden borrar de la lista */ }
     this.lastError = null;
     return true;
+  }
+
+  // Empaqueta el índice y cada dato asociado sin omitir partidas ni versiones.
+  // Si encuentra una clave ausente o dañada, no produce una copia parcial.
+  createBackup() {
+    if (!this.storage) {
+      this.lastError = 'Almacenamiento no disponible.';
+      return null;
+    }
+    this.lastError = null;
+    try {
+      const indexRaw = this.storage.getItem(PROJECTS_KEY);
+      if (indexRaw !== null) {
+        const rawIndex = JSON.parse(indexRaw);
+        if (!isRecord(rawIndex) || rawIndex.format !== PROJECTS_FORMAT || rawIndex.version !== PROJECTS_VERSION
+          || !Array.isArray(rawIndex.projects) || typeof rawIndex.activeId !== 'string') {
+          throw new Error('La lista de proyectos está incompleta o dañada.');
+        }
+        const seen = new Set();
+        for (const rawEntry of rawIndex.projects) {
+          const entry = this._sanitizeEntry(rawEntry);
+          if (!entry || seen.has(entry.id)) throw new Error('La lista de proyectos contiene una entrada incompleta o duplicada.');
+          seen.add(entry.id);
+        }
+        if (rawIndex.activeId && !seen.has(rawIndex.activeId)) throw new Error('La lista señala un proyecto activo que no existe.');
+      } else {
+        const legacyRaw = this.storage.getItem(PROJECT_KEY);
+        if (legacyRaw !== null) {
+          const legacy = JSON.parse(legacyRaw);
+          if (!isRecord(legacy) || legacy.format !== PROJECT_FORMAT || Number(legacy.version) !== 1) {
+            throw new Error('El proyecto antiguo está incompleto o dañado.');
+          }
+        }
+      }
+      const idx = this._ensure();
+      if (this.lastError) throw new Error(this.lastError);
+      const projects = idx.projects.map((entry) => {
+        const keys = storageKeysFor(entry);
+        const projectRaw = this.storage.getItem(keys.project);
+        if (!projectRaw) throw new Error(`Falta el contenido del proyecto «${entry.name}».`);
+        const project = JSON.parse(projectRaw);
+        if (!isRecord(project) || project.format !== PROJECT_FORMAT || Number(project.version) !== 1) {
+          throw new Error(`El contenido del proyecto «${entry.name}» está dañado.`);
+        }
+        const saveRaw = this.storage.getItem(keys.save);
+        const gameSave = saveRaw === null ? null : JSON.parse(saveRaw);
+        if (gameSave !== null && !isRecord(gameSave)) throw new Error(`La partida de «${entry.name}» está dañada.`);
+        const versionsRaw = this.storage.getItem(keys.versions);
+        const versions = versionsRaw === null ? null : JSON.parse(versionsRaw);
+        if (versions !== null && !validVersions(versions)) throw new Error(`Las versiones de «${entry.name}» están dañadas.`);
+        return { entry: { ...entry }, project, gameSave, versions };
+      });
+      const backup = {
+        format: PROJECT_BACKUP_FORMAT,
+        version: PROJECT_BACKUP_VERSION,
+        savedAt: Date.now(),
+        projectCount: projects.length,
+        activeId: idx.activeId || '',
+        projects,
+      };
+      return this.validateBackup(backup);
+    } catch (err) {
+      return this._fail(err);
+    }
+  }
+
+  validateBackup(backup) {
+    try {
+      if (!isRecord(backup) || backup.format !== PROJECT_BACKUP_FORMAT || backup.version !== PROJECT_BACKUP_VERSION) {
+        throw new Error('El archivo no es una copia de seguridad completa de Probon.');
+      }
+      if (!Number.isFinite(Number(backup.savedAt)) || !Array.isArray(backup.projects)
+        || !Number.isInteger(backup.projectCount) || backup.projectCount !== backup.projects.length
+        || typeof backup.activeId !== 'string') {
+        throw new Error('La copia de seguridad está incompleta o le faltan proyectos.');
+      }
+      const ids = new Set();
+      const projects = [];
+      for (const item of backup.projects) {
+        if (!isRecord(item) || !Object.prototype.hasOwnProperty.call(item, 'entry')
+          || !Object.prototype.hasOwnProperty.call(item, 'project')
+          || !Object.prototype.hasOwnProperty.call(item, 'gameSave')
+          || !Object.prototype.hasOwnProperty.call(item, 'versions')) {
+          throw new Error('La copia de seguridad está incompleta: falta información de un proyecto.');
+        }
+        const rawEntry = item.entry;
+        if (!isRecord(rawEntry) || typeof rawEntry.id !== 'string' || !rawEntry.id.trim()
+          || rawEntry.id.length > 160 || typeof rawEntry.name !== 'string'
+          || !Number.isFinite(Number(rawEntry.createdAt)) || !Number.isFinite(Number(rawEntry.savedAt))
+          || typeof rawEntry.legacy !== 'boolean' || rawEntry.legacy !== (rawEntry.id === LEGACY_PROJECT_ID)
+          || rawEntry.mode !== normalizeProjectMode(rawEntry.mode)) {
+          throw new Error('La copia de seguridad contiene datos incompletos de un proyecto.');
+        }
+        if (ids.has(rawEntry.id)) throw new Error('La copia de seguridad repite un proyecto.');
+        ids.add(rawEntry.id);
+        const entry = this._sanitizeEntry(rawEntry);
+        if (!entry || !isRecord(item.project) || item.project.format !== PROJECT_FORMAT
+          || Number(item.project.version) !== 1) {
+          throw new Error(`El contenido del proyecto «${rawEntry.name}» está incompleto o dañado.`);
+        }
+        if (item.gameSave !== null && !isRecord(item.gameSave)) {
+          throw new Error(`La partida de «${rawEntry.name}» está incompleta o dañada.`);
+        }
+        if (item.versions !== null && !validVersions(item.versions)) {
+          throw new Error(`Las versiones de «${rawEntry.name}» están incompletas o dañadas.`);
+        }
+        projects.push({ entry, project: item.project, gameSave: item.gameSave, versions: item.versions });
+      }
+      if (backup.activeId && !ids.has(backup.activeId)) throw new Error('La copia de seguridad señala un proyecto activo que no existe.');
+      this.lastError = null;
+      return {
+        format: PROJECT_BACKUP_FORMAT,
+        version: PROJECT_BACKUP_VERSION,
+        savedAt: Number(backup.savedAt),
+        projectCount: projects.length,
+        activeId: backup.activeId,
+        projects,
+      };
+    } catch (err) {
+      this._fail(err);
+      return null;
+    }
+  }
+
+  // Aplica la copia como una transacción: primero valida todos los datos y
+  // revierte las claves escritas si el almacenamiento falla a mitad del proceso.
+  importBackup(backup, strategy = 'merge') {
+    if (!this.storage) {
+      this.lastError = 'Almacenamiento no disponible.';
+      return false;
+    }
+    const clean = this.validateBackup(backup);
+    if (!clean) return false;
+    if (strategy !== 'merge' && strategy !== 'replace') {
+      this.lastError = 'Elige combinar o reemplazar los proyectos.';
+      return false;
+    }
+    try {
+      this.lastError = null;
+      const current = this._ensure();
+      if (this.lastError) throw new Error(this.lastError);
+      const merged = new Map();
+      if (strategy === 'merge') for (const entry of current.projects) merged.set(entry.id, { ...entry });
+      for (const item of clean.projects) merged.set(item.entry.id, { ...item.entry });
+      const next = [...merged.values()];
+      if (next.length > this.limit) throw new Error(`La importación supera el límite de ${this.limit} proyectos.`);
+      let activeId = strategy === 'replace' ? clean.activeId : current.activeId;
+      if (!activeId || !merged.has(activeId)) activeId = clean.activeId && merged.has(clean.activeId) ? clean.activeId : (next[0]?.id || '');
+
+      const changes = new Map();
+      if (strategy === 'replace') {
+        for (const entry of current.projects) {
+          const keys = storageKeysFor(entry);
+          changes.set(keys.project, null);
+          changes.set(keys.save, null);
+          changes.set(keys.versions, null);
+        }
+        // También limpia las claves antiguas que pudieran quedar sin entrada en el índice.
+        changes.set(PROJECT_KEY, null);
+        changes.set(LEGACY_GAME_SAVE_KEY, null);
+        changes.set(LEGACY_VERSIONS_KEY, null);
+      }
+      for (const item of clean.projects) {
+        const keys = storageKeysFor(item.entry);
+        changes.set(keys.project, JSON.stringify(item.project));
+        changes.set(keys.save, item.gameSave === null ? null : JSON.stringify(item.gameSave));
+        changes.set(keys.versions, item.versions === null ? null : JSON.stringify(item.versions));
+      }
+      const index = {
+        format: PROJECTS_FORMAT,
+        version: PROJECTS_VERSION,
+        savedAt: Date.now(),
+        activeId,
+        projects: next.map((entry) => ({
+          id: entry.id, name: entry.name, createdAt: entry.createdAt, savedAt: entry.savedAt,
+          legacy: entry.legacy === true, mode: normalizeProjectMode(entry.mode),
+        })),
+      };
+      changes.set(PROJECTS_KEY, JSON.stringify(index));
+
+      const originals = new Map();
+      for (const key of changes.keys()) originals.set(key, this.storage.getItem(key));
+      const writes = [...changes.entries()].filter(([key]) => key !== PROJECTS_KEY);
+      writes.push([PROJECTS_KEY, changes.get(PROJECTS_KEY)]);
+      const applied = [];
+      try {
+        for (const [key, value] of writes) {
+          if (value === null) this.storage.removeItem(key);
+          else this.storage.setItem(key, value);
+          applied.push(key);
+        }
+      } catch (err) {
+        for (const key of applied.reverse()) {
+          try {
+            const old = originals.get(key);
+            if (old === null) this.storage.removeItem(key);
+            else this.storage.setItem(key, old);
+          } catch (rollbackErr) { /* se intenta restaurar el resto de claves */ }
+        }
+        throw err;
+      }
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      this._fail(err);
+      return false;
+    }
+  }
+
+  downloadBackup(filename = 'probon-backup.probonbackup') {
+    const backup = this.createBackup();
+    if (!backup) return false;
+    try {
+      const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      this._fail(err);
+      return false;
+    }
   }
 
   migrateLegacy() {

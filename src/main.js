@@ -630,6 +630,55 @@ async function importProjectFromChooser(file) {
   }
 }
 
+function exportProjectBackupFromChooser() {
+  if (!projectLibrary) return false;
+  const stamp = new Date().toISOString().slice(0, 10);
+  if (!projectLibrary.downloadBackup(`probon-backup-${stamp}.probonbackup`)) {
+    toast(`No se pudo exportar la copia de seguridad: ${projectLibrary.lastError || 'error desconocido'}`);
+    return false;
+  }
+  toast('Copia de seguridad de todos los proyectos descargada.');
+  audio.ui('click');
+  return true;
+}
+
+async function importProjectBackupFromChooser(file) {
+  if (!projectLibrary || !file) return false;
+  let backup;
+  try {
+    const text = typeof file.text === 'function'
+      ? await file.text()
+      : await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+        reader.readAsText(file);
+      });
+    backup = JSON.parse(text);
+  } catch (err) {
+    toast(`Copia de seguridad incompleta o dañada. No se modificó ningún dato. ${err.message || ''}`.trim());
+    projectChooser?.refresh();
+    return false;
+  }
+  const validated = projectLibrary.validateBackup(backup);
+  if (!validated) {
+    toast(`Copia de seguridad incompleta o dañada. No se modificó ningún dato. ${projectLibrary.lastError || ''}`.trim());
+    projectChooser?.refresh();
+    return false;
+  }
+  const strategy = await projectChooser?.chooseBackupImportMode(validated.projects.length);
+  if (!strategy) return false;
+  if (!projectLibrary.importBackup(validated, strategy)) {
+    toast(`No se pudo importar la copia: ${projectLibrary.lastError || 'error de almacenamiento'}`);
+    projectChooser?.refresh();
+    return false;
+  }
+  audio.ui('click');
+  projectLibrary.setLaunch('chooser');
+  location.reload();
+  return true;
+}
+
 function isBlankProject() {
   return !!(game && game.mode === PROJECT_MODE_BLANK);
 }
@@ -2290,6 +2339,8 @@ async function boot() {
     onDelete: (id) => deleteProjectFromChooser(id),
     onHome: () => { closeProjectChooser(false); openHomeHub(); audio.ui('click'); },
     onImport: (file) => importProjectFromChooser(file),
+    onExportBackup: () => exportProjectBackupFromChooser(),
+    onImportBackup: (file) => importProjectBackupFromChooser(file),
   });
   engine.addFrameListener((e, dt) => {
     editor.frame(dt);
