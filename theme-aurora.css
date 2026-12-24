@@ -1108,6 +1108,23 @@ input[type="color"] { border: 1.5px solid var(--au-glass-line); border-radius: 8
 }
 .studio-insp-section { border-top-color: rgba(170, 204, 240, 0.12); }
 .studio-insp-section h3 { color: var(--pb-amber-2); }
+.blank-scene-row, .blank-tree-row {
+  border: 1.5px solid var(--au-glass-line); background: var(--au-panel-gradient-soft); border-radius: 14px;
+}
+.blank-scene-row.active, .blank-tree-row.selected {
+  border-color: var(--pb-amber); box-shadow: 0 0 0 1px rgba(255, 196, 107, 0.22), inset 0 1px 0 var(--au-glass-top);
+}
+.blank-tree-row.controlled { border-left: 3px solid var(--pb-amber); }
+.blank-tree-select strong { color: var(--pb-ink); }
+.blank-tree-select small, .blank-tree-branch { color: var(--pb-muted); }
+.blank-tree-visibility { border-color: var(--au-glass-line-strong); color: var(--pb-amber-2); background: rgba(255, 255, 255, 0.04); }
+.blank-scene-fields label { color: var(--pb-ink-2); }
+.blank-scene-fields input { border-color: var(--au-glass-line-strong); background: rgba(4, 10, 20, 0.55); color: var(--pb-ink); }
+.blank-prefab-prop { border-color: var(--au-glass-line); background: rgba(6, 14, 26, 0.55); }
+.blank-prefab-prop.modified { border-color: var(--pb-amber); background: rgba(255, 196, 107, 0.08); }
+.blank-prefab-prop.modified b { color: var(--pb-amber-2); }
+.blank-prefab-prop small { color: var(--pb-muted); }
+.blank-prefab-warning { color: var(--pb-coral) !important; }
 .studio-live-value { color: var(--pb-amber-2); }
 .studio-ai-title { color: var(--pb-ink); }
 .studio-ai-msg {
@@ -1163,6 +1180,18 @@ input[type="color"] { border: 1.5px solid var(--au-glass-line); border-radius: 8
   background: rgba(8, 18, 32, 0.86);
   color: var(--pb-ink-2);
 }
+.studio-test-bar {
+  border: 1px solid var(--au-glass-line-strong);
+  border-radius: 14px;
+  background:
+    linear-gradient(180deg, rgba(255, 255, 255, 0.06), transparent 50%),
+    linear-gradient(180deg, rgba(22, 42, 68, 0.97), rgba(8, 18, 33, 0.98));
+  color: var(--pb-ink);
+  box-shadow: 0 12px 28px rgba(0, 3, 10, 0.48);
+}
+.studio-test-bar.testing, .studio-test-bar.paused { border-color: var(--pb-amber-2); }
+.studio-test-bar select { background: rgba(6, 14, 26, 0.92); border: 1px solid var(--au-glass-line); color: var(--pb-ink); border-radius: 9px; }
+.studio-test-status { color: var(--pb-ink-2); }
 .studio-bottom {
   border: 1.5px solid var(--au-glass-line);
   border-radius: var(--pb-r);
@@ -1579,6 +1608,17 @@ input[type="color"] { border: 1.5px solid var(--au-glass-line); border-radius: 8
 #hubSettings span, #chooserHome span { color: var(--pb-sky); }
 #hubMultiplayer span { color: var(--pb-violet); }
 .home-hub .hub-foot { gap: 10px; }
+.home-hub .hub-stats {
+  background: var(--au-panel-gradient-soft);
+  border: 1.5px solid var(--au-glass-line);
+  border-radius: 18px 18px 8px 18px;
+  box-shadow: 0 12px 30px rgba(0, 3, 10, 0.35), inset 0 1px 0 var(--au-glass-top);
+}
+.home-hub .hub-stats-head strong { color: var(--pb-amber-2); }
+.home-hub .hub-stat { background: rgba(255, 255, 255, 0.055); border: 1px solid rgba(178, 210, 244, 0.12); }
+.home-hub .hub-stat-value { color: var(--pb-ink); }
+.home-hub .hub-stat-record { color: var(--pb-muted); }
+.home-hub .hub-stats-reset.confirm { border-color: var(--pb-coral); color: var(--pb-coral); }
 
 /* ---------- Pantalla de proyectos ---------- */
 .project-chooser {
@@ -1773,15 +1813,17 @@ input[type="color"] { border: 1.5px solid var(--au-glass-line); border-radius: 8
     width: min(1040px, 100%);
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(290px, 360px);
-    grid-template-rows: auto minmax(0, 1fr) auto;
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
     grid-template-areas:
       "head play"
+      "stats stats"
       "grid grid"
       "foot foot";
     gap: 14px 22px;
   }
   .home-hub .hub-head { grid-area: head; justify-content: flex-start; align-self: center; }
   .home-hub .hub-play { grid-area: play; align-self: center; width: 100%; min-height: 84px; }
+  .home-hub .hub-stats { grid-area: stats; }
   .home-hub .hub-grid { grid-area: grid; align-content: center; }
   .home-hub .hub-foot {
     grid-area: foot;

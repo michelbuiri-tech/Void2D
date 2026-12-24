@@ -435,6 +435,10 @@ input[type="range"] { min-height: 32px; }
 .studio-viewport { box-shadow: inset 0 0 0 1.5px rgba(255, 180, 92, 0.35), 0 14px 36px rgba(0, 4, 10, 0.4); border-radius: var(--pb-r); }
 .studio-viewport-tag { background: rgba(8, 17, 26, 0.9); border: 1px solid rgba(63, 224, 179, 0.38); color: var(--pb-ink); font-size: 10px; letter-spacing: 0.1em; padding: 6px 11px; border-radius: 999px; box-shadow: 0 4px 12px rgba(0, 4, 10, 0.4); }
 .studio-viewport-corner { background: rgba(8, 17, 26, 0.88); border: 1px solid var(--pb-line); color: var(--pb-ink-2); border-radius: 10px; font-variant-numeric: tabular-nums; }
+.studio-test-bar { background: linear-gradient(180deg, rgba(20, 36, 51, 0.97), rgba(12, 24, 36, 0.97)); border: 1.5px solid var(--pb-line-3); color: var(--pb-ink); border-radius: 14px; box-shadow: 0 10px 24px rgba(0, 4, 10, 0.45); }
+.studio-test-bar.testing, .studio-test-bar.paused { border-color: var(--pb-amber); }
+.studio-test-bar select { background: rgba(6, 13, 20, 0.85); border: 1.5px solid var(--pb-line-2); color: var(--pb-ink); border-radius: 9px; }
+.studio-test-status { color: var(--pb-ink-2); }
 .studio-mobile-dock { background: rgba(11, 22, 33, 0.96); border-bottom: 1.5px solid var(--pb-line); gap: 5px; padding: 6px 8px; }
 .studio-mobile-dock button { background: rgba(20, 36, 51, 0.7); border: 1.5px solid var(--pb-line); border-radius: 11px; color: var(--pb-ink-2); min-height: 52px; font-weight: 700; }
 .studio-mobile-dock button:hover { color: var(--pb-ink); border-color: var(--pb-line-3); }
@@ -559,6 +563,17 @@ input[type="range"] { min-height: 32px; }
 .hub-tile-copy b { font-size: 14.5px; color: var(--pb-ink); font-weight: 750; letter-spacing: 0.01em; }
 .hub-tile-copy small { font-size: 11.5px; color: var(--pb-muted); }
 .hub-foot { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
+.home-hub .hub-stats {
+  background: linear-gradient(180deg, rgba(20, 36, 51, 0.85), rgba(15, 28, 40, 0.85));
+  border-color: var(--pb-line);
+  border-radius: 16px 16px 6px 16px;
+  box-shadow: 0 3px 0 rgba(2, 7, 12, 0.6);
+}
+.home-hub .hub-stats-head strong { color: var(--pb-amber-2); }
+.home-hub .hub-stat { background: rgba(255, 180, 92, 0.07); border: 1px solid rgba(188, 214, 228, 0.1); }
+.home-hub .hub-stat-value { color: var(--pb-ink); }
+.home-hub .hub-stat-record { color: var(--pb-muted); }
+.home-hub .hub-stats-reset.confirm { border-color: var(--pb-coral); color: var(--pb-coral); }
 .hub-mini {
   min-height: 50px; gap: 8px; border-radius: 14px 14px 6px 14px;
   border: 1.5px solid var(--pb-line);
@@ -726,6 +741,25 @@ input[type="range"] { min-height: 32px; }
   border: 1.5px solid var(--pb-line-2); background: rgba(6, 13, 20, 0.85); color: var(--pb-ink); font-size: 13px;
 }
 .blank-scene-section .tool-row { flex-wrap: wrap; gap: 6px; }
+.blank-scene-meta { color: var(--pb-muted); }
+.blank-scene-row, .blank-tree-row {
+  border: 1.5px solid var(--pb-line); background: rgba(20, 36, 51, 0.75); border-radius: 12px;
+}
+.blank-scene-row.active, .blank-tree-row.selected {
+  border-color: var(--pb-amber); background: rgba(28, 49, 67, 0.92);
+  box-shadow: inset 0 0 0 1px rgba(255, 180, 92, 0.2);
+}
+.blank-tree-row.controlled { border-left: 3px solid var(--pb-amber); }
+.blank-tree-select strong { color: var(--pb-ink); }
+.blank-tree-select small, .blank-tree-branch { color: var(--pb-muted); }
+.blank-tree-visibility { border-color: var(--pb-line-2); color: var(--pb-amber-2); }
+.blank-scene-fields label { color: var(--pb-amber-2); }
+.blank-scene-fields input { border-color: var(--pb-line-2); background: rgba(6, 13, 20, 0.85); color: var(--pb-ink); }
+.blank-prefab-prop { border-color: var(--pb-line); background: rgba(8, 17, 26, 0.65); }
+.blank-prefab-prop.modified { border-color: var(--pb-amber); background: rgba(255, 180, 92, 0.08); }
+.blank-prefab-prop.modified b { color: var(--pb-amber-2); }
+.blank-prefab-prop small { color: var(--pb-muted); }
+.blank-prefab-warning { color: var(--pb-coral) !important; }
 #app.force-landscape .blank-test-bar { top: calc(var(--topbar-h) + 8px); padding: 6px 8px 6px 12px; gap: 8px; }
 #app.force-landscape .blank-test-hint { font-size: 11px; }
 #app.force-landscape .blank-test-bar .btn { min-height: 38px; }

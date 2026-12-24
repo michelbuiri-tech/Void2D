@@ -546,8 +546,10 @@ function makeNoiseCanvas(size = 128) {
 }
 
 function frameToCanvas(atlas, name, size = 64) {
-  if (!atlas || !atlas.canvas || !atlas.frames || !atlas.frames[name]) return null;
+  if (!atlas || !atlas.frames || !atlas.frames[name]) return null;
   const frame = atlas.frames[name];
+  const source = typeof atlas.frameCanvas === 'function' ? atlas.frameCanvas(frame) : atlas.canvas;
+  if (!source) return null;
   const c = document.createElement('canvas');
   c.width = size;
   c.height = size;
@@ -557,7 +559,7 @@ function frameToCanvas(atlas, name, size = 64) {
   const scale = Math.max(1, Math.floor((size - pad * 2) / Math.max(frame.w, frame.h)));
   const w = frame.w * scale;
   const h = frame.h * scale;
-  ctx.drawImage(atlas.canvas, frame.x, frame.y, frame.w, frame.h, Math.floor((size - w) / 2), Math.floor((size - h) / 2), w, h);
+  ctx.drawImage(source, frame.x, frame.y, frame.w, frame.h, Math.floor((size - w) / 2), Math.floor((size - h) / 2), w, h);
   return c;
 }
 

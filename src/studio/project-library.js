@@ -4,6 +4,7 @@
 // borrar el original, que se sigue usando como proyecto antiguo.
 import { ProjectStore, PROJECT_KEY, PROJECT_FORMAT } from './project-store.js';
 import { normalizeProjectMode, PROJECT_MODE_COLONY } from './project-mode.js';
+import { isValidSessionStatsRecord } from '../core/session-stats.js';
 
 export const PROJECTS_KEY = 'probon.projects.v1';
 export const PROJECTS_FORMAT = 'probon-projects';
@@ -14,9 +15,11 @@ export const PROJECT_BACKUP_VERSION = 1;
 export const PROJECT_KEY_PREFIX = 'probon.project.v1:';
 export const GAME_SAVE_PREFIX = 'probon.probony.save:';
 export const VERSIONS_PREFIX = 'probon.project.versions:';
+export const STATS_PREFIX = 'probon.project.stats:';
 export const LEGACY_PROJECT_ID = 'legacy';
 export const LEGACY_GAME_SAVE_KEY = 'probon.probony.save';
 export const LEGACY_VERSIONS_KEY = 'probon.project.versions';
+export const LEGACY_STATS_KEY = 'probon.project.stats';
 export const LAUNCH_KEY = 'probon.launch';
 
 function cleanName(value) {
@@ -29,11 +32,12 @@ function isRecord(value) {
 
 function storageKeysFor(entry) {
   return entry.legacy
-    ? { project: PROJECT_KEY, save: LEGACY_GAME_SAVE_KEY, versions: LEGACY_VERSIONS_KEY }
+    ? { project: PROJECT_KEY, save: LEGACY_GAME_SAVE_KEY, versions: LEGACY_VERSIONS_KEY, stats: LEGACY_STATS_KEY }
     : {
       project: PROJECT_KEY_PREFIX + entry.id,
       save: GAME_SAVE_PREFIX + entry.id,
       versions: VERSIONS_PREFIX + entry.id,
+      stats: STATS_PREFIX + entry.id,
     };
 }
 
@@ -204,6 +208,12 @@ export class ProjectLibrary {
     return entry && entry.legacy ? LEGACY_VERSIONS_KEY : VERSIONS_PREFIX + id;
   }
 
+  statsKey(id) {
+    if (!id) return LEGACY_STATS_KEY;
+    const entry = this._entry(this._ensure().projects, id);
+    return entry && entry.legacy ? LEGACY_STATS_KEY : STATS_PREFIX + id;
+  }
+
   setActive(id) {
     const idx = this._ensure();
     if (id && !this._entry(idx.projects, id)) {
@@ -319,10 +329,12 @@ export class ProjectLibrary {
         this.storage.removeItem(PROJECT_KEY);
         this.storage.removeItem(LEGACY_GAME_SAVE_KEY);
         this.storage.removeItem(LEGACY_VERSIONS_KEY);
+        this.storage.removeItem(LEGACY_STATS_KEY);
       } else {
         this.storage.removeItem(PROJECT_KEY_PREFIX + id);
         this.storage.removeItem(GAME_SAVE_PREFIX + id);
         this.storage.removeItem(VERSIONS_PREFIX + id);
+        this.storage.removeItem(STATS_PREFIX + id);
       }
     } catch (err) { /* los datos sueltos no impiden borrar de la lista */ }
     this.lastError = null;
@@ -377,7 +389,10 @@ export class ProjectLibrary {
         const versionsRaw = this.storage.getItem(keys.versions);
         const versions = versionsRaw === null ? null : JSON.parse(versionsRaw);
         if (versions !== null && !validVersions(versions)) throw new Error(`Las versiones de «${entry.name}» están dañadas.`);
-        return { entry: { ...entry }, project, gameSave, versions };
+        const statsRaw = this.storage.getItem(keys.stats);
+        const stats = statsRaw === null ? null : JSON.parse(statsRaw);
+        if (stats !== null && !isValidSessionStatsRecord(stats)) throw new Error(`Las estadísticas de «${entry.name}» están dañadas.`);
+        return { entry: { ...entry }, project, gameSave, versions, stats };
       });
       const backup = {
         format: PROJECT_BACKUP_FORMAT,
@@ -433,7 +448,14 @@ export class ProjectLibrary {
         if (item.versions !== null && !validVersions(item.versions)) {
           throw new Error(`Las versiones de «${rawEntry.name}» están incompletas o dañadas.`);
         }
-        projects.push({ entry, project: item.project, gameSave: item.gameSave, versions: item.versions });
+        const hasStats = Object.prototype.hasOwnProperty.call(item, 'stats');
+        if (hasStats && item.stats !== null && !isValidSessionStatsRecord(item.stats)) {
+          throw new Error(`Las estadísticas de «${rawEntry.name}» están incompletas o dañadas.`);
+        }
+        projects.push({
+          entry, project: item.project, gameSave: item.gameSave, versions: item.versions,
+          stats: hasStats && item.stats !== null ? item.stats : null,
+        });
       }
       if (backup.activeId && !ids.has(backup.activeId)) throw new Error('La copia de seguridad señala un proyecto activo que no existe.');
       this.lastError = null;
@@ -483,17 +505,21 @@ export class ProjectLibrary {
           changes.set(keys.project, null);
           changes.set(keys.save, null);
           changes.set(keys.versions, null);
+          changes.set(keys.stats, null);
         }
         // También limpia las claves antiguas que pudieran quedar sin entrada en el índice.
         changes.set(PROJECT_KEY, null);
         changes.set(LEGACY_GAME_SAVE_KEY, null);
         changes.set(LEGACY_VERSIONS_KEY, null);
+        changes.set(LEGACY_STATS_KEY, null);
       }
       for (const item of clean.projects) {
         const keys = storageKeysFor(item.entry);
         changes.set(keys.project, JSON.stringify(item.project));
         changes.set(keys.save, item.gameSave === null ? null : JSON.stringify(item.gameSave));
         changes.set(keys.versions, item.versions === null ? null : JSON.stringify(item.versions));
+        if (item.stats) changes.set(keys.stats, JSON.stringify(item.stats));
+        else if (strategy === 'replace') changes.set(keys.stats, null);
       }
       const index = {
         format: PROJECTS_FORMAT,

@@ -10,7 +10,7 @@ export const ENGINE_CODE_FILE = 'codigo-del-motor.pbs';
 
 export const ENGINE_CODE_TEMPLATE = `// Código del motor · ProbonScript
 // Se ejecuta dentro de Probon con game, engine, studio, editor, graph, gallery,
-// optimizer, ui, audio, mods, player() y toast(msg).
+// optimizer, ui, audio, mods, player(), toast(msg) y changeScene(nombre).
 // FreeMilk y FreeBuff reciben este texto en el prompt y pueden reemplazarlo o
 // ejecutarlo con el comando run_code.
 
@@ -136,6 +136,11 @@ export class EngineCode {
       log: (...args) => runner._log(args),
       onError: (err) => runner._hookError(err),
       toast: (message) => { if (studio?.onToast) studio.onToast(String(message ?? '')); },
+      changeScene: (ref) => {
+        const g = runner.game;
+        try { return !!(g && typeof g.changeScene === 'function' && g.changeScene(ref)); }
+        catch (err) { return false; }
+      },
       player: () => {
         const g = runner.game;
         try {

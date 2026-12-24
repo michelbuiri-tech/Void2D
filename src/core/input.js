@@ -1,10 +1,14 @@
 // Entrada de Probon: teclado remapeable, ratón, táctil y mando.
 import { localPointer } from '../ui/orientation.js';
+import {
+  PROJECT_ACTIONS, defaultProjectActions, normalizeActionBindings,
+} from './actions.js';
 const DEFAULT_BINDINGS = {
   up: ['KeyW', 'ArrowUp'],
   down: ['KeyS', 'ArrowDown'],
   left: ['KeyA', 'ArrowLeft'],
   right: ['KeyD', 'ArrowRight'],
+  jump: ['Space'],
   interact: ['KeyE'],
   attack: ['Space'],
   craft: ['Tab'],
@@ -31,6 +35,7 @@ const ACTION_LABELS = {
   down: 'Abajo',
   left: 'Izquierda',
   right: 'Derecha',
+  jump: 'Saltar',
   interact: 'Interactuar',
   attack: 'Atacar / cavar',
   craft: 'Crafteo',
@@ -46,6 +51,19 @@ export class Input {
     this.renderer = renderer;
     this.bindings = {};
     for (const [action, keys] of Object.entries(DEFAULT_BINDINGS)) this.bindings[action] = keys.slice();
+    this.projectActions = defaultProjectActions();
+    this.gamepadBindings = {};
+    for (const [idxStr, action] of Object.entries(GAMEPAD_ACTIONS)) {
+      if (!this.gamepadBindings[action]) this.gamepadBindings[action] = [];
+      this.gamepadBindings[action].push(Number(idxStr));
+    }
+    this.touchBindings = {};
+    for (const action of PROJECT_ACTIONS) {
+      this.gamepadBindings[action] = this.projectActions[action].buttons.slice();
+      this.touchBindings[action] = this.projectActions[action].touch;
+    }
+    this.virtualDown = new Set();
+    this.virtualPressed = new Set();
     this.down = new Set();
     this.pressedSet = new Set();
     this.releasedSet = new Set();
@@ -95,6 +113,57 @@ export class Input {
     const out = {};
     for (const [action, keys] of Object.entries(this.bindings)) out[action] = keys.slice();
     return out;
+  }
+
+  // Vincula las acciones del proyecto a teclado, mando y controles táctiles.
+  setActionBindings(raw) {
+    const actions = normalizeActionBindings(raw);
+    for (const action of PROJECT_ACTIONS) {
+      this.bindings[action] = actions[action].keys.slice();
+      this.gamepadBindings[action] = actions[action].buttons.slice();
+      this.touchBindings[action] = actions[action].touch;
+    }
+    this.projectActions = actions;
+    return actions;
+  }
+
+  exportActionBindings() {
+    const out = {};
+    for (const action of PROJECT_ACTIONS) {
+      out[action] = {
+        keys: (this.bindings[action] || []).slice(),
+        buttons: (this.gamepadBindings[action] || []).slice(),
+        touch: this.touchBindings[action] || '',
+      };
+    }
+    return normalizeActionBindings(out);
+  }
+
+  touchJoystickEnabled() {
+    for (const action of ['left', 'right', 'up', 'down']) {
+      if (this.touchBindings[action] === 'joystick') return true;
+    }
+    return false;
+  }
+
+  touchButtonEnabled(action) {
+    return this.touchBindings[action] === 'button';
+  }
+
+  // Botones táctiles (como Saltar): mantienen la acción pulsada y generan un
+  // flanco de pulsación hasta el siguiente tick.
+  virtualAction(action, down) {
+    const name = String(action || '');
+    if (!name) return false;
+    if (down) {
+      if (!this.virtualDown.has(name)) {
+        this.virtualDown.add(name);
+        this.virtualPressed.add(name);
+      }
+    } else {
+      this.virtualDown.delete(name);
+    }
+    return true;
   }
 
   rebind(action, code) {
@@ -233,6 +302,7 @@ export class Input {
     const keys = this.bindings[action] || [];
     for (const code of keys) if (this.down.has(code)) return true;
     if (this.gamepadDown.has(action)) return true;
+    if (this.virtualDown.has(action)) return true;
     return false;
   }
 
@@ -240,7 +310,9 @@ export class Input {
     if (this.blockGameInput) return false;
     const keys = this.bindings[action] || [];
     for (const code of keys) if (this.pressedSet.has(code)) return true;
-    return this.gamepadPressed.has(action);
+    if (this.gamepadPressed.has(action)) return true;
+    if (this.virtualPressed.has(action)) return true;
+    return false;
   }
 
   released(action) {
@@ -257,7 +329,7 @@ export class Input {
     if (this.isDown('up')) y -= 1;
     if (this.isDown('down')) y += 1;
     // táctil: joystick virtual en la mitad izquierda
-    if (this.touchMove.active) {
+    if (this.touchMove.active && this.touchJoystickEnabled()) {
       const dz = 12;
       if (Math.abs(this.touchMove.dx) > dz) x += Math.sign(this.touchMove.dx);
       if (Math.abs(this.touchMove.dy) > dz) y += Math.sign(this.touchMove.dy);
@@ -292,9 +364,11 @@ export class Input {
     const gp = this.gamepad();
     if (gp) {
       const nowDown = new Set();
-      for (const [idxStr, action] of Object.entries(GAMEPAD_ACTIONS)) {
-        const b = gp.buttons[Number(idxStr)];
-        if (b && (b.pressed || b.value > 0.5)) nowDown.add(action);
+      for (const [action, buttons] of Object.entries(this.gamepadBindings)) {
+        for (const idx of buttons) {
+          const b = gp.buttons[Number(idx)];
+          if (b && (b.pressed || b.value > 0.5)) { nowDown.add(action); break; }
+        }
       }
       for (const action of nowDown) if (!this.gamepadDown.has(action)) this.gamepadPressed.add(action);
       for (const action of this.gamepadDown) if (!nowDown.has(action)) this.releasedSet.add(action);
@@ -308,6 +382,7 @@ export class Input {
     this.pressedSet.clear();
     this.releasedSet.clear();
     this.gamepadPressed.clear();
+    this.virtualPressed.clear();
   }
 
   // ---- utilidades para la interfaz de remapeo ----

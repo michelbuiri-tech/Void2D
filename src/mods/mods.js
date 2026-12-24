@@ -90,6 +90,10 @@ export class ModManager {
       // player devuelve un objeto con getters en vivo; world es el mundo actual.
       get player() { return manager._scriptPlayer(); },
       get world() { return game && game.world ? game.world : null; },
+      changeScene: (ref) => {
+        try { return !!(game && typeof game.changeScene === 'function' && game.changeScene(ref)); }
+        catch (err) { return false; }
+      },
       defineItem: (...args) => {
         const result = game.defineModItem(...args);
         if (result === false) {

@@ -689,40 +689,156 @@ function buildLightTexture() {
 }
 
 export function createAtlas() {
-  const canvas = document.createElement('canvas');
-  canvas.width = ATLAS_SIZE;
-  canvas.height = ATLAS_SIZE;
-  const ctx = canvas.getContext('2d');
-  ctx.imageSmoothingEnabled = false;
-  ctx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
   const frames = {};
   const byId = [];
-  let cx = 2, cy = 2, rowH = 0;
+  const freeIds = [];
+  const pages = [];
 
-  function add(name, w, h, ax, ay, draw) {
+  function createPage(kind = 'base') {
+    const canvas = document.createElement('canvas');
+    canvas.width = ATLAS_SIZE;
+    canvas.height = ATLAS_SIZE;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, ATLAS_SIZE, ATLAS_SIZE);
+    const normalCanvas = document.createElement('canvas');
+    normalCanvas.width = ATLAS_SIZE / 2;
+    normalCanvas.height = ATLAS_SIZE / 2;
+    const nctx = normalCanvas.getContext('2d');
+    nctx.imageSmoothingEnabled = false;
+    const page = {
+      kind,
+      canvas,
+      ctx,
+      normalCanvas,
+      nctx,
+      cursor: { cx: 2, cy: 2, rowH: 0 },
+      extCursor: null,
+      extUsed: false,
+      dirtyNormal: true,
+    };
+    pages.push(page);
+    return page;
+  }
+
+  createPage('base');
+  const canvas = pages[0].canvas;
+  const normalCanvas = pages[0].normalCanvas;
+
+  function shelfAttempt(cursor, w, h) {
+    let cx = cursor.cx;
+    let cy = cursor.cy;
+    let rowH = cursor.rowH;
     if (cx + w + 2 > ATLAS_SIZE) {
       cx = 2;
       cy += rowH + 2;
       rowH = 0;
     }
+    if (cy + h + 2 > ATLAS_SIZE || cx + w + 2 > ATLAS_SIZE) return null;
+    return { x: cx, y: cy, cx: cx + w + 2, cy, rowH: Math.max(rowH, h) };
+  }
+
+  function commitCursor(cursor, fit) {
+    cursor.cx = fit.cx;
+    cursor.cy = fit.cy;
+    cursor.rowH = fit.rowH;
+  }
+
+  // Los frames propios del motor (tiles, personajes, Wang…) usan páginas base.
+  function allocatePersistent(w, h) {
+    const first = pages[0];
+    if (!first.extUsed) {
+      const fit = shelfAttempt(first.cursor, w, h);
+      if (fit) {
+        commitCursor(first.cursor, fit);
+        return { page: first, x: fit.x, y: fit.y };
+      }
+    }
+    for (let i = 1; i < pages.length; i++) {
+      const page = pages[i];
+      if (page.kind !== 'base') continue;
+      const fit = shelfAttempt(page.cursor, w, h);
+      if (fit) {
+        commitCursor(page.cursor, fit);
+        return { page, x: fit.x, y: fit.y };
+      }
+    }
+    const page = createPage('base');
+    const fit = shelfAttempt(page.cursor, w, h);
+    if (!fit) throw new Error(`Atlas: el frame (${w}×${h}) no cabe en una página de ${ATLAS_SIZE}×${ATLAS_SIZE}.`);
+    commitCursor(page.cursor, fit);
+    return { page, x: fit.x, y: fit.y };
+  }
+
+  // Las hojas externas aprovechan el hueco libre de la primera página y, al
+  // llenarse, se reparten en páginas adicionales.
+  function allocateExternal(w, h) {
+    const first = pages[0];
+    const firstCursor = first.extCursor || { ...first.cursor };
+    const firstFit = shelfAttempt(firstCursor, w, h);
+    if (firstFit) {
+      commitCursor(firstCursor, firstFit);
+      first.extCursor = firstCursor;
+      first.extUsed = true;
+      return { page: first, x: firstFit.x, y: firstFit.y };
+    }
+    for (let i = 1; i < pages.length; i++) {
+      const page = pages[i];
+      if (page.kind !== 'external') continue;
+      const fit = shelfAttempt(page.cursor, w, h);
+      if (fit) {
+        commitCursor(page.cursor, fit);
+        return { page, x: fit.x, y: fit.y };
+      }
+    }
+    const page = createPage('external');
+    const fit = shelfAttempt(page.cursor, w, h);
+    if (!fit) throw new Error(`Atlas externo: el frame (${w}×${h}) no cabe en una página de ${ATLAS_SIZE}×${ATLAS_SIZE}.`);
+    commitCursor(page.cursor, fit);
+    return { page, x: fit.x, y: fit.y };
+  }
+
+  function allocateId() {
+    return freeIds.length ? freeIds.shift() : byId.length;
+  }
+
+  function pageIndex(page) {
+    const idx = pages.indexOf(page);
+    return idx >= 0 ? idx : 0;
+  }
+
+  function refreshPageNormal(page) {
+    if (!page) return;
+    const fresh = buildNormalAtlas(page.canvas, page.normalCanvas.width);
+    page.nctx.clearRect(0, 0, page.normalCanvas.width, page.normalCanvas.height);
+    page.nctx.drawImage(fresh, 0, 0);
+    page.dirtyNormal = false;
+  }
+
+  function refreshDirtyNormals() {
+    for (const page of pages) {
+      if (page.dirtyNormal) refreshPageNormal(page);
+    }
+  }
+
+  function add(name, w, h, ax, ay, draw, options = {}) {
+    const external = !!options.external;
     const tmp = document.createElement('canvas');
     tmp.width = w;
     tmp.height = h;
     const c = tmp.getContext('2d');
     c.imageSmoothingEnabled = false;
     draw(c);
-    if (cy + h + 2 > ATLAS_SIZE) {
-      // Si el atlas se llenara, se reduce el tamaño del frame; con el set
-      // actual entra de sobra, pero se deja una salvaguarda.
-      console.warn('Probon atlas: frame fuera de límites', name);
-    }
-    ctx.drawImage(tmp, cx, cy);
-    const id = byId.length;
-    const frame = { id, name, x: cx, y: cy, w, h, ax, ay };
+    const place = external ? allocateExternal(w, h) : allocatePersistent(w, h);
+    place.page.ctx.drawImage(tmp, place.x, place.y);
+    place.page.dirtyNormal = true;
+    const frame = {
+      id: allocateId(), name, x: place.x, y: place.y, w, h, ax, ay,
+      page: pageIndex(place.page), external,
+    };
     frames[name] = frame;
-    byId.push(frame);
-    cx += w + 2;
-    rowH = Math.max(rowH, h);
+    byId[frame.id] = frame;
+    return frame;
   }
 
   // Tiles animados y variantes.
@@ -832,7 +948,7 @@ export function createAtlas() {
     }
   });
 
-  const normalCanvas = buildNormalAtlas(canvas, 512);
+  refreshDirtyNormals();
   const lightCanvas = buildLightTexture();
 
   // Nombres de frames por tile precalculados: frameForTile no crea arrays.
@@ -872,16 +988,9 @@ export function createAtlas() {
     return frames[`item_${itemId}`] ? `item_${itemId}` : 'item_wood';
   }
 
-  function refreshNormalMap() {
-    const fresh = buildNormalAtlas(canvas, normalCanvas.width);
-    const nctx = normalCanvas.getContext('2d');
-    nctx.clearRect(0, 0, normalCanvas.width, normalCanvas.height);
-    nctx.drawImage(fresh, 0, 0);
-  }
-
   // Registra o reimporta frames de un PNG externo en el atlas. Reutiliza el id
-  // y la región del frame cuando el nombre y el tamaño coinciden, de modo que
-  // los sprites ya creados ven el contenido nuevo sin reiniciar.
+  // y la región del frame cuando el nombre y el tamaño coinciden, y reparte
+  // las hojas entre varias páginas de 1024×1024 cuando la actual se llena.
   function registerExternalFrames(image, specs) {
     if (!image) throw new Error('Atlas externo: falta la imagen PNG.');
     const iw = Math.round(Number(image.naturalWidth ?? image.width ?? 0));
@@ -889,8 +998,7 @@ export function createAtlas() {
     if (!(iw > 0) || !(ih > 0)) throw new Error('Atlas externo: el PNG no tiene dimensiones válidas.');
     const list = Array.isArray(specs) ? specs : [];
     if (!list.length) throw new Error('Atlas externo: el JSON no contiene frames.');
-    let px = cx, py = cy, ph = rowH;
-    const plan = [];
+    const entries = [];
     const names = new Set();
     for (const raw of list) {
       if (!raw || typeof raw !== 'object') throw new Error('Atlas externo: frame inválido.');
@@ -906,56 +1014,175 @@ export function createAtlas() {
         throw new Error(`Atlas externo: el frame "${name}" se sale del PNG ${iw}×${ih}; revisa tamaño y márgenes.`);
       }
       if (sw + 4 > ATLAS_SIZE || sh + 4 > ATLAS_SIZE) {
-        throw new Error(`Atlas externo: el frame "${name}" (${sw}×${sh}) no cabe en el atlas de ${ATLAS_SIZE}×${ATLAS_SIZE}.`);
+        throw new Error(`Atlas externo: el frame "${name}" (${sw}×${sh}) no cabe en una página de ${ATLAS_SIZE}×${ATLAS_SIZE}.`);
       }
       const existing = Object.prototype.hasOwnProperty.call(frames, name) ? frames[name] : null;
-      if (existing && existing.w === sw && existing.h === sh) {
-        plan.push({ name, sx, sy, sw, sh, existing, dx: existing.x, dy: existing.y, reuse: true });
+      entries.push({ name, sx, sy, sw, sh, existing });
+    }
+    const plan = [];
+    for (const entry of entries) {
+      const existing = entry.existing;
+      if (existing && existing.w === entry.sw && existing.h === entry.sh) {
+        plan.push({ ...entry, pageIndex: existing.page, dx: existing.x, dy: existing.y, reuse: true });
         continue;
       }
-      if (px + sw + 2 > ATLAS_SIZE) { px = 2; py += ph + 2; ph = 0; }
-      if (py + sh + 2 > ATLAS_SIZE) {
-        const free = Math.max(0, ATLAS_SIZE - py - 2);
-        throw new Error(`Atlas externo: no hay espacio para el frame "${name}" (${sw}×${sh}); quedan ${free}px de alto y necesita ${sh + 2}px.`);
-      }
-      plan.push({ name, sx, sy, sw, sh, existing, dx: px, dy: py, reuse: false });
-      px += sw + 2;
-      ph = Math.max(ph, sh);
+      const place = allocateExternal(entry.sw, entry.sh);
+      plan.push({ ...entry, pageIndex: pageIndex(place.page), dx: place.x, dy: place.y, reuse: false });
     }
     let added = 0, updated = 0;
     for (const item of plan) {
-      ctx.clearRect(item.dx, item.dy, item.sw, item.sh);
-      ctx.drawImage(image, item.sx, item.sy, item.sw, item.sh, item.dx, item.dy, item.sw, item.sh);
+      const page = pages[item.pageIndex] || pages[0];
+      if (item.existing && !item.reuse) {
+        const old = item.existing;
+        const oldPage = pages[old.page];
+        if (oldPage) {
+          oldPage.ctx.clearRect(old.x, old.y, old.w, old.h);
+          oldPage.dirtyNormal = true;
+        }
+      }
+      page.ctx.clearRect(item.dx, item.dy, item.sw, item.sh);
+      page.ctx.drawImage(image, item.sx, item.sy, item.sw, item.sh, item.dx, item.dy, item.sw, item.sh);
+      page.dirtyNormal = true;
       if (item.reuse) {
         updated++;
         continue;
       }
       if (item.existing) {
         const old = item.existing;
-        if (old.x !== item.dx || old.y !== item.dy || old.w !== item.sw || old.h !== item.sh) {
-          ctx.clearRect(old.x, old.y, old.w, old.h);
-          old.x = item.dx; old.y = item.dy; old.w = item.sw; old.h = item.sh;
-          old.ax = Math.floor(item.sw / 2);
-          old.ay = Math.floor(item.sh / 2);
-        }
+        old.page = item.pageIndex;
+        old.x = item.dx; old.y = item.dy; old.w = item.sw; old.h = item.sh;
+        old.ax = Math.floor(item.sw / 2);
+        old.ay = Math.floor(item.sh / 2);
         updated++;
       } else {
         const frame = {
-          id: byId.length, name: item.name, x: item.dx, y: item.dy, w: item.sw, h: item.sh,
+          id: allocateId(), name: item.name, x: item.dx, y: item.dy, w: item.sw, h: item.sh,
           ax: Math.floor(item.sw / 2), ay: Math.floor(item.sh / 2),
+          page: item.pageIndex, external: true,
         };
         frames[item.name] = frame;
-        byId.push(frame);
+        byId[frame.id] = frame;
         added++;
       }
     }
-    cx = px; cy = py; rowH = ph;
-    refreshNormalMap();
-    return { added, updated, names: plan.map((item) => item.name) };
+    refreshDirtyNormals();
+    return { added, updated, names: plan.map((item) => item.name), pages: pages.length };
   }
 
-  // Genera bajo demanda las 16 piezas Wang de un par base → borde. Devuelve
-  // ok:false si el atlas no tiene espacio, para que el render use el fallback.
+  // Devuelve el atlas externo a sus frames base: borra los frames de hojas
+  // importadas, limpia sus regiones y elimina las páginas que quedaron vacías.
+  function resetExternalPages() {
+    let removedFrames = 0;
+    for (const name of Object.keys(frames)) {
+      const frame = frames[name];
+      if (!frame || !frame.external) continue;
+      const page = pages[frame.page];
+      if (page) {
+        page.ctx.clearRect(frame.x, frame.y, frame.w, frame.h);
+        page.dirtyNormal = true;
+      }
+      delete frames[name];
+      if (byId[frame.id] === frame) {
+        byId[frame.id] = null;
+        freeIds.push(frame.id);
+      }
+      removedFrames++;
+    }
+    const persistentPages = new Set();
+    for (const name of Object.keys(frames)) {
+      const frame = frames[name];
+      if (frame && !frame.external) persistentPages.add(frame.page);
+    }
+    const oldPages = pages.slice();
+    const kept = [];
+    const remap = new Map();
+    for (let i = 0; i < oldPages.length; i++) {
+      const page = oldPages[i];
+      if (page.kind === 'external' && i !== 0 && !persistentPages.has(i)) continue;
+      remap.set(i, kept.length);
+      kept.push(page);
+    }
+    const removedPages = oldPages.length - kept.length;
+    if (removedPages) {
+      pages.length = 0;
+      for (const page of kept) pages.push(page);
+      for (const name of Object.keys(frames)) {
+        const frame = frames[name];
+        if (!frame) continue;
+        const next = remap.get(frame.page);
+        if (next !== undefined) frame.page = next;
+      }
+    }
+    const first = pages[0];
+    if (first) {
+      first.extCursor = null;
+      first.extUsed = false;
+    }
+    refreshDirtyNormals();
+    return { removedFrames, removedPages, pages: pages.length };
+  }
+
+  function stats() {
+    const usedPages = new Set();
+    const externalUsedPages = new Set();
+    let frameCount = 0;
+    let externalFrames = 0;
+    for (const name of Object.keys(frames)) {
+      const frame = frames[name];
+      if (!frame) continue;
+      frameCount++;
+      usedPages.add(frame.page);
+      if (frame.external) {
+        externalFrames++;
+        externalUsedPages.add(frame.page);
+      }
+    }
+    const pageCount = pages.length;
+    const occupiedPages = usedPages.size;
+    const pageBytes = ATLAS_SIZE * ATLAS_SIZE * 4 + (ATLAS_SIZE / 2) * (ATLAS_SIZE / 2) * 4;
+    const memoryBytes = pageCount * pageBytes;
+    const occupiedBytes = occupiedPages * pageBytes;
+    return {
+      pages: pageCount,
+      pageCount,
+      occupiedPages,
+      externalPages: externalUsedPages.size,
+      basePages: Math.max(0, occupiedPages - externalUsedPages.size),
+      frames: frameCount,
+      externalFrames,
+      baseFrames: frameCount - externalFrames,
+      pageBytes,
+      memoryBytes,
+      memoryMB: memoryBytes / (1024 * 1024),
+      occupiedBytes,
+      occupiedMB: occupiedBytes / (1024 * 1024),
+      atlasSize: ATLAS_SIZE,
+    };
+  }
+
+  function frameCanvas(frame) {
+    if (!frame) return canvas;
+    const page = pages[frame.page] || pages[0];
+    return page ? page.canvas : canvas;
+  }
+
+  function frameNormalCanvas(frame) {
+    if (!frame) return normalCanvas;
+    const page = pages[frame.page] || pages[0];
+    return page ? page.normalCanvas : normalCanvas;
+  }
+
+  function pageCanvas(index) {
+    const page = pages[index] || pages[0];
+    return page ? page.canvas : canvas;
+  }
+
+  function pageNormalCanvas(index) {
+    const page = pages[index] || pages[0];
+    return page ? page.normalCanvas : normalCanvas;
+  }
+
+  // Genera bajo demanda las 16 piezas Wang de un par base → borde.
   function ensureWangFrames(baseTile, edgeTile) {
     const b = Number(baseTile), e = Number(edgeTile);
     if (!Number.isInteger(b) || !Number.isInteger(e) || b < 0 || e < 0 || b >= WANG_TILE_KINDS.length || e >= WANG_TILE_KINDS.length || b === e) {
@@ -969,22 +1196,17 @@ export function createAtlas() {
       if (!Object.prototype.hasOwnProperty.call(frames, wangFrameName(b, e, mask))) missing.push(mask);
     }
     if (!missing.length) return { ok: true, added: 0, missing: [] };
-    let px = cx, py = cy, ph = rowH;
-    for (let i = 0; i < missing.length; i++) {
-      if (px + 32 + 2 > ATLAS_SIZE) { px = 2; py += ph + 2; ph = 0; }
-      if (py + 32 + 2 > ATLAS_SIZE) return { ok: false, added: 0, missing };
-      px += 34;
-      ph = Math.max(ph, 32);
-    }
     for (const mask of missing) {
       add(wangFrameName(b, e, mask), 32, 32, 0, 0, (c) => drawWangFrame(c, baseKind, edgeKind, mask));
     }
-    refreshNormalMap();
+    refreshDirtyNormals();
     return { ok: true, added: missing.length, missing: [] };
   }
 
   return {
-    canvas, normalCanvas, lightCanvas, frames, byId, frameForTile, frame, iconFrameName, registerExternalFrames, ensureWangFrames,
+    canvas, normalCanvas, lightCanvas, pages, frames, byId,
+    frameForTile, frame, iconFrameName, registerExternalFrames, ensureWangFrames,
+    resetExternalPages, stats, frameCanvas, frameNormalCanvas, pageCanvas, pageNormalCanvas,
     frameId(name) {
       return frames[name]?.id ?? frames.missing.id;
     },

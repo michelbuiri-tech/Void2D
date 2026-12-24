@@ -13,7 +13,14 @@ import { UISystem } from '../ui/ui.js';
 import { createDefaultShaderGraph, compileShaderGraph, ShaderGraph } from '../studio/shader-graph.js';
 import { validateExternalAtlas, gridAtlas, importAtlasSheet } from '../editor/importers.js';
 import { createAtlas } from '../render/atlas.js';
-import { Engine } from '../engine.js';
+import { Renderer } from '../render/renderer.js';
+import {
+  RULE_NODE_TYPES, RULE_NODE_KIND_LIST, defaultRuleConfig, normalizeRuleConfig, normalizeRuleGraphState,
+  validateRuleGraph, VisualRuleRuntime, ruleNodeSummary,
+} from '../core/visual-rules.js';
+import { NodeGraph, createDefaultGraph } from '../studio/node-graph.js';
+import { Engine, FIXED_STEP } from '../engine.js';
+import { Input } from '../core/input.js';
 import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { parseAIResponse, AI_ROLES, AIBridge } from '../studio/ai-bridge.js';
 import { EngineCode } from '../studio/engine-code.js';
@@ -25,9 +32,25 @@ import { ProjectStore, PROJECT_KEY } from '../studio/project-store.js';
 import {
   ProjectLibrary, PROJECTS_KEY, PROJECT_KEY_PREFIX, LEGACY_PROJECT_ID,
   GAME_SAVE_PREFIX, VERSIONS_PREFIX, LEGACY_GAME_SAVE_KEY, LEGACY_VERSIONS_KEY,
-  PROJECT_BACKUP_FORMAT,
+  PROJECT_BACKUP_FORMAT, STATS_PREFIX, LEGACY_STATS_KEY,
 } from '../studio/project-library.js';
+import {
+  SessionStatsStore, SESSION_STATS_FORMAT, SESSION_STATS_VERSION,
+  sessionStatsFromGame, formatPlayTime, formatStatValue,
+} from '../core/session-stats.js';
 import { Studio } from '../studio/studio.js';
+import { GameTestSession, TEST_MODE_SCENE, TEST_MODE_GAME } from '../studio/test-session.js';
+import {
+  CHARACTER_MODES, normalizeCharacter, normalizeCollider, normalizeCameraFollow,
+  DEFAULT_CHARACTER, DEFAULT_COLLIDER, DEFAULT_CAMERA_FOLLOW,
+} from '../core/character.js';
+import {
+  PROJECT_ACTIONS, normalizeActionBindings, defaultProjectActions, actionKeyLabel, gamepadButtonLabel,
+} from '../core/actions.js';
+import {
+  ResourceLibrary, defaultResourceLibrary, normalizeResourceLibrary, collectResourceUsages,
+  replaceSceneResourceReferences, replaceFontInUiLayout, renameObjectResourceRefs, extractAtlasFrameNames,
+} from '../studio/resource-library.js';
 import { ProjectChooser } from '../ui/project-chooser.js';
 import { MapPhysics, normalizeMapPhysics } from '../editor/map-physics.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
@@ -697,6 +720,206 @@ export function runTests(engine = null, game = null) {
       validateExternalAtlas('aseprite', { frames: { a: { x: 0, y: 0, w: 16, h: 16 } } }, img);
     } catch (err) { missing = err.message; }
     if (!missing || !missing.includes('rectángulo')) return 'no detectó el frame sin rectángulo';
+    return true;
+  });
+
+  test('atlas multipágina: dos hojas se reparten y reimportar conserva referencias', () => {
+    if (typeof document === 'undefined') return true;
+    const atlas = createAtlas();
+    const baseFrames = Object.keys(atlas.frames).length;
+    const baseStats = atlas.stats();
+    if (!baseStats || baseStats.pages < 1 || !(baseStats.memoryBytes > 0)) return 'faltan las estadísticas del atlas';
+    if (baseStats.pageBytes !== 1024 * 1024 * 4 + 512 * 512 * 4) return 'la memoria por página no es 1024×1024 + normales 512×512';
+    if (atlas.pages[0].canvas.width !== 1024 || atlas.pages[0].normalCanvas.width !== 512) return 'la página base no mide 1024×1024 con normales de 512×512';
+    const makeSheet = (prefix, color) => {
+      const img = document.createElement('canvas');
+      img.width = img.height = 400;
+      const g = img.getContext('2d');
+      g.fillStyle = color;
+      g.fillRect(0, 0, 400, 400);
+      const specs = [];
+      for (let i = 0; i < 8; i++) specs.push({ name: `${prefix}_${i}`, x: 0, y: 0, w: 400, h: 400 });
+      return { img, specs };
+    };
+    const a = makeSheet('hoja_a', '#cc3355');
+    const b = makeSheet('hoja_b', '#33aacc');
+    const first = atlas.registerExternalFrames(a.img, a.specs);
+    if (first.added !== 8 || first.updated !== 0) return 'la primera hoja no añadió sus 8 frames';
+    const midStats = atlas.stats();
+    if (midStats.pages <= baseStats.pages || midStats.externalPages < 1) return 'una hoja grande no abrió una página nueva';
+    if (midStats.externalFrames !== 8) return 'el atlas no contó los frames externos';
+    const usedPages = new Set(a.specs.map((s) => atlas.frames[s.name].page));
+    if (usedPages.size < 2) return 'los frames de la hoja no se repartieron entre páginas';
+    const refs = a.specs.map((s) => atlas.frames[s.name]);
+    for (const frame of refs) {
+      if (!frame || atlas.frameById(frame.id) !== frame) return 'el frame no está en byId';
+      if (!atlas.frameCanvas(frame) || atlas.frameCanvas(frame) !== atlas.pages[frame.page].canvas) return 'frameCanvas no coincide con la página del frame';
+      if (frame.x < 0 || frame.y < 0 || frame.x + frame.w > 1024 || frame.y + frame.h > 1024) return 'el frame se sale de su página';
+    }
+    const ids = a.specs.map((s) => atlas.frameId(s.name));
+    const locs = refs.map((f) => `${f.page}:${f.x},${f.y},${f.w},${f.h}`);
+    const again = atlas.registerExternalFrames(a.img, a.specs);
+    if (again.added !== 0 || again.updated !== 8) return 'reimportar duplicó los frames';
+    if (a.specs.some((s, i) => atlas.frameId(s.name) !== ids[i])) return 'reimportar cambió los identificadores';
+    if (a.specs.some((s, i) => {
+      const f = atlas.frames[s.name];
+      return f !== refs[i] || `${f.page}:${f.x},${f.y},${f.w},${f.h}` !== locs[i];
+    })) return 'reimportar movió o duplicó las regiones';
+    if (atlas.stats().pages !== midStats.pages) return 'reimportar creó páginas de más';
+    const second = atlas.registerExternalFrames(b.img, b.specs);
+    if (second.added !== 8) return 'la segunda hoja no se añadió';
+    const bothStats = atlas.stats();
+    if (bothStats.externalFrames !== 16 || bothStats.pages < 2) return 'las dos hojas no conviven en varias páginas';
+    if (bothStats.memoryBytes !== bothStats.pages * bothStats.pageBytes) return 'la memoria informada no coincide con las páginas';
+    if (bothStats.memoryMB < 5 || bothStats.occupiedPages < 2) return 'no se informan la memoria ni las páginas ocupadas';
+    const reset = atlas.resetExternalPages();
+    if (reset.removedFrames !== 16 || reset.removedPages < 1) return 'liberar páginas no retiró las hojas externas';
+    if (atlas.frames.hoja_a_0 || atlas.frames.hoja_b_7) return 'quedaron frames externos tras liberar';
+    if (!atlas.frames.tile_grass0 || !atlas.frames.missing) return 'liberar páginas borró frames base';
+    if (Object.keys(atlas.frames).length !== baseFrames) return 'cambió el número de frames base tras liberar';
+    const endStats = atlas.stats();
+    if (endStats.pages !== baseStats.pages || endStats.externalFrames !== 0) return 'las páginas ocupadas no volvieron a las base';
+    if (!(endStats.memoryBytes < bothStats.memoryBytes)) return 'la memoria no bajó al liberar páginas';
+    if (atlas.resetExternalPages().removedFrames !== 0) return 'liberar dos veces no es idempotente';
+    return true;
+  });
+
+  test('atlas multipágina: guardar y reabrir conserva las hojas y cambiar de proyecto libera páginas', () => {
+    if (typeof document === 'undefined') return true;
+    const makeSheet = (prefix, color) => {
+      const img = document.createElement('canvas');
+      img.width = img.height = 400;
+      const g = img.getContext('2d');
+      g.fillStyle = color;
+      g.fillRect(0, 0, 400, 400);
+      const specs = [];
+      for (let i = 0; i < 6; i++) specs.push({ name: `${prefix}_${i}`, x: 0, y: 0, w: 400, h: 400 });
+      return { img, specs };
+    };
+    const jsonFromSpecs = (specs) => JSON.stringify({
+      frames: Object.fromEntries(specs.map((s) => [s.name, { frame: { x: s.x, y: s.y, w: s.w, h: s.h } }])),
+    });
+    const a = makeSheet('reab_a', '#aa5522');
+    const b = makeSheet('reab_b', '#2255aa');
+    const records = [
+      { name: 'reab_a.png', kind: 'aseprite', jsonName: 'reab_a.json', jsonText: jsonFromSpecs(a.specs), imageDataURL: a.img.toDataURL() },
+      { name: 'reab_b.png', kind: 'aseprite', jsonName: 'reab_b.json', jsonText: jsonFromSpecs(b.specs), imageDataURL: b.img.toDataURL() },
+    ];
+    const source = createAtlas();
+    source.registerExternalFrames(a.img, a.specs);
+    source.registerExternalFrames(b.img, b.specs);
+    const sourceStats = source.stats();
+    if (sourceStats.externalFrames !== 12 || sourceStats.pages < 3) return 'las dos hojas no superaron una sola página';
+    const store = new ProjectStore({ storage: memoryStorage() });
+    if (!store.save({ atlasImports: records })) return 'no se pudieron guardar los atlas importados';
+    const loaded = store.load();
+    if (!loaded || !Array.isArray(loaded.atlasImports) || loaded.atlasImports.length !== 2) return 'el .probon no conservó las dos hojas';
+    const reopened = createAtlas();
+    const fakeEngine = { atlas: reopened, renderer: { refreshAtlas() {} } };
+    const images = { 'reab_a.png': a.img, 'reab_b.png': b.img };
+    for (const rec of loaded.atlasImports) {
+      if (typeof rec.imageDataURL !== 'string' || !rec.imageDataURL.includes('base64,iVBORw0KGgo')) return 'la hoja guardada perdió su PNG';
+      const res = importAtlasSheet(rec.kind, rec.jsonText, images[rec.name], fakeEngine, null);
+      if (res.added !== 6) return `reabrir no añadió los frames de ${rec.name}`;
+    }
+    const reopenedStats = reopened.stats();
+    if (reopenedStats.pages < 3 || reopenedStats.externalFrames !== 12) return 'reabrir no repartió las hojas entre páginas';
+    for (const sheet of [a, b]) {
+      for (const spec of sheet.specs) {
+        const f1 = source.frames[spec.name];
+        const f2 = reopened.frames[spec.name];
+        if (!f2 || !reopened.frameById(f2.id)) return `reabrir perdió ${spec.name}`;
+        if (f1.id !== f2.id || f1.page !== f2.page || f1.x !== f2.x || f1.y !== f2.y) return `reabrir cambió la referencia estable de ${spec.name}`;
+        if (reopened.frameCanvas(f2) !== reopened.pages[f2.page].canvas) return `frameCanvas falla tras reabrir ${spec.name}`;
+      }
+    }
+    const refreshes = [];
+    const editor = Object.assign(Object.create(Editor.prototype), {
+      engine: { atlas: reopened, renderer: { refreshAtlas: () => { refreshes.push(1); } } },
+      atlasImports: loaded.atlasImports.map((r) => ({ ...r, frameNames: r.frameNames ? r.frameNames.slice() : [] })),
+      readyGridSheets: new WeakSet(),
+      bodyEl: null,
+      getStudio: () => null,
+      onToast: () => {},
+    });
+    const pending = editor.applyAtlasImports([]);
+    if (!pending || typeof pending.then !== 'function') return 'applyAtlasImports no devolvió una promesa';
+    if (pending.catch) pending.catch(() => {});
+    if (reopened.frames.reab_a_0 || reopened.frames.reab_b_5) return 'cambiar a un proyecto sin hojas no liberó los frames externos';
+    if (reopened.stats().pages !== 1) return `cambiar de proyecto dejó ${reopened.stats().pages} páginas`;
+    if (refreshes.length !== 1) return `cambiar de proyecto no refrescó el renderer una vez (${refreshes.length})`;
+    if (!reopened.frames.missing || !reopened.frames.tile_grass0) return 'cambiar de proyecto borró frames base';
+    return true;
+  });
+
+  test('atlas multipágina: el renderer escribe la página por vértice y usa TEXTURE_2D_ARRAY', () => {
+    const r = Object.create(Renderer.prototype);
+    Object.assign(r, {
+      quadCount: 0, vertices: new Float32Array(160),
+      camera: { x: 0, y: 0, zoom: 1 }, cssWidth: 100, cssHeight: 100,
+      atlas: { width: 1024, height: 1024 },
+    });
+    const f1 = { id: 1, name: 'a', x: 2, y: 2, w: 32, h: 32, ax: 16, ay: 30, page: 2 };
+    const f2 = { id: 2, name: 'b', x: 10, y: 10, w: 16, h: 16, ax: 8, ay: 8, page: 1 };
+    r._quadCS(f1, 1, 2, 1, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 32, 0);
+    r._quadCS(f2, 3, 4, 1, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 16, 0);
+    if (r.quadCount !== 2) return 'no se acumularon los dos quads en el lote';
+    for (let q = 0; q < 2; q++) {
+      const expected = q === 0 ? 2 : 1;
+      for (let v = 0; v < 4; v++) {
+        const o = (q * 4 + v) * 20;
+        if (r.vertices[o + 19] !== expected) return `página incorrecta en el quad ${q} vértice ${v}`;
+      }
+    }
+    if (r.vertices[0] !== 82 || r.vertices[80] !== 146) return 'el orden o el paso entre vértices cambió';
+    const binds = [];
+    const gl = {
+      ARRAY_BUFFER: 1, TRIANGLES: 2, UNSIGNED_INT: 3,
+      TEXTURE0: 4, TEXTURE1: 5, TEXTURE2: 6,
+      TEXTURE_2D: 3553, TEXTURE_2D_ARRAY: 35866,
+      bindBuffer() {}, bufferSubData() {}, bindVertexArray() {}, useProgram() {},
+      uniform2f() {}, uniform1f() {}, uniform1i() {}, uniform3fv() {}, uniform2fv() {}, uniform4fv() {},
+      activeTexture() {}, bindTexture(target, tex) { binds.push({ target, tex }); }, drawElements() {},
+    };
+    const r2 = Object.create(Renderer.prototype);
+    Object.assign(r2, {
+      gl, quadCount: 1, vertices: new Float32Array(80), drawCalls: 0,
+      vbo: {}, vao: {}, worldProgram: {}, worldLoc: {},
+      atlasTex: { name: 'atlasTex' }, normalTex: { name: 'normalTex' }, lightShadowTex: { name: 'shadowTex' },
+      time: 0, cssWidth: 10, cssHeight: 10, lightCount: 0,
+      env: { ambient: [0, 0, 0], sunColor: [0, 0, 0], sunDir: [0, 0] },
+      lightData: new Float32Array(32), lightColorData: new Float32Array(24),
+    });
+    r2._flushBatch();
+    if (!binds.some((b) => b.target === gl.TEXTURE_2D_ARRAY && b.tex === r2.atlasTex)) return 'el lote no enlaza el atlas como TEXTURE_2D_ARRAY';
+    if (!binds.some((b) => b.target === gl.TEXTURE_2D_ARRAY && b.tex === r2.normalTex)) return 'el lote no enlaza las normales como TEXTURE_2D_ARRAY';
+    if (binds.some((b) => b.target === gl.TEXTURE_2D && (b.tex === r2.atlasTex || b.tex === r2.normalTex))) return 'el lote sigue usando TEXTURE_2D para el atlas';
+    if (!binds.some((b) => b.target === gl.TEXTURE_2D && b.tex === r2.lightShadowTex)) return 'el lote perdió la textura de sombras';
+    return true;
+  });
+
+  test('atlas multipágina: la interfaz informa páginas ocupadas y memoria', () => {
+    if (typeof document === 'undefined') return true;
+    const atlas = createAtlas();
+    const img = document.createElement('canvas');
+    img.width = img.height = 400;
+    const specs = [];
+    for (let i = 0; i < 6; i++) specs.push({ name: `ui_hoja_${i}`, x: 0, y: 0, w: 400, h: 400 });
+    atlas.registerExternalFrames(img, specs);
+    const summary = { textContent: '' };
+    const ed = Object.assign(Object.create(Editor.prototype), {
+      engine: { atlas },
+      atlasImports: [{ name: 'ui', kind: 'aseprite', frameNames: specs.map((s) => s.name) }],
+      readyGridSheets: new WeakSet(),
+      bodyEl: { querySelector: (sel) => (sel === '#importAtlasSummary' ? summary : null) },
+      getStudio: () => null,
+      onToast: () => {},
+    });
+    ed._refreshImportAtlasUi();
+    if (!/páginas? ocupadas?/.test(summary.textContent)) return `el resumen no muestra páginas ocupadas: ${summary.textContent}`;
+    if (!/MB/.test(summary.textContent)) return `el resumen no muestra memoria: ${summary.textContent}`;
+    const label = ed._atlasUsageLabel();
+    if (!/páginas? ocupadas?/.test(label) || !/MB/.test(label)) return 'la etiqueta de uso del atlas está incompleta';
     return true;
   });
 
@@ -3920,6 +4143,953 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('escenas jerárquicas: normaliza padres, orden, visibilidad y transformaciones locales', () => {
+    const state = normalizeBlankScene({
+      scenes: [
+        {
+          id: 'menu', name: 'Menú', background: '#aabbcc', camera: { x: 1, y: 2, zoom: 2 }, controlledId: 'b',
+          objects: [
+            { id: 'a', name: 'Padre', frame: 'hero', x: 2, y: 3, rotation: 90, order: 0 },
+            { id: 'b', name: 'Hijo', frame: 'foe', parentId: 'a', x: 1, y: 0, order: 0 },
+            { id: 'c', name: 'Nieto', frame: 'gate', parentId: 'b', x: 0, y: 1, order: 0 },
+            { id: 'd', name: 'Oculto', frame: 'hero', x: 9, y: 9, visible: false, order: 1 },
+          ],
+        },
+        { id: 'level', name: 'Nivel', camera: { x: 5, y: 6, zoom: 1.25 }, objects: [{ id: 'e', name: 'Nivel obj', frame: 'foe', x: 4, y: 5 }] },
+      ],
+      initialSceneId: 'menu', activeSceneId: 'menu',
+    });
+    if (state.scenes.length !== 2 || state.initialSceneId !== 'menu' || state.activeSceneId !== 'menu') return 'no conservó las escenas, la inicial o la activa';
+    if (state.sprites.length !== 3) return `los ocultos no se filtraron del render (${state.sprites.length})`;
+    if (state.sprites.some((s) => s.id === 'd')) return 'un objeto oculto siguió en la lista de render';
+    const child = state.sprites.find((s) => s.id === 'b');
+    if (!child || Math.abs(child.x - 2) > 0.01 || Math.abs(child.y - 4) > 0.01 || Math.abs(child.rotation - 90) > 0.01) return `la transformación local del hijo no se compuso: ${child ? `${child.x},${child.y},${child.rotation}` : 'sin hijo'}`;
+    const grandchild = state.sprites.find((s) => s.id === 'c');
+    if (!grandchild || Math.abs(grandchild.x - 1) > 0.01 || Math.abs(grandchild.y - 4) > 0.01) return `el nieto no heredó la rotación del padre: ${grandchild ? `${grandchild.x},${grandchild.y}` : 'sin nieto'}`;
+    const hiddenParent = normalizeBlankScene({
+      scenes: [{ id: 's', name: 'S', objects: [{ id: 'p', frame: 'hero', visible: false }, { id: 'c', parentId: 'p', frame: 'foe' }] }],
+      initialSceneId: 's',
+    });
+    if (hiddenParent.sprites.length !== 0) return 'ocultar un padre no ocultó a sus hijos';
+    const ordered = normalizeBlankScene({
+      scenes: [{ id: 's', name: 'S', objects: [
+        { id: 'n1', frame: 'hero', order: 2, x: 1 },
+        { id: 'n2', frame: 'hero', order: 1, x: 2 },
+        { id: 'n3', frame: 'hero', order: 0, x: 3 },
+      ] }],
+      initialSceneId: 's',
+    });
+    if (ordered.sprites.map((s) => s.id).join(',') !== 'n3,n2,n1') return `el orden de dibujo no respetó order: ${ordered.sprites.map((s) => s.id).join(',')}`;
+    const cyclic = normalizeBlankScene({
+      scenes: [{ id: 's', name: 'S', objects: [
+        { id: 'a', frame: 'hero', parentId: 'b' },
+        { id: 'b', frame: 'hero', parentId: 'a' },
+      ] }],
+      initialSceneId: 's',
+    });
+    if (cyclic.scenes[0].objects.length !== 2 || cyclic.sprites.length !== 2) return 'un ciclo de paternidad rompió el árbol';
+    const legacy = normalizeBlankScene({ name: 'Vieja', background: '#112233', camera: { x: 3, y: 4, zoom: 1 }, sprites: [{ id: 'sp1', name: 'Héroe', frame: 'hero', x: 1, y: 2 }], controlledId: 'sp1' });
+    if (legacy.scenes.length !== 1 || legacy.initialSceneId !== legacy.scenes[0].id || legacy.scenes[0].objects[0].x !== 1 || legacy.sprites[0].x !== 1) return 'la escena antigua plana no se migró al árbol';
+    if (legacy.background !== '#112233' || Math.abs(legacy.camera.x - 3) > 0.001) return 'la escena antigua perdió fondo o cámara';
+    return true;
+  });
+
+  test('escenas: crear, renombrar, duplicar, reordenar, borrar y elegir la inicial', () => {
+    const blank = new BlankGame({ saveKey: 'probon.test.scenes.ops' });
+    blank.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 } } };
+    const menu = blank.getScene().scenes[0];
+    if (!blank.renameScene(menu.id, 'Menú') || blank.getScene().scenes[0].name !== 'Menú' || blank.getScene().scenes[0].id !== menu.id) return 'renombrar no conservó el id de la escena';
+    const root = blank.addSceneSprite('hero', { x: 2, y: 3 });
+    if (!root || blank.getScene().sprites.length !== 1) return 'no se añadió el objeto a la escena';
+    const level = blank.addScene('Nivel');
+    if (!level || level.name !== 'Nivel' || level.id === menu.id) return 'no se creó la escena Nivel';
+    if (blank.getScene().activeSceneId !== level.id) return 'la escena nueva no quedó activa';
+    if (blank.getScene().initialSceneId !== menu.id) return 'crear una escena cambió la inicial';
+    const foe = blank.addSceneSprite('foe', { x: 4, y: 5 });
+    if (!foe || blank.getScene().sprites.length !== 1) return 'la escena nueva no tiene sus propios objetos';
+    if (!blank.setInitialScene(level.id) || blank.getScene().initialSceneId !== level.id) return 'no se pudo elegir la escena inicial';
+    if (!blank.renameScene(level.id, 'Nivel 1') || blank.getScene().scenes.find((s) => s.id === level.id).name !== 'Nivel 1') return 'renombrar la escena activa falló';
+    const copy = blank.duplicateScene(level.id);
+    if (!copy || copy.id === level.id || copy.objects.length !== 1 || copy.objects[0].id === foe.id) return 'duplicar la escena no creó copia con ids nuevos';
+    if (blank.getScene().activeSceneId !== copy.id) return 'la escena duplicada no quedó activa';
+    const sc = blank.getScene().scenes;
+    const copyIdx = sc.findIndex((s) => s.id === copy.id);
+    if (!blank.moveScene(copy.id, -1) || blank.getScene().scenes.findIndex((s) => s.id === copy.id) !== copyIdx - 1) return 'mover la escena no la reordenó';
+    if (!blank.moveScene(copy.id, 'down') || blank.getScene().scenes.findIndex((s) => s.id === copy.id) !== copyIdx) return 'bajar la escena no la devolvió a su sitio';
+    if (!blank.removeScene(copy.id) || blank.getScene().scenes.some((s) => s.id === copy.id)) return 'no se borró la escena duplicada';
+    if (!blank.removeScene(level.id) || blank.getScene().scenes.length !== 1) return 'no se borró la segunda escena';
+    if (blank.getScene().scenes[0].id !== menu.id) return 'al borrar escenas quedó otra como activa/inicial';
+    if (blank.removeScene(menu.id) !== false) return 'se pudo borrar la última escena';
+    return true;
+  });
+
+  test('objetos jerárquicos: padre e hijo, transformaciones locales, visibilidad, orden y duplicar', () => {
+    const blank = new BlankGame({ saveKey: 'probon.test.scenes.obj' });
+    blank.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+    const parent = blank.addSceneSprite('hero', { x: 1, y: 1, rotation: 90, name: 'Padre' });
+    const child = blank.addSceneChild(parent.id, 'foe', { x: 2, y: 0, name: 'Hijo' });
+    if (!parent || !child || child.parentId !== parent.id) return 'no se creó el objeto hijo con su padre';
+    if (blank.getScene().sprites.length !== 2) return 'el padre y el hijo no están en el render';
+    let world = blank.getScene().sprites.find((s) => s.id === child.id);
+    if (!world || Math.abs(world.x - 1) > 0.01 || Math.abs(world.y - 3) > 0.01) return `el hijo no usó la transformación local: ${world ? `${world.x},${world.y}` : 'sin hijo'}`;
+    if (!blank.updateSceneSprite(child.id, { x: 1, y: 1, rotation: 15 })) return 'no se editó la transformación local';
+    const childObj = blank.getScene().scenes[0].objects.find((o) => o.id === child.id);
+    if (!childObj || childObj.x !== 1 || childObj.y !== 1 || childObj.rotation !== 15) return 'la transformación local no se guardó en el objeto';
+    if (blank.setSceneObjectVisible(parent.id, false) !== true || blank.getScene().sprites.length !== 0) return 'ocultar el padre no ocultó también al hijo';
+    if (blank.setSceneObjectVisible(parent.id, true) !== true || blank.getScene().sprites.length !== 2) return 'volver a mostrar el padre no restauró a su hijo';
+    if (blank.setSceneObjectParent(parent.id, child.id) !== false) return 'se permitió un ciclo al cambiar el padre';
+    if (blank.setSceneObjectParent(child.id, '') !== true) return 'no se pudo devolver el hijo a la raíz';
+    const childRoot = blank.getScene().scenes[0].objects.find((o) => o.id === child.id);
+    if (!childRoot || childRoot.parentId !== '') return 'el hijo no quedó en la raíz';
+    if (Math.abs(blank.getScene().sprites.find((s) => s.id === child.id).x - 1) > 0.01) return 'al pasar a la raíz no se usó su x local';
+    const other = blank.addSceneSprite('gate', { x: 4, y: 4, name: 'Otro' });
+    const beforeOrder = blank.getScene().sprites.map((s) => s.id);
+    if (!blank.moveSceneObject(other.id, -1)) return 'no se pudo reordenar un objeto';
+    const afterOrder = blank.getScene().sprites.map((s) => s.id);
+    if (afterOrder.indexOf(other.id) !== beforeOrder.indexOf(other.id) - 1) return `reordenar no subió el objeto entre sus hermanos: ${beforeOrder.join(',')} → ${afterOrder.join(',')}`;
+    const father2 = blank.addSceneSprite('hero', { x: 2, y: 2, name: 'Torre' });
+    const son2 = blank.addSceneChild(father2.id, 'foe', { x: 0.5, y: 0.5, name: 'Antena' });
+    const countBefore = blank.getScene().scenes[0].objects.length;
+    const copy = blank.duplicateSceneSprite(father2.id);
+    const objectsAfter = blank.getScene().scenes[0].objects;
+    if (!copy || copy.id === father2.id || objectsAfter.length !== countBefore + 2) return 'duplicar no copió el objeto y su hijo';
+    const copyChild = objectsAfter.find((o) => o.parentId === copy.id);
+    if (!copyChild || copyChild.id === son2.id || copyChild.id === copy.id) return 'el hijo duplicado no tiene id nuevo y padre copia';
+    if (copy.x !== father2.x || copy.y !== father2.y || copy.rotation !== father2.rotation) return 'la copia no conservó la transformación';
+    if (!blank.updateSceneSprite(copy.id, { name: 'Torre copia' })) return 'renombrar el objeto duplicado falló';
+    if (!blank.getScene().scenes[0].objects.some((o) => o.id === copy.id && o.name === 'Torre copia')) return 'renombrar el objeto cambió su id';
+    if (!blank.removeSceneSprite(father2.id)) return 'no se pudo borrar el objeto padre';
+    const afterRemove = blank.getScene().scenes[0].objects;
+    if (afterRemove.length !== objectsAfter.length - 2 || !afterRemove.some((o) => o.id === copy.id) || !afterRemove.some((o) => o.id === copyChild.id)) return 'borrar el padre no borró solo su rama';
+    return true;
+  });
+
+  test('escenas: ProbonScript cambia escena sin duplicar entidades, cámara ni eventos y sobrevive a recargar', () => {
+    const makeEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const systems = {};
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: { vec: { x: 0, y: 0 }, moveVector() { return this.vec; }, blockGameInput: false },
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+        addSystem(name, fn) { systems[name] = fn; return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({ transform: { x, y, rot: opts.rot ?? 0 }, sprite: { frame: atlas.frameId(opts.frame || 'missing') } });
+        },
+      };
+      return engine;
+    };
+    let savedData = null;
+    const game = new BlankGame({ saveKey: 'probon.test.scenes.run' });
+    const eng1 = makeEngine();
+    const camRef = eng1.camera;
+    game.saveManager = { load: () => null, save: (data) => { savedData = data; return true; }, lastError: null };
+    game.setup(eng1);
+    const menuId = game.getScene().scenes[0].id;
+    game.renameScene(menuId, 'Menú');
+    const menuObj = game.addSceneSprite('hero', { x: 1, y: 2, name: 'Menú principal' });
+    game.addSceneChild(menuObj.id, 'gate', { x: 1, y: 0, name: 'Botón' });
+    const levelScene = game.addScene('Nivel');
+    const levelObj = game.addSceneSprite('foe', { x: 10, y: 20, name: 'Enemigo' });
+    game.addSceneChild(levelObj.id, 'gate', { x: 0, y: 1, name: 'Meta' });
+    const setupState = game.getScene();
+    setupState.scenes = setupState.scenes.map((s) => s.id === menuId
+      ? { ...s, background: '#102030', camera: { x: 3, y: 4, zoom: 2 } }
+      : { ...s, background: '#203010', camera: { x: 10, y: 20, zoom: 1.25 } });
+    setupState.initialSceneId = menuId;
+    setupState.activeSceneId = menuId;
+    game.applyScene(setupState);
+    if (game._entities.size !== 2 || eng1.ecs.aliveCount !== 2) return `la escena menú no creó exactamente sus dos entidades: ${game._entities.size}/${eng1.ecs.aliveCount}`;
+    if (camRef.x !== 3 || camRef.y !== 4 || camRef.zoom !== 2) return 'la cámara no tomó la del menú';
+    let sceneEvents = 0;
+    game.onSceneChange = () => { sceneEvents++; };
+    const scriptState = { ticks: 0 };
+    const rt = new ScriptRuntime({ game, state: scriptState });
+    rt.run('on("tick", fn() { state.ticks = state.ticks + 1; });');
+    if (rt.hooks.length !== 1) return 'el hook de ProbonScript no se registró';
+    const code = new EngineCode({ game, storage: memoryStorage() });
+    let res = code.run('changeScene("Nivel");');
+    if (!res.ok || res.rawValue !== true) return `ProbonScript no cambió de escena: ${res.error?.message || res.value}`;
+    if (sceneEvents !== 1) return `cambiar de escena no avisó una sola vez: ${sceneEvents}`;
+    if (game._activeScene().name !== 'Nivel') return 'la escena activa no pasó a Nivel';
+    if (game._entities.size !== 2 || eng1.ecs.aliveCount !== 2) return `el nivel no tiene exactamente sus dos entidades: ${game._entities.size}/${eng1.ecs.aliveCount}`;
+    if (eng1.camera !== camRef || camRef.x !== 10 || camRef.y !== 20 || camRef.zoom !== 1.25) return 'la cámara cambió de objeto o no tomó la del nivel';
+    res = code.run('game.changeScene("Menú");');
+    if (!res.ok || res.rawValue !== true) return `game.changeScene no volvió al menú: ${res.error?.message || res.value}`;
+    if (sceneEvents !== 2) return `volver al menú no avisó una sola vez: ${sceneEvents}`;
+    if (game._entities.size !== 2 || eng1.ecs.aliveCount !== 2) return 'volver al menú duplicó entidades';
+    if (eng1.camera !== camRef || camRef.x !== 3 || camRef.y !== 4 || camRef.zoom !== 2) return 'volver al menú no restauró su cámara';
+    for (let i = 0; i < 3; i++) {
+      if (!game.changeScene('Nivel') || !game.changeScene('Menú')) return 'el ciclo menú→nivel→menú falló';
+    }
+    if (sceneEvents !== 8) return `los cambios de escena avisaron de más: ${sceneEvents}`;
+    if (game._entities.size !== 2 || eng1.ecs.aliveCount !== 2) return 'los ciclos de escena acumularon entidades';
+    if (rt.hooks.length !== 1) return 'cambiar de escena duplicó los eventos de ProbonScript';
+    rt.emit('tick', {});
+    rt.emit('tick', {});
+    if (scriptState.ticks !== 2) return 'el hook de ProbonScript dejó de emitirse una vez por tick';
+    // Guardar con el nivel activo y recargar en un juego nuevo.
+    if (!game.changeScene('Nivel') || !game.save()) return 'no se guardó la partida con escenas';
+    if (!savedData || !savedData.scene || savedData.scene.scenes?.length !== 2) return 'el guardado no incluyó las dos escenas';
+    const eng2 = makeEngine();
+    const cam2 = eng2.camera;
+    const restored = new BlankGame({ saveKey: 'probon.test.scenes.restored' });
+    restored.saveManager = { load: () => savedData, save: () => true, lastError: null };
+    restored.setup(eng2);
+    const st = restored.getScene();
+    if (st.scenes.length !== 2 || st.initialSceneId !== menuId || st.scenes.find((s) => s.id === menuId).name !== 'Menú') return 'la recarga perdió escenas o la inicial';
+    const menuRestored = st.scenes.find((s) => s.id === menuId);
+    if (!menuRestored.objects.some((o) => o.parentId === menuObj.id) || menuRestored.objects.length !== 2) return 'la recarga perdió la jerarquía del menú';
+    if (restored._activeScene().name !== 'Nivel') return 'la recarga no conservó la escena activa guardada';
+    if (restored._entities.size !== 2 || eng2.ecs.aliveCount !== 2) return 'la recarga duplicó entidades';
+    let events2 = 0;
+    restored.onSceneChange = () => { events2++; };
+    if (!restored.changeScene('Menú') || restored._entities.size !== 2 || eng2.ecs.aliveCount !== 2 || events2 !== 1) return 'cambiar de escena tras recargar falló';
+    if (eng2.camera !== cam2 || cam2.x !== 3 || cam2.y !== 4 || cam2.zoom !== 2) return 'la cámara del menú no se restauró tras recargar';
+    if (!restored.changeScene('Nivel') || restored._entities.size !== 2 || eng2.ecs.aliveCount !== 2 || events2 !== 2) return 'volver al nivel tras recargar duplicó entidades o eventos';
+    if (eng2.camera !== cam2 || cam2.x !== 10 || cam2.y !== 20 || cam2.zoom !== 1.25) return 'la cámara del nivel no se restauró tras recargar';
+    if (!restored.startTest()) return 'no se pudo probar la escena inicial tras recargar';
+    if (restored.testing !== true || restored._activeScene().name !== 'Menú') return 'probar no abrió la escena inicial';
+    if (restored._entities.size !== 2 || eng2.ecs.aliveCount !== 2) return 'probar la escena inicial duplicó entidades';
+    if (!restored.stopTest() || restored._activeScene().name !== 'Nivel') return 'detener la prueba no volvió a la escena editada';
+    if (restored._entities.size !== 2 || eng2.ecs.aliveCount !== 2) return 'volver de la prueba duplicó entidades';
+    return true;
+  });
+
+  test('studio: árbol de escenas y objetos jerárquicos en el panel Escena', () => {
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const body = document.createElement('div');
+      host.appendChild(body);
+      const game = new BlankGame({ saveKey: 'probon.test.scenes.ui' });
+      game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 } } };
+      const toasts = [];
+      const studio = Object.assign(Object.create(Studio.prototype), {
+        game,
+        engine: { atlas: { frames: { hero: { id: 11 }, foe: { id: 12 } } } },
+        editor: { getImportedFrameNames: () => ['hero', 'foe'] },
+        audio: { ui() {} },
+        onToast: (m) => toasts.push(m),
+        onLive: () => {},
+        blankFrameChoice: 'hero',
+        blankSelectedObject: '',
+        openState: true,
+        rightTab: 'escena',
+        openClassic: () => {},
+      });
+      studio.showRight = () => Studio.prototype._renderBlankScene.call(studio, body);
+      studio.refreshBlankScene = () => Studio.prototype._renderBlankScene.call(studio, body);
+      Studio.prototype._renderBlankScene.call(studio, body);
+      if (!body.querySelector('[data-blank-scene-row]')) return 'el panel Escena no dibujó el árbol de escenas';
+      if (!body.querySelector('#blankNewSceneName') || !body.querySelector('#blankAddScene')) return 'faltan los controles para crear escenas';
+      const nameField = body.querySelector('#blankNewSceneName');
+      nameField.value = 'Nivel';
+      body.querySelector('#blankAddScene')?.click();
+      let scenes = game.getScene().scenes;
+      if (scenes.length !== 2 || scenes[1].name !== 'Nivel') return 'el botón Crear escena no creó la escena';
+      const menuId = scenes[0].id;
+      const levelId = scenes[1].id;
+      body.querySelector(`[data-blank-scene-row="${levelId}"] [data-blank-scene-initial]`)?.click();
+      if (game.getScene().initialSceneId !== levelId) return 'Elegir inicial no marcó la escena';
+      body.querySelector(`[data-blank-scene-row="${menuId}"] [data-blank-scene-initial]`)?.click();
+      if (game.getScene().initialSceneId !== menuId) return 'no se pudo volver a elegir el menú como inicial';
+      body.querySelector(`[data-blank-scene-row="${menuId}"] [data-blank-scene-select]`)?.click();
+      if (game.getScene().activeSceneId !== menuId) return 'el árbol no abrió la escena pulsada';
+      const rename = body.querySelector(`[data-blank-scene-rename="${menuId}"]`);
+      if (!rename) return 'falta el campo para renombrar la escena';
+      rename.value = 'Menú';
+      rename.dispatchEvent(new Event('change', { bubbles: true }));
+      if (game.getScene().scenes[0].name !== 'Menú' || game.getScene().scenes[0].id !== menuId) return 'renombrar la escena no conservó el id';
+      body.querySelector('#blankAddSprite')?.click();
+      let objects = game.getScene().scenes.find((s) => s.id === menuId).objects;
+      if (objects.length !== 1) return 'Colocar objeto no añadió el objeto';
+      const parentId = objects[0].id;
+      if (!body.querySelector(`[data-blank-object="${parentId}"]`)) return 'el árbol no muestra el objeto añadido';
+      body.querySelector('#blankObjAddChild')?.click();
+      objects = game.getScene().scenes.find((s) => s.id === menuId).objects;
+      if (objects.length !== 2 || objects[1].parentId !== parentId) return 'Añadir hijo no creó el objeto hijo';
+      const childId = objects[1].id;
+      const rows = [...body.querySelectorAll('[data-blank-object]')];
+      if (rows.length !== 2 || rows[1].getAttribute('data-depth') !== '1') return 'el árbol no muestra la jerarquía con profundidad';
+      if (body.querySelector('#blankObjParent')?.value !== parentId) return 'el inspector no muestra el padre del hijo';
+      body.querySelector('#blankObjX').value = '1.5';
+      body.querySelector('#blankObjY').value = '-2';
+      body.querySelector('#blankObjRot').value = '90';
+      body.querySelector('#blankObjX').dispatchEvent(new Event('change', { bubbles: true }));
+      let childObj = game.getScene().scenes.find((s) => s.id === menuId).objects.find((o) => o.id === childId);
+      if (!childObj || childObj.x !== 1.5 || childObj.y !== -2 || childObj.rotation !== 90) return 'el inspector no guardó la transformación local';
+      const objName = body.querySelector('#blankObjName');
+      objName.value = 'Hijo';
+      objName.dispatchEvent(new Event('change', { bubbles: true }));
+      childObj = game.getScene().scenes.find((s) => s.id === menuId).objects.find((o) => o.id === childId);
+      if (childObj.name !== 'Hijo') return 'el inspector no renombró el objeto';
+      body.querySelector(`[data-blank-visible="${parentId}"]`)?.click();
+      if (game.getScene().sprites.length !== 0) return 'el botón de visibilidad no ocultó el padre y su hijo';
+      body.querySelector(`[data-blank-visible="${parentId}"]`)?.click();
+      if (game.getScene().sprites.length !== 2) return 'el botón de visibilidad no volvió a mostrar el árbol';
+      body.querySelector(`[data-blank-select="${parentId}"]`)?.click();
+      body.querySelector(`[data-blank-duplicate="${parentId}"]`)?.click();
+      objects = game.getScene().scenes.find((s) => s.id === menuId).objects;
+      if (objects.length !== 4) return 'Duplicar objeto no copió el subárbol';
+      const copyRoot = objects.find((o) => o.id !== parentId && o.parentId === '');
+      if (!copyRoot) return 'la copia del objeto no quedó en la raíz';
+      body.querySelector(`[data-blank-remove="${copyRoot.id}"]`)?.click();
+      objects = game.getScene().scenes.find((s) => s.id === menuId).objects;
+      if (objects.length !== 2) return 'Quitar objeto no borró la copia con su hijo';
+      body.querySelector(`[data-blank-scene-duplicate="${levelId}"]`)?.click();
+      scenes = game.getScene().scenes;
+      if (scenes.length !== 3) return 'Duplicar escena no creó la copia';
+      const copyScene = scenes.find((s) => s.name.startsWith('Copia de Nivel'));
+      if (!copyScene) return 'la copia de escena no tiene nombre esperado';
+      body.querySelector(`[data-blank-scene-remove="${copyScene.id}"]`)?.click();
+      if (game.getScene().scenes.length !== 2) return 'Borrar escena no la eliminó';
+      body.querySelector(`[data-blank-scene-move="${levelId}"][data-dir="-1"]`)?.click();
+      if (game.getScene().scenes[0].id !== levelId) return 'Subir escena no reordenó la lista';
+      body.querySelector(`[data-blank-scene-move="${levelId}"][data-dir="1"]`)?.click();
+      if (game.getScene().scenes[1].id !== levelId) return 'Bajar escena no la devolvió';
+      if (body.querySelector('#blankTestBtn')?.disabled) return 'Probar escena está desactivado con la escena inicial llena';
+      if (!toasts.length) return 'el árbol no avisó de las acciones';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('prefabs: guardar rama, instanciar en varias escenas y editar la plantilla conservando posiciones y excepciones', () => {
+    let savedData = null;
+    const blank = new BlankGame({ saveKey: 'probon.test.prefabs' });
+    blank.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+    blank.saveManager = { load: () => null, save: (data) => { savedData = data; return true; }, lastError: null };
+    const sceneA = blank.getScene().scenes[0].id;
+    const root = blank.addSceneSprite('foe', { x: 2, y: 3, name: 'Enemigo' });
+    blank.addSceneChild(root.id, 'gate', { x: 0.5, y: 0, name: 'Ojo' });
+    const prefab = blank.saveSceneBranchAsPrefab(root.id, 'Enemigo común');
+    if (!prefab || prefab.name !== 'Enemigo común' || prefab.objects.length !== 2) return 'no se guardó la rama como prefab';
+    if (!Array.isArray(blank.getScene().prefabs) || blank.listPrefabs()[0]?.parts !== 2) return 'el prefab no se guardó en la escena';
+    const inst1 = blank.instantiatePrefab(prefab.id, { x: 10, y: 20 });
+    if (!inst1 || inst1.prefabId !== prefab.id || !inst1.prefabInstanceId) return 'no se instanció el prefab en la escena activa';
+    if (inst1.x !== 10 || inst1.y !== 20) return 'la instancia no respetó la posición indicada';
+    const sceneB = blank.addScene('Nivel 2');
+    const inst2 = blank.instantiatePrefab(prefab.name, { x: 30, y: 40, scene: sceneB.id });
+    if (!inst2 || inst2.prefabId !== prefab.id) return 'no se instanció el prefab en otra escena';
+    if (!blank.changeScene(sceneA)) return 'no se pudo volver a la primera escena';
+    let scene = blank.getScene().scenes.find((s) => s.id === sceneA);
+    const copy1 = scene.objects.filter((o) => o.prefabInstanceId === inst1.prefabInstanceId);
+    if (copy1.length !== 2) return `la primera instancia no tiene sus dos partes: ${copy1.length}`;
+    const child1 = copy1.find((o) => o.id !== inst1.id);
+    if (!blank.updateSceneSprite(child1.id, { x: 2, y: 1, name: 'Ojo jefe' })) return 'no se editó la excepción local';
+    scene = blank.getScene().scenes.find((s) => s.id === sceneA);
+    const root1 = scene.objects.find((o) => o.id === inst1.id);
+    const child1b = scene.objects.find((o) => o.id === child1.id);
+    if (!root1.prefabOverrides?.x || !root1.prefabOverrides?.y || !child1b.prefabOverrides?.x || !child1b.prefabOverrides?.name) return 'no se marcaron las modificaciones locales';
+    const prefabNow = blank.getScene().prefabs.find((p) => p.id === prefab.id);
+    const tplRoot = prefabNow.objects.find((o) => !o.parentId);
+    const tplChild = prefabNow.objects.find((o) => o.parentId === tplRoot.id);
+    if (!blank.updatePrefabPart(prefab.id, tplChild.id, { x: 3, y: 4, frame: 'hero', name: 'Ojo T' })) return 'no se pudo editar la plantilla';
+    if (!blank.updatePrefabPart(prefab.id, tplRoot.id, { frame: 'hero' })) return 'no se pudo editar la raíz de la plantilla';
+    scene = blank.getScene().scenes.find((s) => s.id === sceneA);
+    const root1After = scene.objects.find((o) => o.id === inst1.id);
+    const child1After = scene.objects.find((o) => o.id === child1.id);
+    if (root1After.frame !== 'hero') return 'la edición de plantilla no actualizó el frame de la copia';
+    if (root1After.x !== 10 || root1After.y !== 20) return 'la edición de plantilla movió la posición de la copia';
+    if (child1After.name !== 'Ojo jefe' || child1After.x !== 2 || child1After.y !== 1) return 'la edición de plantilla perdió las excepciones locales';
+    const sceneBState = blank.getScene().scenes.find((s) => s.id === sceneB.id);
+    const root2After = sceneBState.objects.find((o) => o.id === inst2.id);
+    if (!root2After || root2After.frame !== 'hero' || root2After.x !== 30 || root2After.y !== 40) return 'la copia de la otra escena no conservó su posición o no heredó el frame';
+    const child2After = sceneBState.objects.find((o) => o.parentId === inst2.id);
+    if (!child2After || child2After.x !== 3 || child2After.y !== 4 || child2After.name !== 'Ojo T' || child2After.frame !== 'hero') return 'la copia de la otra escena no heredó los cambios de la plantilla';
+    if (!blank.revertPrefabOverrides(child1.id)) return `revertir cambios locales falló: ${blank.lastPrefabError}`;
+    const child1Rev = blank.getScene().scenes.find((s) => s.id === sceneA).objects.find((o) => o.id === child1.id);
+    if (child1Rev.name !== 'Ojo T' || child1Rev.x !== 3 || child1Rev.y !== 4) return 'revertir no devolvió los valores heredados';
+    if (blank.getScene().prefabs.find((p) => p.id === prefab.id).objects.find((o) => o.id === tplChild.id).x !== 3) return 'revertir alteró la plantilla';
+    if (!blank.updateSceneSprite(child1.id, { x: 2, y: 1, name: 'Ojo jefe' })) return 'no se volvió a crear la excepción local';
+    if (!blank.applyPrefabOverrides(child1.id)) return `aplicar cambios locales falló: ${blank.lastPrefabError}`;
+    const prefabAfterApply = blank.getScene().prefabs.find((p) => p.id === prefab.id);
+    const tplChildAfter = prefabAfterApply.objects.find((o) => o.id === tplChild.id);
+    if (tplChildAfter.name !== 'Ojo jefe' || tplChildAfter.x !== 2 || tplChildAfter.y !== 1) return 'aplicar no actualizó la plantilla';
+    const otherChild = blank.getScene().scenes.find((s) => s.id === sceneB.id).objects.find((o) => o.parentId === inst2.id);
+    if (otherChild.name !== 'Ojo jefe' || otherChild.x !== 2 || otherChild.y !== 1) return 'aplicar no propagó los cambios a las demás copias';
+    if (!blank.save() || !savedData) return 'no se guardó la partida con prefabs';
+    const restored = new BlankGame({ saveKey: 'probon.test.prefabs.restored' });
+    restored.atlas = blank.atlas;
+    restored.applyScene(savedData.scene);
+    if (restored.getScene().prefabs.length !== 1 || restored.getScene().prefabs[0].name !== 'Enemigo común') return 'la recarga perdió el prefab';
+    const restoredScene = restored.getScene().scenes.find((s) => s.id === sceneA);
+    const restoredRoot = restoredScene.objects.find((o) => o.id === inst1.id);
+    const restoredChild = restoredScene.objects.find((o) => o.id === child1.id);
+    if (!restoredRoot || restoredRoot.prefabInstanceId !== inst1.prefabInstanceId || !restoredRoot.prefabOverrides?.x) return 'la recarga perdió la instancia o sus excepciones';
+    if (!restoredChild || restoredChild.name !== 'Ojo jefe' || restoredChild.prefabId !== prefab.id) return 'la recarga perdió las partes o valores de la copia';
+    if (!restored.getScene().scenes.find((s) => s.id === sceneB.id).objects.some((o) => o.id === inst2.id)) return 'la recarga perdió la copia de la otra escena';
+    return true;
+  });
+
+  test('prefabs: detecta referencias circulares entre plantillas y padres', () => {
+    const blank = new BlankGame({ saveKey: 'probon.test.prefabs.cycle' });
+    blank.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+    const rootA = blank.addSceneSprite('foe', { x: 1, y: 1, name: 'A' });
+    blank.addSceneChild(rootA.id, 'gate', { x: 1, y: 0, name: 'A1' });
+    const prefabA = blank.saveSceneBranchAsPrefab(rootA.id, 'Prefab A');
+    if (!prefabA) return 'no se creó el prefab A';
+    const instA = blank.instantiatePrefab(prefabA.id, { x: 5, y: 5 });
+    const prefabB = blank.saveSceneBranchAsPrefab(instA.id, 'Prefab B');
+    if (!prefabB) return 'no se creó el prefab B';
+    if (!prefabB.dependencies.includes(prefabA.id)) return 'el prefab B no registró su dependencia de A';
+    if (blank.updatePrefabTemplateFromBranch(prefabA.id, instA.id) !== false) return 'se permitió actualizar A desde una copia de A';
+    if (!/circular/i.test(blank.lastPrefabError || '')) return 'no avisó de la referencia circular';
+    const sceneRoot = blank.addSceneSprite('hero', { x: 2, y: 2, name: 'A2' });
+    const sceneChild = blank.addSceneChild(sceneRoot.id, 'gate', { x: 0, y: 1, name: 'A2 hijo' });
+    blank.instantiatePrefab(prefabB.id, { x: 8, y: 8, parentId: sceneChild.id });
+    if (blank.updatePrefabTemplateFromBranch(prefabA.id, sceneRoot.id) !== false) return 'se permitió un ciclo A→B→A entre prefabs';
+    if (!/circular/i.test(blank.lastPrefabError || '')) return 'no explicó el ciclo entre prefabs';
+    if (blank.getScene().prefabs.find((p) => p.id === prefabA.id).objects.length !== 2) return 'el intento circular dejó el prefab A a medias';
+    const cleanRoot = blank.addSceneSprite('hero', { x: 4, y: 4, name: 'Limpio' });
+    blank.addSceneChild(cleanRoot.id, 'gate', { x: 0.25, y: 0.5, name: 'Limpio hijo' });
+    if (!blank.updatePrefabTemplateFromBranch(prefabA.id, cleanRoot.id)) return `actualizar la plantilla desde una rama válida falló: ${blank.lastPrefabError}`;
+    const instAStill = blank.getScene().scenes[0].objects.find((o) => o.id === instA.id);
+    if (!instAStill || instAStill.x !== 5 || instAStill.y !== 5) return 'actualizar la plantilla movió una instancia existente';
+    const prefab = blank.getScene().prefabs.find((p) => p.id === prefabA.id);
+    const rootPart = prefab.objects.find((o) => !o.parentId);
+    const childPart = prefab.objects.find((o) => o.parentId === rootPart.id);
+    if (!childPart) return 'faltó la parte hija de la plantilla';
+    if (blank.updatePrefabPart(prefabA.id, rootPart.id, { parentId: childPart.id }) !== null) return 'se permitió un padre circular en la plantilla';
+    if (!/circular/i.test(blank.lastPrefabError || '')) return 'no avisó del padre circular en la plantilla';
+    return true;
+  });
+
+  test('prefabs: deshacer y rehacer restauran plantilla, copias y excepciones', () => {
+    const game = new BlankGame({ saveKey: 'probon.test.prefabs.undo' });
+    game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+    const root = game.addSceneSprite('foe', { x: 1, y: 1, name: 'Enemigo' });
+    game.addSceneChild(root.id, 'gate', { x: 1, y: 0, name: 'Ojo' });
+    const prefab = game.saveSceneBranchAsPrefab(root.id, 'Enemigo');
+    const inst = game.instantiatePrefab(prefab.id, { x: 10, y: 10 });
+    const instChild = game.getScene().scenes[0].objects.find((o) => o.parentId === inst.id);
+    game.updateSceneSprite(instChild.id, { x: 2, y: 1, name: 'Ojo jefe' });
+    const studio = Object.create(Studio.prototype);
+    Object.assign(studio, {
+      game, projectName: 'Prueba', editor: null, ui: null, shaderGraph: null, gallery: null,
+      aiBridge: null, engineCode: null, diagnostics: null, openState: false, rightTab: 'escena',
+      onLive() {}, onApplied() {}, onToast() {}, log() {},
+    });
+    studio._captureHistoryMap = () => null;
+    const history = new History({ limit: 20, capture: () => studio._captureHistory(), apply: (s) => studio._applyHistory(s) });
+    studio.history = history;
+    if (!history.seed('Inicio')) return 'no se pudo iniciar el historial';
+    const tplChild = game.getScene().prefabs[0].objects.find((o) => o.parentId);
+    game.updatePrefabPart(prefab.id, tplChild.id, { frame: 'hero', name: 'Ojo T' });
+    studio._recordHistory('Escena: editar plantilla', 'escena');
+    if (!history.canUndo()) return 'editar la plantilla no creó un paso de historial';
+    const afterEdit = game.getScene().scenes[0].objects.find((o) => o.id === instChild.id);
+    if (afterEdit.name !== 'Ojo jefe' || afterEdit.frame !== 'hero') return 'la plantilla no se aplicó a la copia conservando la excepción';
+    history.undo();
+    if (game.getScene().prefabs[0].objects.find((o) => o.id === tplChild.id).frame === 'hero') return 'deshacer no restauró la plantilla';
+    const undone = game.getScene().scenes[0].objects.find((o) => o.id === instChild.id);
+    if (!undone || undone.name !== 'Ojo jefe' || undone.x !== 2 || undone.y !== 1) return 'deshacer perdió la instancia o su excepción';
+    history.redo();
+    if (game.getScene().prefabs[0].objects.find((o) => o.id === tplChild.id).frame !== 'hero') return 'rehacer no reaplicó la plantilla';
+    const redone = game.getScene().scenes[0].objects.find((o) => o.id === instChild.id);
+    if (!redone || redone.name !== 'Ojo jefe' || redone.x !== 2) return 'rehacer perdió la excepción local';
+    return true;
+  });
+
+  test('studio: prefabs en el panel Escena con inspector, aplicar y revertir', () => {
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const body = document.createElement('div');
+      host.appendChild(body);
+      const game = new BlankGame({ saveKey: 'probon.test.prefabs.ui' });
+      game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+      const root = game.addSceneSprite('foe', { x: 2, y: 3, name: 'Enemigo' });
+      game.addSceneChild(root.id, 'gate', { x: 1, y: 0, name: 'Ojo' });
+      const toasts = [];
+      const studio = Object.assign(Object.create(Studio.prototype), {
+        game,
+        engine: { atlas: { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } } },
+        editor: { getImportedFrameNames: () => ['hero', 'foe', 'gate'] },
+        audio: { ui() {} },
+        onToast: (m) => toasts.push(m),
+        onLive: () => {},
+        blankFrameChoice: 'hero',
+        blankSelectedObject: '',
+        blankEditingPrefab: '',
+        blankSelectedPrefabPart: '',
+        blankPrefabNameDraft: '',
+        openState: true,
+        rightTab: 'escena',
+        openClassic: () => {},
+      });
+      studio.showRight = () => Studio.prototype._renderBlankScene.call(studio, body);
+      studio.refreshBlankScene = () => Studio.prototype._renderBlankScene.call(studio, body);
+      Studio.prototype._renderBlankScene.call(studio, body);
+      const nameInput = body.querySelector('#blankPrefabName');
+      if (!nameInput || !body.querySelector('#blankSavePrefab')) return 'faltan controles para guardar un prefab';
+      nameInput.value = 'Enemigo común';
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      body.querySelector('#blankSavePrefab')?.click();
+      let prefabs = game.getScene().prefabs;
+      if (prefabs.length !== 1 || prefabs[0].name !== 'Enemigo común' || prefabs[0].objects.length !== 2) return 'el panel no guardó la rama como prefab';
+      const prefabId = prefabs[0].id;
+      if (!body.querySelector(`[data-blank-prefab-row="${prefabId}"]`)) return 'la lista de prefabs no muestra el prefab guardado';
+      body.querySelector(`[data-blank-prefab-instantiate="${prefabId}"]`)?.click();
+      let scene = game.getScene().scenes[0];
+      const instanceParts = scene.objects.filter((o) => o.prefabId === prefabId);
+      if (instanceParts.length !== 2) return 'Instanciar no creó las dos partes del prefab';
+      const instRoot = instanceParts.find((o) => o.prefabPartId === 'root');
+      const instChild = instanceParts.find((o) => o.prefabPartId !== 'root');
+      if (!instRoot || !instChild) return 'la instancia no conserva las partes de la plantilla';
+      if (!body.querySelector('#blankPrefabInspector') || !body.querySelector('#blankPrefabProps')) return 'el inspector no muestra los valores del prefab';
+      const propsText = body.querySelector('#blankPrefabProps').textContent;
+      if (!propsText.includes('Heredado') || !propsText.includes('Local')) return 'el inspector no distingue heredado y local';
+      if (body.querySelector('[data-prefab-prop="x"]')?.getAttribute('data-prefab-modified') !== 'true') return 'el inspector no marca la posición local como modificación';
+      if (body.querySelector('#blankPrefabApply')?.disabled || body.querySelector('#blankPrefabRevert')?.disabled) return 'aplicar/revertir están desactivados con cambios locales';
+      body.querySelector(`[data-blank-select="${instChild.id}"]`)?.click();
+      let nameField = body.querySelector('#blankObjName');
+      nameField.value = 'Ojo jefe';
+      nameField.dispatchEvent(new Event('change', { bubbles: true }));
+      scene = game.getScene().scenes[0];
+      if (scene.objects.find((o) => o.id === instChild.id).name !== 'Ojo jefe') return 'el inspector no guardó la excepción local';
+      if (body.querySelector('[data-prefab-prop="name"]')?.getAttribute('data-prefab-modified') !== 'true') return 'el inspector no marca el nombre modificado';
+      body.querySelector('#blankPrefabRevert')?.click();
+      scene = game.getScene().scenes[0];
+      if (scene.objects.find((o) => o.id === instChild.id).name !== 'Ojo') return 'Revertir no devolvió el valor heredado';
+      body.querySelector(`[data-blank-select="${instChild.id}"]`)?.click();
+      nameField = body.querySelector('#blankObjName');
+      nameField.value = 'Ojo jefe';
+      nameField.dispatchEvent(new Event('change', { bubbles: true }));
+      body.querySelector('#blankPrefabApply')?.click();
+      const prefabAfter = game.getScene().prefabs.find((p) => p.id === prefabId);
+      if (!prefabAfter.objects.some((o) => o.name === 'Ojo jefe')) return 'Aplicar a plantilla no actualizó el prefab';
+      body.querySelector(`[data-blank-prefab-edit="${prefabId}"]`)?.click();
+      if (!body.querySelector('#blankTemplateEditor')) return 'Editar plantilla no abrió el editor de plantilla';
+      const tplChild = prefabAfter.objects.find((o) => o.parentId);
+      body.querySelector(`[data-blank-template-select="${tplChild.id}"]`)?.click();
+      const tplName = body.querySelector('#blankTplName');
+      tplName.value = 'Ojo T';
+      tplName.dispatchEvent(new Event('change', { bubbles: true }));
+      if (!game.getScene().prefabs.find((p) => p.id === prefabId).objects.some((o) => o.name === 'Ojo T')) return 'editar la plantilla no cambió la plantilla';
+      const instChildAfter = game.getScene().scenes[0].objects.find((o) => o.id === instChild.id);
+      if (!instChildAfter || instChildAfter.name !== 'Ojo T') return 'editar la plantilla no actualizó la copia';
+      if (!toasts.length) return 'las acciones de prefab no avisaron';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('reglas visuales: valida conexiones inválidas y conserva la configuración', () => {
+    const validGraph = {
+      nodes: [
+        { id: 'inicio', title: 'Inicio', kind: 'event_start' },
+        { id: 'sumar', title: 'Sumar', kind: 'action_score', config: { variable: 'puntos', amount: 1 } },
+        { id: 'si_tres', title: 'Si tres', kind: 'condition_variable', config: { variable: 'puntos', op: '>=', value: 3 } },
+        { id: 'escena', title: 'Ir', kind: 'action_change_scene', config: { scene: 'scene_2' } },
+      ],
+      edges: [{ a: 'inicio', b: 'sumar' }, { a: 'sumar', b: 'si_tres' }, { a: 'si_tres', b: 'escena' }],
+      variables: { puntos: 0 },
+    };
+    const ok = validateRuleGraph(validGraph, { scenes: [{ id: 'scene_1', name: 'Uno' }, { id: 'scene_2', name: 'Dos' }] });
+    if (!ok.valid || ok.issues.length) return `un grafo válido dio avisos: ${ok.issues[0]?.message}`;
+    const invalid = {
+      nodes: [
+        { id: 'a', title: 'Inicio', kind: 'event_start' },
+        { id: 'b', title: 'Entrada', kind: 'event_input', config: { action: 'jump' } },
+        { id: 'c', title: 'Sumar', kind: 'action_score', config: { variable: 'puntos', amount: 1 } },
+        { id: 'd', title: 'Mover', kind: 'action_move', config: { target: '@controlled', dx: 1, dy: 0 } },
+        { id: 'world', title: 'Mundo', kind: 'world' },
+      ],
+      edges: [
+        { a: 'a', b: 'b' }, { a: 'a', b: 'c' }, { a: 'c', b: 'd' }, { a: 'd', b: 'c' }, { a: 'c', b: 'world' },
+      ],
+    };
+    const bad = validateRuleGraph(invalid);
+    if (bad.valid) return 'no detectó las conexiones inválidas';
+    if (!bad.invalidEdgeKeys.includes('a->b')) return 'no marcó la conexión hacia un evento';
+    if (!bad.invalidEdgeKeys.includes('c->world')) return 'no marcó la conexión con un nodo del sistema';
+    if (!bad.invalidEdgeKeys.includes('c->d') || !bad.invalidEdgeKeys.includes('d->c')) return 'no marcó el ciclo de reglas';
+    if (!bad.issues.some((i) => /ciclo/i.test(i.message))) return 'no explicó el ciclo';
+    if (!bad.invalidNodeIds.includes('b')) return 'no marcó el evento sin acciones';
+    const missing = validateRuleGraph({
+      nodes: [
+        { id: 'start', kind: 'event_start' },
+        { id: 'touch', kind: 'event_contact', config: { target: 'nope' } },
+        { id: 'spawn', kind: 'action_spawn_prefab', config: { prefab: 'nope' } },
+        { id: 'go', kind: 'action_change_scene', config: { scene: 'nope' } },
+        { id: 'cond', kind: 'condition_variable', config: { variable: 'recogidos', op: '>=', value: 3 } },
+      ],
+      edges: [{ a: 'start', b: 'touch' }, { a: 'touch', b: 'spawn' }, { a: 'spawn', b: 'go' }, { a: 'go', b: 'cond' }],
+    }, {
+      objects: [{ id: 'real' }], prefabs: [{ id: 'realPrefab' }], scenes: [{ id: 'scene_1' }], controlledId: 'player',
+    });
+    if (missing.valid) return 'aceptó referencias inexistentes';
+    for (const expected of ['nope']) {
+      if (missing.issues.filter((i) => i.message.includes(expected)).length < 3) return 'no avisó de todas las referencias que faltan';
+    }
+    if (!missing.invalidNodeIds.includes('cond')) return 'no marcó la condición sin acción posterior';
+    if (RULE_NODE_KIND_LIST.length !== 9 || !RULE_NODE_TYPES.event_contact || !RULE_NODE_TYPES.action_change_scene) return 'faltan tipos de nodo de regla';
+    const graph = new NodeGraph();
+    const contact = graph.addNode('Tocar moneda', 'event_contact');
+    if (!contact.config || contact.config.target !== '') return 'el nodo de contacto no trae configuración por defecto';
+    const timer = graph.addNode('Reloj', 'event_timer');
+    graph.updateRuleConfig(contact.id, { target: 'item_1' });
+    graph.updateRuleConfig(timer.id, { seconds: 0.75, repeat: true });
+    const score = graph.addNode('Sumar', 'action_score');
+    graph.connect(contact.id, score.id);
+    const saved = graph.getState();
+    if (saved.nodes.find((n) => n.id === contact.id).config.target !== 'item_1') return 'el grafo no guardó el objetivo del contacto';
+    if (saved.nodes.find((n) => n.id === timer.id).config.seconds !== 0.75 || !saved.nodes.find((n) => n.id === timer.id).config.repeat) return 'el grafo no guardó el temporizador';
+    if (!saved.edges.some((e) => e.a === contact.id && e.b === score.id)) return 'el grafo no guardó la conexión';
+    const fresh = new NodeGraph();
+    fresh.setState(validGraph);
+    if (JSON.stringify(fresh.getState().nodes.find((n) => n.id === 'escena').config) !== JSON.stringify({ scene: 'scene_2' })) return 'cargar el grafo perdió la configuración';
+    if (fresh.getState().variables.puntos !== 0) return 'cargar el grafo perdió las variables iniciales';
+    if (normalizeRuleConfig('action_move', { x: '2', y: '-1' }).dx !== 2) return 'la normalización de movimiento no acepta x/y';
+    if (defaultRuleConfig('action_score').variable !== 'puntos' || !ruleNodeSummary(score).includes('puntos')) return 'la puntuación por defecto no es puntos';
+    if (createDefaultGraph().variables && Object.keys(createDefaultGraph().variables).length) return 'el grafo de fábrica no debería traer variables';
+    void normalizeRuleGraphState;
+    return true;
+  });
+
+  test('reglas visuales: inicio, entrada y temporizador ejecutan sus acciones', () => {
+    const state = {
+      sceneId: 's1', objects: [{ id: 'player', name: 'Jugador', collider: { width: 1, height: 1 } }],
+      controlledId: 'player', positions: new Map([['player', { x: 1, y: 1 }]]), visibleIds: new Set(['player']),
+      input: { x: 0, y: 0, jump: false }, spawned: [], moved: [],
+    };
+    const env = {
+      getSceneId: () => state.sceneId,
+      getSceneObjects: () => state.objects,
+      getControlledId: () => state.controlledId,
+      getPositions: () => state.positions,
+      getVisibleIds: () => state.visibleIds,
+      getInput: () => state.input,
+      getSpawnBase: () => state.positions.get('player') || { x: 0, y: 0 },
+      moveObject: (id, dx, dy) => {
+        const pos = state.positions.get(id);
+        if (!pos) return false;
+        pos.x += dx; pos.y += dy;
+        state.moved.push({ id, dx, dy });
+        return true;
+      },
+      spawnPrefab: (ref, options) => {
+        state.spawned.push({ ref, x: options.x, y: options.y });
+        return { id: 'instancia' };
+      },
+      changeScene: () => false,
+    };
+    const graph = {
+      nodes: [
+        { id: 'inicio', title: 'Inicio', kind: 'event_start' },
+        { id: 'sumar_inicio', title: 'Sumar inicio', kind: 'action_score', config: { variable: 'inicios', amount: 5 } },
+        { id: 'crear', title: 'Crear chispa', kind: 'action_spawn_prefab', config: { prefab: 'chispa', dx: 2, dy: 1 } },
+        { id: 'entrada', title: 'Saltar', kind: 'event_input', config: { action: 'jump' } },
+        { id: 'mover', title: 'Mover', kind: 'action_move', config: { target: '@controlled', dx: 1, dy: 0 } },
+        { id: 'reloj', title: 'Reloj', kind: 'event_timer', config: { seconds: 0.5, repeat: false } },
+        { id: 'puntos_reloj', title: 'Puntos reloj', kind: 'action_score', config: { variable: 'reloj', amount: 10 } },
+        { id: 'pulso', title: 'Pulso', kind: 'event_timer', config: { seconds: 0.25, repeat: true } },
+        { id: 'puntos_pulso', title: 'Puntos pulso', kind: 'action_score', config: { variable: 'pulso', amount: 1 } },
+      ],
+      edges: [
+        { a: 'inicio', b: 'sumar_inicio' }, { a: 'inicio', b: 'crear' },
+        { a: 'entrada', b: 'mover' },
+        { a: 'reloj', b: 'puntos_reloj' },
+        { a: 'pulso', b: 'puntos_pulso' },
+      ],
+    };
+    const checked = validateRuleGraph(graph, { objects: [{ id: 'player' }], prefabs: [{ id: 'chispa' }], controlledId: 'player' });
+    if (!checked.valid) return `el grafo de acciones no es válido: ${checked.issues[0]?.message}`;
+    const runtime = new VisualRuleRuntime(graph);
+    runtime.start(env);
+    if (runtime.getVariable('inicios') !== 5) return 'el evento de inicio no ejecutó la puntuación';
+    if (state.spawned.length !== 1 || state.spawned[0].ref !== 'chispa' || state.spawned[0].x !== 3 || state.spawned[0].y !== 2) return 'el evento de inicio no creó el prefab en su desfase';
+    const active = runtime.getActiveNodeIds();
+    if (!active.includes('inicio') || !active.includes('sumar_inicio') || !active.includes('crear')) return 'no marcó como activos los nodos del inicio';
+    runtime.step(1 / 60, env);
+    state.input = { x: 0, y: 0, jump: true };
+    runtime.step(1 / 60, env);
+    if (state.positions.get('player').x !== 2 || state.moved.length !== 1) return 'la entrada no ejecutó el movimiento';
+    runtime.step(1 / 60, env);
+    if (state.positions.get('player').x !== 2 || state.moved.length !== 1) return 'mantener pulsada la entrada repitió el movimiento';
+    if (!runtime.getActiveNodeIds().includes('entrada') || !runtime.getActiveNodeIds().includes('mover')) return 'no resaltó los nodos activos de la entrada';
+    state.input = { x: 0, y: 0, jump: false };
+    runtime.step(1 / 60, env);
+    state.input = { x: 0, y: 0, jump: true };
+    runtime.step(1 / 60, env);
+    if (state.positions.get('player').x !== 3 || state.moved.length !== 2) return 'soltar y volver a pulsar no repitió la entrada';
+    runtime.step(0.2, env);
+    if (runtime.getVariable('pulso') !== 1) return 'el temporizador repetido no se disparó a tiempo';
+    runtime.step(0.2, env);
+    if (runtime.getVariable('pulso') !== 1) return 'el temporizador repetido se disparó antes de su intervalo';
+    runtime.step(0.1, env);
+    if (runtime.getVariable('reloj') !== 10) return 'el temporizador único no ejecutó su acción';
+    if (runtime.getVariable('pulso') !== 2) return 'el temporizador repetido no volvió a dispararse';
+    runtime.step(0.5, env);
+    if (runtime.getVariable('reloj') !== 10 || runtime.getVariable('pulso') !== 3) return 'los temporizadores no respetaron único y repetido';
+    if (!runtime.getActiveNodeIds().includes('pulso') || !runtime.getActiveNodeIds().includes('puntos_pulso')) return 'no resaltó los nodos activos del temporizador';
+    return true;
+  });
+
+  test('reglas visuales: recoger tres objetos abre la salida y cambia de escena', () => {
+    const state = {
+      sceneId: 's1',
+      objects: ['player', 'item1', 'item2', 'item3', 'salida'].map((id) => ({ id, name: id, collider: { width: 1, height: 1 } })),
+      controlledId: 'player',
+      positions: new Map([
+        ['player', { x: 0, y: 0 }], ['item1', { x: 2, y: 0 }], ['item2', { x: 4, y: 0 }],
+        ['item3', { x: 6, y: 0 }], ['salida', { x: 8, y: 0 }],
+      ]),
+      visibleIds: new Set(['player', 'item1', 'item2', 'item3', 'salida']),
+      input: { x: 0, y: 0, jump: false }, changes: [],
+    };
+    const env = {
+      getSceneId: () => state.sceneId,
+      getSceneObjects: () => state.objects,
+      getControlledId: () => state.controlledId,
+      getPositions: () => state.positions,
+      getVisibleIds: () => state.visibleIds,
+      getInput: () => state.input,
+      changeScene: (ref) => {
+        if (ref !== 's2') return false;
+        state.sceneId = 's2';
+        state.objects = [{ id: 'player', name: 'player' }, { id: 'meta', name: 'meta' }];
+        state.positions = new Map([['player', { x: 0, y: 0 }], ['meta', { x: 1, y: 1 }]]);
+        state.visibleIds = new Set(['player', 'meta']);
+        state.changes.push(ref);
+        return true;
+      },
+    };
+    const graph = {
+      nodes: [
+        { id: 'e1', title: 'Tocar 1', kind: 'event_contact', config: { target: 'item1' } },
+        { id: 'e2', title: 'Tocar 2', kind: 'event_contact', config: { target: 'item2' } },
+        { id: 'e3', title: 'Tocar 3', kind: 'event_contact', config: { target: 'item3' } },
+        { id: 'ex', title: 'Tocar salida', kind: 'event_contact', config: { target: 'salida' } },
+        { id: 'sumar', title: 'Sumar', kind: 'action_score', config: { variable: 'recogidos', amount: 1 } },
+        { id: 'si_tres', title: 'Si tres', kind: 'condition_variable', config: { variable: 'recogidos', op: '>=', value: 3 } },
+        { id: 'ir', title: 'Ir a la siguiente', kind: 'action_change_scene', config: { scene: 's2' } },
+      ],
+      edges: [
+        { a: 'e1', b: 'sumar' }, { a: 'e2', b: 'sumar' }, { a: 'e3', b: 'sumar' },
+        { a: 'ex', b: 'si_tres' }, { a: 'si_tres', b: 'ir' },
+      ],
+    };
+    const checked = validateRuleGraph(graph, {
+      objects: ['player', 'item1', 'item2', 'item3', 'salida'].map((id) => ({ id })),
+      scenes: [{ id: 's1' }, { id: 's2' }], controlledId: 'player',
+    });
+    if (!checked.valid) return `el nivel de prueba no es válido: ${checked.issues[0]?.message}`;
+    const runtime = new VisualRuleRuntime(graph);
+    runtime.start(env);
+    const touch = (id) => {
+      const target = state.positions.get(id);
+      state.positions.set('player', { x: target.x, y: target.y });
+      runtime.step(1 / 60, env);
+    };
+    const away = () => {
+      state.positions.set('player', { x: 99, y: 99 });
+      runtime.step(1 / 60, env);
+    };
+    touch('item1');
+    if (runtime.getVariable('recogidos') !== 1) return 'el primer contacto no sumó';
+    runtime.step(1 / 60, env);
+    if (runtime.getVariable('recogidos') !== 1) return 'seguir tocando el mismo objeto volvió a sumar';
+    away();
+    touch('item2');
+    if (runtime.getVariable('recogidos') !== 2) return 'el segundo contacto no sumó';
+    away();
+    touch('salida');
+    if (state.sceneId !== 's1' || runtime.sceneTransitions !== 0) return 'la salida se abrió antes de recoger tres objetos';
+    away();
+    touch('item3');
+    if (runtime.getVariable('recogidos') !== 3) return 'el tercer contacto no sumó';
+    away();
+    touch('salida');
+    if (state.sceneId !== 's2' || state.changes.join(',') !== 's2' || runtime.sceneTransitions !== 1) return 'con tres objetos la salida no cambió de escena';
+    if (runtime.getVariable('recogidos') !== 3) return 'cambiar de escena perdió la puntuación';
+    runtime.step(1 / 60, env);
+    if (runtime.getVariable('recogidos') !== 3) return 'la nueva escena volvió a sumar sin contacto';
+    return true;
+  });
+
+  test('grafo de Studio: muestra conexiones inválidas y resalta los nodos activos', () => {
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const graph = new NodeGraph();
+      graph.mount(host);
+      const select = host.querySelector('#graphAddKind');
+      if (!select) return 'falta el selector de tipos de nodo';
+      for (const kind of ['event_start', 'event_input', 'event_contact', 'event_timer', 'condition_variable', 'action_move', 'action_score', 'action_spawn_prefab', 'action_change_scene']) {
+        if (!select.querySelector(`option[value="${kind}"]`)) return `falta el tipo ${kind} en el selector`;
+      }
+      const start = graph.addNode('Inicio', 'event_start');
+      const input = graph.addNode('Entrada', 'event_input');
+      const move = graph.addNode('Mover', 'action_move');
+      graph.connect(start.id, input.id);
+      graph.connect(start.id, move.id);
+      const validation = graph.validateRules({ objects: [{ id: 'player' }] });
+      if (validation.valid) return 'el grafo aceptó una conexión hacia un evento';
+      if (!host.querySelector('.studio-edge.invalid')) return 'no dibujó la conexión inválida';
+      if (!host.querySelector('#graphRuleStatus.invalid')) return 'la barra no avisó de las conexiones inválidas';
+      graph.setActiveNodes([start.id]);
+      const el = host.querySelector(`.studio-node[data-node="${start.id}"]`);
+      if (!el || !el.classList.contains('active')) return 'no resaltó el nodo activo';
+      graph.setActiveNodes([]);
+      if (el.classList.contains('active')) return 'no apagó el resaltado al detener la prueba';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('juego 2D vacío: las reglas visuales del nivel funcionan aisladas en la prueba', () => {
+    const ecs = new ECS(128);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', {
+      frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+      alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+      squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+    });
+    const frames = { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 }, coin: { id: 14 } };
+    const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+    const engine = {
+      world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+      camera: { x: 0, y: 0, zoom: 1.5 },
+      stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+      input: {
+        down: new Set(), vec: { x: 0, y: 0 }, jumpDown: false, blockGameInput: true,
+        touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+        moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+        isDown(action) { if (this.blockGameInput) return false; return action === 'jump' ? this.jumpDown : false; },
+        clearClicks() {},
+      },
+      setPaused(v) { this.paused = !!v; },
+      renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+      addSystem() { return this; },
+      spawnSprite(opts = {}) {
+        const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+        const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+        return ecs.create({
+          transform: { x, y, rot: opts.rot ?? 0 },
+          sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+        });
+      },
+    };
+    const blank = new BlankGame({ saveKey: 'probon.test.rules.integration' });
+    blank.saveManager = { load: () => null, save: () => true, lastError: null };
+    blank.setup(engine);
+    const levelId = blank.getScene().scenes[0].id;
+    blank.renameScene(levelId, 'Nivel 1');
+    const hero = blank.addSceneSprite('hero', { x: 0, y: 0, name: 'Héroe' });
+    const item1 = blank.addSceneSprite('coin', { x: 2, y: 0, name: 'Objeto 1' });
+    const item2 = blank.addSceneSprite('coin', { x: 4, y: 0, name: 'Objeto 2' });
+    const item3 = blank.addSceneSprite('coin', { x: 6, y: 0, name: 'Objeto 3' });
+    const salida = blank.addSceneSprite('gate', { x: 8, y: 0, name: 'Salida' });
+    const template = blank.addSceneSprite('foe', { x: 20, y: 20, name: 'Chispa' });
+    if (!hero || !item1 || !item2 || !item3 || !salida || !template) return 'no se preparó la escena del nivel';
+    const prefab = blank.saveSceneBranchAsPrefab(template.id, 'Chispa');
+    if (!prefab) return 'no se pudo crear el prefab del nivel';
+    if (!blank.removeSceneSprite(template.id)) return 'no se pudo quitar la plantilla de la escena';
+    const second = blank.addScene('Nivel 2');
+    if (!second) return 'no se creó la segunda escena';
+    if (!blank.addSceneSprite('hero', { x: 1, y: 1, name: 'Meta' })) return 'no se preparó la segunda escena';
+    if (!blank.changeScene(levelId)) return 'no se volvió al nivel 1';
+    const baseline = JSON.stringify(blank.getScene());
+    const graphState = {
+      nodes: [
+        { id: 'inicio', title: 'Inicio', kind: 'event_start' },
+        { id: 'crear', title: 'Crear chispa', kind: 'action_spawn_prefab', config: { prefab: prefab.id, dx: 1, dy: 0 } },
+        { id: 'e1', title: 'Tocar objeto 1', kind: 'event_contact', config: { target: item1.id } },
+        { id: 'e2', title: 'Tocar objeto 2', kind: 'event_contact', config: { target: item2.id } },
+        { id: 'e3', title: 'Tocar objeto 3', kind: 'event_contact', config: { target: item3.id } },
+        { id: 'ex', title: 'Tocar salida', kind: 'event_contact', config: { target: salida.id } },
+        { id: 'sumar', title: 'Sumar objeto', kind: 'action_score', config: { variable: 'recogidos', amount: 1 } },
+        { id: 'si_tres', title: 'Si tres', kind: 'condition_variable', config: { variable: 'recogidos', op: '>=', value: 3 } },
+        { id: 'ir', title: 'Ir a Nivel 2', kind: 'action_change_scene', config: { scene: second.id } },
+        { id: 'entrada', title: 'Saltar mueve salida', kind: 'event_input', config: { action: 'jump' } },
+        { id: 'mover', title: 'Mover salida', kind: 'action_move', config: { target: salida.id, dx: 1, dy: 0 } },
+      ],
+      edges: [
+        { a: 'inicio', b: 'crear' },
+        { a: 'e1', b: 'sumar' }, { a: 'e2', b: 'sumar' }, { a: 'e3', b: 'sumar' },
+        { a: 'ex', b: 'si_tres' }, { a: 'si_tres', b: 'ir' },
+        { a: 'entrada', b: 'mover' },
+      ],
+    };
+    const checkedGraph = validateRuleGraph(graphState, blank._ruleValidationContext());
+    if (!checkedGraph.valid) return `el nivel no pasa la validación: ${checkedGraph.issues[0]?.message}`;
+    blank.setRuleGraph(graphState);
+    if (blank.getRuleGraph().nodes.length !== graphState.nodes.length) return 'el juego no conservó el grafo de reglas';
+    const session = new GameTestSession({ engine, game: blank });
+    if (!session.start(TEST_MODE_SCENE)) return `no arrancó la prueba del nivel: ${session.error}`;
+    let ruleState = blank.getRuleState();
+    if (!ruleState.active || ruleState.valid !== true) return 'la prueba no inició las reglas';
+    if (!ruleState.activeNodeIds.includes('inicio') || !ruleState.activeNodeIds.includes('crear')) return 'el inicio no resaltó sus nodos activos';
+    const testScene1 = blank.testScene().scenes.find((s) => s.id === levelId);
+    if (testScene1.objects.filter((o) => o.prefabId === prefab.id).length !== 1) return 'la acción de crear prefab no instanció la copia temporal';
+    if (JSON.stringify(blank.getScene()) !== baseline) return 'iniciar la prueba con reglas modificó la escena guardada';
+    blank.stepTestSandbox(FIXED_STEP, { x: 0, y: 0, jump: true });
+    const movedExit = blank.testPosition(salida.id);
+    if (!movedExit || Math.abs(movedExit.x - 9) > 0.001) return `la acción de movimiento no movió la salida en la prueba: ${movedExit ? movedExit.x : 'sin posición'}`;
+    ruleState = blank.getRuleState();
+    if (!ruleState.activeNodeIds.includes('entrada') || !ruleState.activeNodeIds.includes('mover')) return 'la entrada no resaltó los nodos activos';
+    blank.stepTestSandbox(FIXED_STEP, { x: 0, y: 0, jump: false });
+    const stepAt = (id) => {
+      const pos = blank.testPosition(id) || { x: 0, y: 0 };
+      blank.testSandbox.positions.set(hero.id, { x: pos.x, y: pos.y });
+      blank.stepTestSandbox(FIXED_STEP, { x: 0, y: 0, jump: false });
+    };
+    const leave = () => {
+      blank.testSandbox.positions.set(hero.id, { x: 99, y: 99 });
+      blank.stepTestSandbox(FIXED_STEP, { x: 0, y: 0, jump: false });
+    };
+    stepAt(item1.id);
+    if (blank.getRuleState().variables.recogidos !== 1) return 'tocar el primer objeto no sumó en la prueba';
+    ruleState = blank.getRuleState();
+    if (!ruleState.activeNodeIds.includes('e1') || !ruleState.activeNodeIds.includes('sumar')) return 'el contacto no resaltó sus nodos activos';
+    blank.stepTestSandbox(FIXED_STEP, { x: 0, y: 0, jump: false });
+    if (blank.getRuleState().variables.recogidos !== 1) return 'el mismo contacto sumó varias veces';
+    leave();
+    stepAt(item2.id);
+    if (blank.getRuleState().variables.recogidos !== 2) return 'tocar el segundo objeto no sumó';
+    leave();
+    stepAt(salida.id);
+    if (blank._activeScene().id !== levelId) return 'la salida cambió de escena con menos de tres objetos';
+    leave();
+    stepAt(item3.id);
+    if (blank.getRuleState().variables.recogidos !== 3) return 'tocar el tercer objeto no sumó';
+    leave();
+    ruleState = blank.getRuleState();
+    if (!ruleState.activeNodeIds.includes('e3') || !ruleState.activeNodeIds.includes('sumar')) return 'el tercer contacto no resaltó sus nodos';
+    stepAt(salida.id);
+    if (blank._activeScene().id !== second.id) return 'con tres objetos la salida no llevó a la segunda escena';
+    if (blank.getRuleState().variables.recogidos !== 3) return 'la puntuación no sobrevivió al cambio de escena';
+    if (blank.getRuleState().transitions !== 1) return 'el cambio de escena no contó la transición';
+    if (!session.stop()) return 'no se detuvo la prueba del nivel';
+    if (JSON.stringify(blank.getScene()) !== baseline) return 'detener la prueba con reglas dejó cambios en la escena guardada';
+    if (blank.getRuleState().active) return 'detener la prueba dejó las reglas activas';
+    return true;
+  });
+
   test('consola: ayuda con búsqueda, autocompletado e historial persistente', () => {
     // Búsqueda de ayuda por nombre, uso o tema.
     const salas = searchConsoleCommands('salas').map((c) => c.name);
@@ -4580,6 +5750,1254 @@ export function runTests(engine = null, game = null) {
     if (!game.ready) return 'el juego no está listo';
     if (!game.playerId || !game.ecs.alive[game.playerId]) return 'jugador ausente';
     if (!game.data.items.workbench) return 'falta mesa de trabajo';
+    return true;
+  });
+
+  test('estadísticas de sesión: récord por proyecto, recarga y puesta a cero', () => {
+    const storage = memoryStorage();
+    const key = 'probon.project.stats:proj_test';
+    const store = new SessionStatsStore({ key, storage });
+    store.update({ daysSurvived: 2, enemiesDefeated: 3, itemsCrafted: 4, resourcesCollected: 12, timePlayed: 125.4 });
+    const saved = storage.getItem(key);
+    if (!saved || !saved.includes(SESSION_STATS_FORMAT)) return 'no guardó las estadísticas en el almacenamiento';
+    const reloaded = new SessionStatsStore({ key, storage });
+    const snap = reloaded.snapshot();
+    if (snap.record.daysSurvived !== 2 || snap.record.enemiesDefeated !== 3 || snap.record.itemsCrafted !== 4
+      || snap.record.resourcesCollected !== 12 || snap.record.timePlayed !== 125.4) return 'la recarga no conservó el récord';
+    // Nueva partida: la sesión empieza de cero sin borrar el récord.
+    reloaded.startNewSession();
+    const afterNew = new SessionStatsStore({ key, storage }).snapshot();
+    if (afterNew.session.daysSurvived !== 0 || afterNew.session.timePlayed !== 0) return 'la partida nueva no empezó de cero';
+    if (afterNew.record.daysSurvived !== 2 || afterNew.record.enemiesDefeated !== 3) return 'la partida nueva borró el récord';
+    reloaded.update({ daysSurvived: 1, enemiesDefeated: 1, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 30 });
+    if (reloaded.snapshot().record.daysSurvived !== 2 || reloaded.snapshot().record.enemiesDefeated !== 3) return 'una sesión menor rebajó el récord';
+    // Poner a cero borra sesión y récord.
+    const reset = reloaded.reset();
+    if (reset.session.daysSurvived || reset.record.daysSurvived || reset.record.timePlayed) return 'poner a cero no limpió las estadísticas';
+    const cleared = new SessionStatsStore({ key, storage }).snapshot();
+    if (cleared.record.enemiesDefeated !== 0 || cleared.session.timePlayed !== 0) return 'poner a cero no se guardó';
+    if (formatPlayTime(125) !== '2 min 05 s' || formatPlayTime(3600) !== '1 h 00 min' || formatStatValue('timePlayed', 5) !== '5 s') return 'el tiempo jugado no se formatea';
+    return true;
+  });
+
+  test('estadísticas de sesión: la telemetría del juego se mapea y se reinicia', () => {
+    const fake = { telemetry: { sessionStart: 0, playSeconds: 42.5, counters: { harvested: 7, crafted: 3, placed: 1, kills: 4, deaths: 0, chunksLoaded: 2, daysSurvived: 2 } } };
+    const mapped = sessionStatsFromGame({ getTelemetry: () => SampleGame.prototype.getTelemetry.call(fake) });
+    if (mapped.daysSurvived !== 2 || mapped.enemiesDefeated !== 4 || mapped.itemsCrafted !== 3
+      || mapped.resourcesCollected !== 7 || mapped.timePlayed !== 42.5) return 'la telemetría no se convirtió a estadísticas';
+    SampleGame.prototype.applyTelemetryStats.call(fake, { daysSurvived: 1, enemiesDefeated: 9, itemsCrafted: 5, resourcesCollected: 11, timePlayed: 80 });
+    const t = fake.telemetry;
+    if (t.counters.daysSurvived !== 1 || t.counters.kills !== 9 || t.counters.crafted !== 5
+      || t.counters.harvested !== 11 || t.playSeconds !== 80) return 'aplicar la sesión guardada no restauró los contadores';
+    SampleGame.prototype.resetTelemetry.call(fake);
+    if (t.counters.kills !== 0 || t.counters.crafted !== 0 || t.counters.harvested !== 0
+      || t.counters.daysSurvived !== 0 || t.playSeconds !== 0) return 'poner a cero no reinició la telemetría';
+    const sleepFake = {
+      day: 1, timeOfDay: 0.5, playerEnergy: 50, playerHunger: 80, playerId: 1, weather: { kind: 'clear', timer: 10 },
+      telemetry: { counters: { daysSurvived: 0 } }, ecs: { component: () => ({ hp: [0, 10], maxHp: [0, 100] }) },
+      _subtitle() {}, _sfx() {}, _toast() {}, _hudDirty: false,
+    };
+    SampleGame.prototype._sleep.call(sleepFake);
+    if (sleepFake.day !== 2 || sleepFake.telemetry.counters.daysSurvived !== 1) return 'dormir no contó el día sobrevivido';
+    return true;
+  });
+
+  test('biblioteca de proyectos: estadísticas propias, borrado y copia de seguridad', () => {
+    const storage = memoryStorage();
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const p = lib.create({ name: 'Con récord', data: { items: {} } }, { name: 'Con récord' });
+    if (!p) return 'no se creó el proyecto';
+    if (lib.statsKey(p.id) !== STATS_PREFIX + p.id) return 'la clave de estadísticas no es por proyecto';
+    const statsRecord = {
+      format: SESSION_STATS_FORMAT, version: SESSION_STATS_VERSION, savedAt: 5,
+      session: { daysSurvived: 1, enemiesDefeated: 2, itemsCrafted: 3, resourcesCollected: 4, timePlayed: 50 },
+      record: { daysSurvived: 1, enemiesDefeated: 2, itemsCrafted: 3, resourcesCollected: 4, timePlayed: 50 },
+    };
+    storage.setItem(lib.statsKey(p.id), JSON.stringify(statsRecord));
+    const backup = lib.createBackup();
+    if (!backup || !backup.projects[0] || backup.projects[0].stats?.record?.daysSurvived !== 1) return 'la copia de seguridad no incluyó las estadísticas';
+    if (!lib.remove(p.id)) return 'no se pudo borrar el proyecto';
+    if (storage.getItem(STATS_PREFIX + p.id) !== null) return 'quedaron las estadísticas del proyecto borrado';
+    const other = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    const otherStorage = other.storage;
+    if (!other.importBackup(backup, 'replace')) return `no se importó la copia: ${other.lastError}`;
+    const restoredId = other.list()[0]?.id;
+    if (!restoredId || otherStorage.getItem(other.statsKey(restoredId)) === null) return 'la copia no restauró las estadísticas';
+    const restoredStats = JSON.parse(otherStorage.getItem(other.statsKey(restoredId)));
+    if (restoredStats.record.enemiesDefeated !== 2) return 'las estadísticas restauradas no coinciden';
+    const legacyStorage = memoryStorage();
+    legacyStorage.setItem(PROJECT_KEY, JSON.stringify({ format: 'probon-project', version: 1, name: 'Antiguo', data: { items: {} } }));
+    const legacy = new ProjectLibrary({ storage: legacyStorage, session: memoryStorage() });
+    if (legacy.statsKey(LEGACY_PROJECT_ID) !== LEGACY_STATS_KEY) return 'el proyecto antiguo no usa su clave de estadísticas';
+    return true;
+  });
+
+  test('inicio: muestra las estadísticas del proyecto y pide confirmación para ponerlas a cero', () => {
+    if (typeof document === 'undefined') return true;
+    let resetCalls = 0;
+    const zeros = {
+      session: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
+      record: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
+    };
+    const hub = new HomeHub({
+      onResetStats: () => { resetCalls++; return zeros; },
+    });
+    try {
+      if (!hub.root || !hub.root.querySelector('#hubStats')) return 'faltan las estadísticas en Inicio';
+      hub.setStats({
+        session: { daysSurvived: 2, enemiesDefeated: 3, itemsCrafted: 4, resourcesCollected: 5, timePlayed: 125 },
+        record: { daysSurvived: 4, enemiesDefeated: 6, itemsCrafted: 8, resourcesCollected: 10, timePlayed: 3600 },
+      }, 'Mi proyecto');
+      const card = hub.root.querySelector('#hubStats');
+      if (card.classList.contains('hidden')) return 'las estadísticas no se mostraron con proyecto activo';
+      if (hub.root.querySelector('#hubStatsProject')?.textContent !== 'Mi proyecto') return 'no muestra el proyecto de las estadísticas';
+      if (hub.root.querySelector('[data-stat-session="daysSurvived"]')?.textContent !== '2') return 'no muestra los días sobrevividos';
+      if (hub.root.querySelector('[data-stat-record="daysSurvived"]')?.textContent !== 'Récord 4') return 'no muestra el récord de días';
+      if (!hub.root.querySelector('[data-stat-record="timePlayed"]')?.textContent.includes('1 h 00 min')) return 'no formatea el récord de tiempo jugado';
+      const btn = hub.root.querySelector('#hubStatsReset');
+      btn.click();
+      if (resetCalls !== 0) return 'poner a cero se ejecutó sin confirmar';
+      if (!/otra vez/.test(btn.textContent)) return 'el primer toque no pidió confirmación';
+      btn.click();
+      if (resetCalls !== 1) return 'el segundo toque no puso las estadísticas a cero';
+      if (hub.root.querySelector('[data-stat-session="daysSurvived"]')?.textContent !== '0') return 'la interfaz no se actualizó tras poner a cero';
+      return true;
+    } finally {
+      hub.close();
+      hub.root?.remove();
+    }
+  });
+
+  test('perfil del editor: muestra las estadísticas del proyecto y confirma la puesta a cero', () => {
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      let resetCount = 0;
+      let current = {
+        session: { daysSurvived: 2, enemiesDefeated: 3, itemsCrafted: 4, resourcesCollected: 5, timePlayed: 125 },
+        record: { daysSurvived: 4, enemiesDefeated: 6, itemsCrafted: 8, resourcesCollected: 10, timePlayed: 3600 },
+      };
+      const zeros = {
+        session: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
+        record: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
+      };
+      const ed = Object.create(Editor.prototype);
+      ed.bodyEl = document.createElement('div');
+      host.appendChild(ed.bodyEl);
+      ed.engine = {
+        fps: 60,
+        profiler: { report: () => ({ fps: 60, frameAvg: 16.7, frameP95: 18, frameMax: 19, entities: 1, drawCalls: 1, visibleSprites: 1, chunks: 1, memoryMB: 10, chunkMs: 1, systems: [] }) },
+        renderer: { drawCalls: 1, visibleSpriteCount: 1 },
+        ecs: { aliveCount: 1 },
+        stream: { stats: { loaded: 1 } },
+        world: { lastChunkMs: 1, maxChunkMs: 1 },
+      };
+      ed.game = { getTelemetry: () => ({ playSeconds: 125, counters: { harvested: 5, crafted: 4, placed: 1, deaths: 0, kills: 3, chunksLoaded: 1, daysSurvived: 2 } }) };
+      ed.getStats = () => current;
+      ed.onResetStats = () => { resetCount++; current = zeros; return zeros; };
+      ed.onToast = () => {};
+      ed.runSpriteStress = () => {};
+      ed.clearStress = () => {};
+      Editor.prototype._buildProfileTab.call(ed);
+      const rows = [...ed.bodyEl.querySelectorAll('#sessionStats .stat-line')];
+      if (rows.length !== 5) return `el perfil no muestra las cinco estadísticas (${rows.length})`;
+      const text = rows.map((r) => r.textContent).join(' | ');
+      if (!text.includes('Días sobrevividos') || !text.includes('2 · récord 4') || !text.includes('1 h 00 min')) return 'el perfil no muestra sesión y récord';
+      const btn = ed.bodyEl.querySelector('#statsReset');
+      btn.click();
+      if (resetCount !== 0) return 'poner a cero en el perfil se ejecutó sin confirmar';
+      if (!/otra vez/.test(btn.textContent)) return 'el perfil no pidió confirmación';
+      btn.click();
+      if (resetCount !== 1) return 'el perfil no puso las estadísticas a cero tras confirmar';
+      if (!ed.bodyEl.querySelector('#sessionStats')?.textContent.includes('0 · récord 0')) return 'el perfil no actualizó las estadísticas a cero';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('juego 2D vacío: pruebas aisladas de escena y juego con pausa, paso y veinte ciclos', () => {
+    const makeEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const systems = [];
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: {
+          down: new Set(), vec: { x: 0, y: 0 }, blockGameInput: true,
+          touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+          moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+          clearClicks() {},
+        },
+        setPaused(v) { this.paused = !!v; },
+        fixedUpdate() {},
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+        addSystem(name, fn) { systems.push({ name, fn }); return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({
+            transform: { x, y, rot: opts.rot ?? 0 },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          });
+        },
+      };
+      return { engine, systems };
+    };
+    const { engine, systems } = makeEngine();
+    const blank = new BlankGame({ saveKey: 'probon.test.isolated' });
+    const saves = [];
+    blank.saveManager = { load: () => null, save: (data) => { saves.push(data); return true; }, lastError: null };
+    blank.setup(engine);
+    const menuId = blank.getScene().scenes[0].id;
+    blank.renameScene(menuId, 'Menú');
+    const menuObj = blank.addSceneSprite('hero', { x: 1, y: 2, name: 'Héroe' });
+    const level = blank.addScene('Nivel');
+    const levelObj = blank.addSceneSprite('foe', { x: 10, y: 20, name: 'Enemigo' });
+    if (!level || !menuObj || !levelObj) return 'no se prepararon las dos escenas de prueba';
+    const baselineScene = JSON.stringify(blank.getScene());
+    const baselineAlive = engine.ecs.aliveCount;
+    const baselineEntities = blank._entities.size;
+    const baselinePlay = blank.playSeconds;
+    const baselineSystems = systems.length;
+    let sceneEvents = 0;
+    blank.onSceneChange = () => { sceneEvents++; };
+    engine.input.blockGameInput = true;
+    engine.input.down.add('KeyW');
+    const session = new GameTestSession({ engine, game: blank });
+    // Probar la escena actual: copia temporal, entrada y estado propios.
+    if (!session.start(TEST_MODE_SCENE)) return `no arrancó la prueba de la escena actual: ${session.error}`;
+    if (!session.active || !blank.testing || blank.testSandbox !== session.sandbox) return 'la prueba de escena no abrió su copia temporal';
+    if (blank._activeScene().id !== level.id) return 'la prueba de escena actual no usa la escena activa';
+    if (engine.input.blockGameInput !== false) return 'la prueba no usa su propia entrada desbloqueada';
+    if (engine.input.down.size !== 0) return 'la prueba no partió con la entrada limpia';
+    if (engine.paused) return 'la prueba no arrancó en marcha';
+    if (JSON.stringify(blank.getScene()) !== baselineScene) return 'iniciar la prueba modificó la escena guardada';
+    engine.input.vec = { x: 1, y: 0 };
+    if (!session.step()) return 'Avanzar un paso no avanzó la prueba';
+    const moved = blank.testPosition(levelObj.id);
+    if (!moved || Math.abs(moved.x - (10 + BLANK_MOVE_SPEED / 60)) > 0.01) return `el paso no movió el objeto en la copia: ${moved ? moved.x : 'sin posición'}`;
+    if (blank.getScene().scenes.find((s) => s.id === level.id).objects.find((o) => o.id === levelObj.id).x !== 10) return 'mover en la prueba tocó la escena guardada';
+    if (!session.paused || !engine.paused || session.steps !== 1) return 'Avanzar un paso no dejó la prueba en pausa o no contó el paso';
+    if (!session.step() || session.steps !== 2) return 'Avanzar un paso otra vez no avanzó de nuevo';
+    if (!session.resume() || session.paused || engine.paused) return 'Reanudar no devolvió la prueba a marcha';
+    engine.input.vec = { x: 0, y: 1 };
+    blank._fixedStep(1 / 60);
+    const movedY = blank.testPosition(levelObj.id);
+    if (!movedY || Math.abs(movedY.y - (20 + BLANK_MOVE_SPEED / 60)) > 0.01) return 'la prueba en marcha no movió el objeto con su entrada';
+    engine.input.vec = { x: 0, y: 0 };
+    if (!session.pause() || !session.paused || !engine.paused) return 'Pausar no detuvo la prueba';
+    // Cambiar de escena durante la prueba solo cambia la copia temporal.
+    if (!blank.changeScene('Menú')) return 'ProbonScript no pudo cambiar de escena en la copia temporal';
+    if (blank._activeScene().id !== menuId) return 'el cambio de escena de la prueba no abrió la escena pedida';
+    if (blank.getScene().activeSceneId !== level.id) return 'cambiar de escena durante la prueba tocó la escena editada';
+    if (sceneEvents !== 0) return 'la prueba disparó eventos de escena de la edición';
+    if (session.events.length !== 1 || engine.ecs.aliveCount !== 1) return 'la prueba no registró su evento o duplicó entidades al cambiar de escena';
+    if (!blank.changeScene('Nivel')) return 'la prueba no pudo volver a la escena de nivel';
+    if (!session.stop() || session.active) return 'Detener no cerró la sesión de prueba';
+    if (blank.testing || blank.testSandbox !== null) return 'Detener no soltó la copia temporal del juego';
+    if (blank._activeScene().id !== level.id) return 'Detener no volvió a la escena editada';
+    if (JSON.stringify(blank.getScene()) !== baselineScene) return 'la prueba modificó la escena guardada';
+    if (engine.ecs.aliveCount !== baselineAlive || blank._entities.size !== baselineEntities) return 'Detener dejó entidades de más o de menos';
+    if (blank.testPosition(levelObj.id) !== null) return 'Detener no limpió las posiciones temporales';
+    if (engine.paused) return 'Detener no restauró el estado de pausa';
+    if (!engine.input.blockGameInput || !engine.input.down.has('KeyW')) return 'Detener no restauró la entrada original';
+    if (session.events.length !== 0) return 'Detener no liberó los eventos de la sesión';
+    if (blank.playSeconds !== baselinePlay) return 'la prueba sumó tiempo de juego a la partida real';
+    // Probar el juego completo: empieza por la escena inicial y también aísla.
+    if (!session.start(TEST_MODE_GAME)) return `no arrancó la prueba del juego completo: ${session.error}`;
+    if (blank._activeScene().id !== menuId) return 'la prueba del juego completo no empieza por la escena inicial';
+    if (!blank.changeScene('Nivel') || blank._activeScene().id !== level.id) return 'el juego completo no pudo cambiar a Nivel';
+    if (blank.getScene().activeSceneId !== level.id) return 'el juego completo tocó la escena editada';
+    if (!session.stop()) return 'no se detuvo la prueba del juego completo';
+    if (blank.getScene().activeSceneId !== level.id || engine.ecs.aliveCount !== baselineAlive) return 'detener el juego completo no restauró la edición';
+    // Veinte ciclos de prueba no acumulan entidades, eventos ni tocan el proyecto.
+    for (let i = 0; i < 20; i++) {
+      const mode = i % 2 ? TEST_MODE_GAME : TEST_MODE_SCENE;
+      if (!session.start(mode)) return `el ciclo ${i + 1} no inició la prueba`;
+      engine.input.vec = { x: i % 3 === 0 ? 1 : 0, y: i % 2 === 0 ? 1 : 0 };
+      if (!session.step()) return `el ciclo ${i + 1} no avanzó un paso`;
+      if (i % 2 === 0 && !session.resume()) return `el ciclo ${i + 1} no reanudó`;
+      if (i % 2 === 0) blank._fixedStep(1 / 60);
+      if (i % 5 === 0 && !blank.changeScene(mode === TEST_MODE_GAME ? 'Nivel' : 'Menú')) return `el ciclo ${i + 1} no cambió de escena`;
+      if (!session.stop()) return `el ciclo ${i + 1} no se detuvo`;
+      if (blank.testing || blank.testSandbox !== null || session.active) return `el ciclo ${i + 1} dejó la sesión abierta`;
+      if (engine.ecs.aliveCount !== baselineAlive || blank._entities.size !== baselineEntities) return `el ciclo ${i + 1} acumuló entidades (${engine.ecs.aliveCount}/${blank._entities.size})`;
+      if (blank.getScene().activeSceneId !== level.id) return `el ciclo ${i + 1} cambió la escena editada`;
+      if (engine.paused || !engine.input.blockGameInput || !engine.input.down.has('KeyW')) return `el ciclo ${i + 1} no restauró la entrada o la pausa`;
+    }
+    if (JSON.stringify(blank.getScene()) !== baselineScene) return 'los veinte ciclos modificaron la escena guardada';
+    if (saves.length !== 0) return 'las pruebas guardaron el proyecto';
+    if (systems.length !== baselineSystems) return 'las pruebas añadieron sistemas al motor';
+    if (sceneEvents !== 0) return 'las pruebas dispararon eventos de escena de la edición';
+    if (session.events.length !== 0) return 'las pruebas dejaron eventos acumulados';
+    if (blank.playSeconds !== baselinePlay) return 'los veinte ciclos sumaron tiempo de juego a la partida';
+    return true;
+  });
+
+  test('studio: barra de pruebas con Probar, Pausar, Avanzar un paso y Detener aislados', () => {
+    if (typeof document === 'undefined') return true;
+    const makeEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0, seed: 1337,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: {
+          down: new Set(), vec: { x: 0, y: 0 }, blockGameInput: true,
+          touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+          moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+          clearClicks() {},
+        },
+        setPaused(v) { this.paused = !!v; },
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {}, quality: 'high' },
+        addSystem() { return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({
+            transform: { x, y, rot: opts.rot ?? 0 },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          });
+        },
+      };
+      return { engine };
+    };
+    const { engine } = makeEngine();
+    const game = new BlankGame({ saveKey: 'probon.test.studio.isolated' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    game.setup(engine);
+    const menuId = game.getScene().scenes[0].id;
+    game.renameScene(menuId, 'Menú');
+    game.addSceneSprite('hero', { x: 1, y: 2, name: 'Héroe' });
+    const level = game.addScene('Nivel');
+    const levelObj = game.addSceneSprite('foe', { x: 4, y: 5, name: 'Enemigo' });
+    if (!level || !levelObj) return 'no se prepararon las escenas de Studio';
+    const baselineScene = JSON.stringify(game.getScene());
+    let revision = 1;
+    const history = new History({ capture: () => ({ rev: revision }), apply: () => {} });
+    history.seed('Inicio');
+    revision = 2;
+    history.record('Escena: editar objeto', 'escena');
+    const toasts = [];
+    const studio = Object.assign(Object.create(Studio.prototype), {
+      game, engine, editor: { getImportedFrameNames: () => ['hero', 'foe', 'gate'] },
+      audio: { ui() {} },
+      shaderGraph: { mount() {}, close() {}, isOpen: () => false },
+      graph: { mount() {}, updateLive() {}, nodes: new Map(), edges: [], selectedNode: () => null },
+      diagnostics: { count: () => 0 },
+      onToast: (m) => toasts.push(m),
+      onLive: () => {},
+      onClose: () => {},
+      onApplied: (m) => toasts.push(m),
+      onHome: null,
+      onPlay: null,
+      projectName: 'Pruebas',
+      openState: true,
+      rightTab: 'escena',
+      mobileGraph: false,
+      blankSelectedObject: levelObj.id,
+      blankEditingPrefab: '',
+      blankSelectedPrefabPart: '',
+      blankFrameChoice: 'hero',
+      blankPrefabNameDraft: '',
+      testSession: null,
+      testUi: null,
+      testMode: TEST_MODE_SCENE,
+      history,
+      versionStore: null,
+      projectVersions: [],
+      liveTimer: 0,
+      _onHistoryChange: () => {},
+    });
+    try {
+      Studio.prototype._createDom.call(studio);
+      const root = studio.root;
+      const play = root?.querySelector('#studioTestPlay');
+      const pause = root?.querySelector('#studioTestPause');
+      const stepBtn = root?.querySelector('#studioTestStep');
+      const stopBtn = root?.querySelector('#studioTestStop');
+      const modeSel = root?.querySelector('#studioTestMode');
+      if (!play || !pause || !stepBtn || !stopBtn || !modeSel) return 'faltan Probar, Pausar, Avanzar un paso, Detener o el modo en Studio';
+      if (modeSel.options.length !== 2 || modeSel.value !== TEST_MODE_SCENE) return 'el selector no ofrece escena actual y juego completo';
+      if (play.disabled) return 'Probar está desactivado con objetos en la escena';
+      if (!pause.disabled || !stepBtn.disabled || !stopBtn.disabled) return 'los controles de prueba deben empezar desactivados';
+      play.click();
+      if (!studio.testSession?.active) return `Probar no inició la prueba: ${toasts.join(' | ')}`;
+      if (play.disabled !== true || pause.disabled || stepBtn.disabled || stopBtn.disabled) return 'la barra no refleja la prueba en marcha';
+      engine.input.vec = { x: 1, y: 0 };
+      stepBtn.click();
+      if (!studio.testSession.paused || studio.testSession.steps !== 1) return 'Avanzar un paso no avanzó ni pausó la prueba';
+      const moved = game.testPosition(levelObj.id);
+      if (!moved || Math.abs(moved.x - (4 + BLANK_MOVE_SPEED / 60)) > 0.01) return 'Avanzar un paso no movió la copia temporal';
+      if (root.querySelector('#studioTestPause span')?.textContent !== 'Reanudar') return 'Pausar no cambió a Reanudar';
+      pause.click();
+      if (studio.testSession.paused) return 'Reanudar no reanudó la prueba';
+      // Un cambio de selección e historial durante la prueba se restaura al detener.
+      revision = 3;
+      history.record('Escena: cambio durante la prueba', 'escena');
+      studio.blankSelectedObject = 'cambiado';
+      pause.click();
+      stopBtn.click();
+      if (studio.testSession?.active) return 'Detener no cerró la sesión de Studio';
+      if (studio.blankSelectedObject !== levelObj.id) return 'Detener no restauró la selección original';
+      if (history.entries.length !== 2 || history.index !== 1) return `Detener no restauró el historial original (${history.entries.length}/${history.index})`;
+      if (game.testing || game.testSandbox !== null) return 'Detener no liberó la copia temporal';
+      if (!root.querySelector('#studioTestStatus')?.textContent.includes('Editando')) return 'la barra no volvió a Editando';
+      if (!stopBtn.disabled || play.disabled) return 'la barra no volvió al estado de edición';
+      // Probar el juego completo desde la barra empieza por la escena inicial.
+      modeSel.value = TEST_MODE_GAME;
+      modeSel.dispatchEvent(new Event('change', { bubbles: true }));
+      if (studio.testMode !== TEST_MODE_GAME) return 'el selector no cambió a juego completo';
+      play.click();
+      if (!studio.testSession?.active || studio.testSession.mode !== TEST_MODE_GAME) return 'Probar juego completo no inició la prueba';
+      if (game._activeScene().id !== menuId) return 'Probar juego completo no empezó por la escena inicial';
+      stopBtn.click();
+      if (game._activeScene().id !== level.id || studio.testSession?.active) return 'Detener no volvió a la escena editada';
+      // Veinte ciclos desde la barra: sin entidades ni historial acumulados.
+      studio.testMode = TEST_MODE_SCENE;
+      for (let i = 0; i < 20; i++) {
+        studio.blankSelectedObject = levelObj.id;
+        play.click();
+        if (!studio.testSession?.active) return `el ciclo ${i + 1} de Studio no inició la prueba`;
+        engine.input.vec = { x: 1, y: 0 };
+        stepBtn.click();
+        stopBtn.click();
+        if (studio.testSession?.active) return `el ciclo ${i + 1} de Studio no detuvo la prueba`;
+        if (studio.blankSelectedObject !== levelObj.id) return `el ciclo ${i + 1} de Studio perdió la selección`;
+        if (history.entries.length !== 2 || history.index !== 1) return `el ciclo ${i + 1} de Studio cambió el historial`;
+        if (engine.ecs.aliveCount !== 1 || game._entities.size !== 1) return `el ciclo ${i + 1} de Studio acumuló entidades`;
+        if (JSON.stringify(game.getScene()) !== baselineScene) return `el ciclo ${i + 1} de Studio modificó la escena`;
+      }
+      return true;
+    } finally {
+      studio.root?.remove();
+    }
+  });
+
+  test('personajes 2D: componentes de movimiento, colisión y cámara se guardan y se editan en el inspector', () => {
+    const n = normalizeCharacter({ mode: 'plataformas', speed: 999, gravity: -5, jump: 'x' });
+    if (n.mode !== 'platformer' || n.speed !== 30 || n.gravity !== 0 || n.jump !== DEFAULT_CHARACTER.jump) return 'la normalización del personaje no aplica modo y límites';
+    if (normalizeCharacter({ mode: 'raro' }).mode !== 'topdown') return 'un modo desconocido debe quedar en cenital';
+    if (!CHARACTER_MODES.includes('platformer') || !CHARACTER_MODES.includes('topdown') || !CHARACTER_MODES.includes('none')) return 'faltan los modos de movimiento';
+    const col = normalizeCollider({ enabled: false, solid: true, width: 99, height: 0 });
+    if (col.enabled !== false || col.solid !== true || col.width !== 8 || col.height !== 0.1) return 'la normalización de colisión no aplica límites';
+    const cam = normalizeCameraFollow({ enabled: false, smooth: 99, offsetX: -99, offsetY: 2.5 });
+    if (cam.enabled !== false || cam.smooth !== 40 || cam.offsetX !== -32 || cam.offsetY !== 2.5) return 'la normalización de cámara no aplica límites';
+    const blank = new BlankGame({ saveKey: 'probon.test.character.components' });
+    blank.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+    const hero = blank.addSceneSprite('hero', { x: 2, y: 3, name: 'Héroe' });
+    if (!hero.character || hero.character.mode !== 'topdown' || !hero.collider || !hero.cameraFollow) return 'el objeto nuevo no trae los componentes de personaje por defecto';
+    if (!blank.updateSceneSprite(hero.id, {
+      character: { mode: 'platformer', speed: 6, gravity: 30, jump: 11 },
+      collider: { enabled: true, solid: true, width: 0.8, height: 1.4 },
+      cameraFollow: { enabled: true, smooth: 4, offsetX: 1.5, offsetY: -0.5 },
+    })) return 'no se pudieron guardar los componentes del objeto';
+    const savedObj = blank.getScene().scenes[0].objects.find((o) => o.id === hero.id);
+    if (savedObj.character.mode !== 'platformer' || savedObj.character.speed !== 6 || savedObj.character.gravity !== 30 || savedObj.character.jump !== 11) return 'el personaje no conserva su movimiento';
+    if (!savedObj.collider.solid || savedObj.collider.width !== 0.8 || savedObj.collider.height !== 1.4) return 'el objeto no conserva su colisión';
+    if (!savedObj.cameraFollow.enabled || savedObj.cameraFollow.smooth !== 4 || savedObj.cameraFollow.offsetX !== 1.5 || savedObj.cameraFollow.offsetY !== -0.5) return 'el objeto no conserva el seguimiento de cámara';
+    let savedData = null;
+    blank.saveManager = { load: () => null, save: (data) => { savedData = data; return true; }, lastError: null };
+    if (!blank.save() || !savedData?.scene) return 'el proyecto 2D no guardó los componentes';
+    const restored = new BlankGame({ saveKey: 'probon.test.character.restore' });
+    restored.applyScene(savedData.scene);
+    const restoredObj = restored.getScene().scenes[0].objects.find((o) => o.id === hero.id);
+    if (!restoredObj || restoredObj.character.mode !== 'platformer' || restoredObj.character.jump !== 11 || !restoredObj.collider.solid || restoredObj.cameraFollow.smooth !== 4) return 'al recargar se perdieron los componentes del personaje';
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const body = document.createElement('div');
+      host.appendChild(body);
+      const game = new BlankGame({ saveKey: 'probon.test.character.ui' });
+      game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+      const obj = game.addSceneSprite('foe', { x: 2, y: 3, name: 'Enemigo' });
+      const toasts = [];
+      let capturedCallback = null;
+      const fakeInput = {
+        blockGameInput: true,
+        captureKey(cb) { capturedCallback = cb; this.blockGameInput = true; },
+        setActionBindings(bindings) { this.applied = bindings; return bindings; },
+      };
+      const studio = Object.assign(Object.create(Studio.prototype), {
+        game, engine: { atlas: { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } }, input: fakeInput },
+        editor: { getImportedFrameNames: () => ['hero', 'foe', 'gate'] },
+        audio: { ui() {} }, onToast: (m) => toasts.push(m), onLive: () => {},
+        blankFrameChoice: 'hero', blankSelectedObject: obj.id,
+        blankEditingPrefab: '', blankSelectedPrefabPart: '', blankPrefabNameDraft: '',
+        openState: true, rightTab: 'escena', openClassic: () => {},
+      });
+      studio.showRight = () => Studio.prototype._renderBlankScene.call(studio, body);
+      studio.refreshBlankScene = () => Studio.prototype._renderBlankScene.call(studio, body);
+      Studio.prototype._renderBlankScene.call(studio, body);
+      const fields = ['#blankCharMode', '#blankCharSpeed', '#blankCharGravity', '#blankCharJump',
+        '#blankColEnabled', '#blankColSolid', '#blankColWidth', '#blankColHeight',
+        '#blankCamFollow', '#blankCamSmooth', '#blankCamOffsetX', '#blankCamOffsetY'];
+      for (const sel of fields) if (!body.querySelector(sel)) return `falta el campo de componente ${sel}`;
+      const modeSel = body.querySelector('#blankCharMode');
+      modeSel.value = 'platformer';
+      modeSel.dispatchEvent(new Event('change', { bubbles: true }));
+      let changed = game.getScene().scenes[0].objects.find((o) => o.id === obj.id);
+      if (changed.character.mode !== 'platformer') return 'el inspector no guardó el modo de movimiento';
+      const speedInput = body.querySelector('#blankCharSpeed');
+      speedInput.value = '7.5';
+      speedInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const gravityInput = body.querySelector('#blankCharGravity');
+      gravityInput.value = '32';
+      gravityInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const jumpInput = body.querySelector('#blankCharJump');
+      jumpInput.value = '12';
+      jumpInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const solidInput = body.querySelector('#blankColSolid');
+      solidInput.checked = true;
+      solidInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const widthInput = body.querySelector('#blankColWidth');
+      widthInput.value = '1.5';
+      widthInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const followInput = body.querySelector('#blankCamFollow');
+      followInput.checked = false;
+      followInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const smoothInput = body.querySelector('#blankCamSmooth');
+      smoothInput.value = '3';
+      smoothInput.dispatchEvent(new Event('change', { bubbles: true }));
+      const offsetInput = body.querySelector('#blankCamOffsetY');
+      offsetInput.value = '-2';
+      offsetInput.dispatchEvent(new Event('change', { bubbles: true }));
+      changed = game.getScene().scenes[0].objects.find((o) => o.id === obj.id);
+      if (changed.character.speed !== 7.5 || changed.character.gravity !== 32 || changed.character.jump !== 12) return 'el inspector no guardó velocidad, gravedad o salto';
+      if (!changed.collider.solid || changed.collider.width !== 1.5) return 'el inspector no guardó la colisión';
+      if (changed.cameraFollow.enabled !== false || changed.cameraFollow.smooth !== 3 || changed.cameraFollow.offsetY !== -2) return 'el inspector no guardó el seguimiento de cámara';
+      if (!body.querySelector('[data-blank-action-row="jump"]')) return 'faltan las acciones del proyecto en el inspector';
+      const touchJump = body.querySelector('[data-blank-action-touch="jump"]');
+      touchJump.value = '';
+      touchJump.dispatchEvent(new Event('change', { bubbles: true }));
+      if (game.getActionBindings().jump.touch !== '') return 'el inspector no desvinculó el botón táctil de Saltar';
+      const padJump = body.querySelector('[data-blank-action-pad="jump"]');
+      padJump.value = '1';
+      padJump.dispatchEvent(new Event('change', { bubbles: true }));
+      if (game.getActionBindings().jump.buttons.join(',') !== '1') return 'el inspector no cambió el botón de mando';
+      const keyBtn = body.querySelector('[data-blank-action-key="jump"]');
+      keyBtn.click();
+      if (!capturedCallback) return 'el botón de tecla no pidió captura';
+      capturedCallback('KeyJ');
+      if (game.getActionBindings().jump.keys.join(',') !== 'KeyJ') return 'la captura de teclado no guardó la tecla';
+      if (fakeInput.blockGameInput !== true) return 'tras capturar la tecla no se restauró el bloqueo de entrada de Studio';
+      if (!toasts.length) return 'el inspector no avisó de los cambios';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('personajes 2D: plataformas y cenital con gravedad, salto, colisión y cámara', () => {
+    const ecs = new ECS(64);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', {
+      frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+      alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+      squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+    });
+    const frames = { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } };
+    const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+    const engine = {
+      world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+      camera: { x: 0, y: 0, zoom: 1.5 },
+      stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+      input: {
+        down: new Set(), vec: { x: 0, y: 0 }, jumpDown: false, blockGameInput: true,
+        touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+        moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+        isDown(action) { if (this.blockGameInput) return false; return action === 'jump' ? this.jumpDown : false; },
+        clearClicks() {},
+      },
+      setPaused(v) { this.paused = !!v; },
+      renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+      addSystem() { return this; },
+      spawnSprite(opts = {}) {
+        const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+        const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+        return ecs.create({
+          transform: { x, y, rot: opts.rot ?? 0 },
+          sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+        });
+      },
+    };
+    const blank = new BlankGame({ saveKey: 'probon.test.character.physics' });
+    blank.saveManager = { load: () => null, save: () => true, lastError: null };
+    blank.setup(engine);
+    const hero = blank.addSceneSprite('hero', { x: 2, y: 2, name: 'Héroe' });
+    const ground = blank.addSceneSprite('gate', { x: 6, y: 5, name: 'Suelo' });
+    const wall = blank.addSceneSprite('gate', { x: 9, y: 4, name: 'Muro' });
+    if (!hero || !ground || !wall || !blank.setControlledSprite(hero.id)) return 'no se preparó la escena de plataformas';
+    blank.updateSceneSprite(hero.id, {
+      character: { mode: 'platformer', speed: 4, gravity: 24, jump: 8.5 },
+      collider: { enabled: true, solid: false, width: 0.8, height: 1 },
+      cameraFollow: { enabled: true, smooth: 0, offsetX: 0, offsetY: 0 },
+    });
+    blank.updateSceneSprite(ground.id, { collider: { enabled: true, solid: true, width: 8, height: 1 } });
+    blank.updateSceneSprite(wall.id, { collider: { enabled: true, solid: true, width: 1, height: 2 } });
+    const session = new GameTestSession({ engine, game: blank });
+    if (!session.start(TEST_MODE_SCENE)) return `no arrancó la prueba de plataformas: ${session.error}`;
+    const step = (move) => blank.stepTestSandbox(FIXED_STEP, move);
+    for (let i = 0; i < 120; i++) step({ x: 0, y: 0, jump: false });
+    let pos = blank.testPosition(hero.id);
+    if (!pos || Math.abs(pos.x - 2) > 0.01 || Math.abs(pos.y - 4) > 0.01) return `el personaje de plataformas no cayó sobre el suelo: ${pos ? `${pos.x},${pos.y}` : 'sin posición'}`;
+    for (let i = 0; i < 30; i++) step({ x: 1, y: 0, jump: false });
+    pos = blank.testPosition(hero.id);
+    if (!pos || Math.abs(pos.x - 4) > 0.02 || Math.abs(pos.y - 4) > 0.01) return `el personaje no caminó sobre la plataforma: ${pos ? `${pos.x},${pos.y}` : 'sin posición'}`;
+    let minY = pos.y;
+    step({ x: 0, y: 0, jump: true });
+    for (let i = 0; i < 20; i++) {
+      step({ x: 0, y: 0, jump: false });
+      const p = blank.testPosition(hero.id);
+      if (p) minY = Math.min(minY, p.y);
+    }
+    if (!(minY < 3.2)) return `el salto no elevó al personaje: ${minY}`;
+    for (let i = 0; i < 120; i++) step({ x: 0, y: 0, jump: false });
+    pos = blank.testPosition(hero.id);
+    if (!pos || Math.abs(pos.y - 4) > 0.02) return `el personaje no volvió a caer tras el salto: ${pos ? pos.y : 'sin posición'}`;
+    for (let i = 0; i < 120; i++) step({ x: 1, y: 0, jump: false });
+    pos = blank.testPosition(hero.id);
+    if (!pos || pos.x < 8.05 || pos.x > 8.15) return `el muro sólido no detuvo al personaje: ${pos ? pos.x : 'sin posición'}`;
+    if (!session.stop()) return 'no se detuvo la prueba de plataformas';
+    const tdScene = blank.addScene('Cenital');
+    if (!tdScene) return 'no se creó la escena cenital';
+    const heroTd = blank.addSceneSprite('hero', { x: 2, y: 2, name: 'Cenital' });
+    const wallTd = blank.addSceneSprite('gate', { x: 4, y: 2, name: 'Muro cenital' });
+    if (!heroTd || !wallTd || !blank.setControlledSprite(heroTd.id)) return 'no se preparó la escena cenital';
+    blank.updateSceneSprite(heroTd.id, {
+      character: { mode: 'topdown', speed: 4 },
+      collider: { enabled: true, solid: false, width: 1, height: 1 },
+      cameraFollow: { enabled: true, smooth: 0, offsetX: 1, offsetY: -0.5 },
+    });
+    blank.updateSceneSprite(wallTd.id, { collider: { enabled: true, solid: true, width: 1, height: 3 } });
+    if (!session.start(TEST_MODE_SCENE)) return `no arrancó la prueba cenital: ${session.error}`;
+    for (let i = 0; i < 60; i++) step({ x: 1, y: 0, jump: false });
+    pos = blank.testPosition(heroTd.id);
+    if (!pos || Math.abs(pos.x - 3) > 0.02 || Math.abs(pos.y - 2) > 0.01) return `el personaje cenital no quedó bloqueado por el muro: ${pos ? `${pos.x},${pos.y}` : 'sin posición'}`;
+    for (let i = 0; i < 15; i++) step({ x: 0, y: 1, jump: false });
+    pos = blank.testPosition(heroTd.id);
+    if (!pos || Math.abs(pos.x - 3) > 0.02 || Math.abs(pos.y - 3) > 0.02) return `el personaje cenital no se deslizó por el muro: ${pos ? `${pos.x},${pos.y}` : 'sin posición'}`;
+    const camNow = blank.testSandbox?.camera;
+    if (!camNow || Math.abs(camNow.x - 4) > 0.02 || Math.abs(camNow.y - 2.5) > 0.02) return 'la cámara no siguió al personaje con su desfase';
+    if (!session.stop()) return 'no se detuvo la prueba cenital';
+    blank.updateSceneSprite(heroTd.id, { cameraFollow: { enabled: false } });
+    if (!session.start(TEST_MODE_SCENE)) return 'no se reinició la prueba cenital';
+    for (let i = 0; i < 60; i++) step({ x: 0, y: 0, jump: false });
+    const camOff = blank.testSandbox?.camera;
+    if (!camOff || Math.abs(camOff.x) > 0.01 || Math.abs(camOff.y) > 0.01) return 'al desactivar el seguimiento la cámara no volvió a la de la escena';
+    if (!session.stop()) return 'no se detuvo la segunda prueba cenital';
+    return true;
+  });
+
+  test('personajes 2D: mismo comportamiento a 30, 60 y 144 FPS con paso fijo', () => {
+    const runAtFps = (mode, fps) => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: {
+          down: new Set(), vec: { x: 0, y: 0 }, jumpDown: false, blockGameInput: true,
+          touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+          moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+          isDown(action) { if (this.blockGameInput) return false; return action === 'jump' ? this.jumpDown : false; },
+          clearClicks() {},
+        },
+        setPaused(v) { this.paused = !!v; },
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+        addSystem() { return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({
+            transform: { x, y, rot: opts.rot ?? 0 },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          });
+        },
+      };
+      const blank = new BlankGame({ saveKey: `probon.test.rate.${mode}.${fps}` });
+      blank.saveManager = { load: () => null, save: () => true, lastError: null };
+      blank.setup(engine);
+      let heroId = '';
+      if (mode === 'platformer') {
+        const hero = blank.addSceneSprite('hero', { x: 2, y: 2, name: 'Héroe' });
+        const ground = blank.addSceneSprite('gate', { x: 6, y: 5, name: 'Suelo' });
+        blank.setControlledSprite(hero.id);
+        blank.updateSceneSprite(hero.id, {
+          character: { mode: 'platformer', speed: 4, gravity: 24, jump: 8.5 },
+          collider: { enabled: true, solid: false, width: 0.8, height: 1 },
+          cameraFollow: { enabled: true, smooth: 9, offsetX: 0.5, offsetY: -0.25 },
+        });
+        blank.updateSceneSprite(ground.id, { collider: { enabled: true, solid: true, width: 12, height: 1 } });
+        heroId = hero.id;
+      } else {
+        const hero = blank.addSceneSprite('hero', { x: 1, y: 1, name: 'Héroe' });
+        blank.updateSceneSprite(hero.id, {
+          character: { mode: 'topdown', speed: 4 },
+          collider: { enabled: true, solid: false, width: 1, height: 1 },
+          cameraFollow: { enabled: true, smooth: 9, offsetX: 0, offsetY: 0 },
+        });
+        heroId = hero.id;
+      }
+      const session = new GameTestSession({ engine, game: blank });
+      if (!session.start(TEST_MODE_SCENE)) return null;
+      const targetSteps = 120;
+      const renderDt = 1 / fps;
+      let acc = 0;
+      let fixedSteps = 0;
+      let framesRun = 0;
+      while (fixedSteps < targetSteps && framesRun < fps * 4) {
+        framesRun++;
+        acc += renderDt;
+        let guard = 0;
+        while (acc >= FIXED_STEP && fixedSteps < targetSteps && guard < 5) {
+          const simTime = fixedSteps * FIXED_STEP;
+          if (mode === 'platformer') {
+            engine.input.vec = { x: 1, y: 0 };
+            engine.input.jumpDown = simTime >= 0.8 && simTime < 0.86;
+          } else {
+            engine.input.vec = { x: 1, y: 1 };
+            engine.input.jumpDown = false;
+          }
+          blank._fixedStep(FIXED_STEP);
+          fixedSteps++;
+          acc -= FIXED_STEP;
+          guard++;
+        }
+        if (guard === 5) acc = 0;
+      }
+      const pos = blank.testPosition(heroId) || { x: NaN, y: NaN };
+      const cam = blank.testSandbox?.camera ? { ...blank.testSandbox.camera } : { x: NaN, y: NaN, zoom: NaN };
+      session.stop();
+      return { pos, cam, steps: fixedSteps, frames: framesRun };
+    };
+    const platformRuns = [30, 60, 144].map((fps) => ({ fps, ...runAtFps('platformer', fps) }));
+    const base = platformRuns[0];
+    if (!base || !Number.isFinite(base.pos.x)) return 'no se pudo simular la escena de plataformas';
+    for (const r of platformRuns) {
+      if (r.steps !== base.steps) return `los pasos fijos cambiaron a ${r.fps} FPS: ${r.steps} vs ${base.steps}`;
+      if (Math.abs(r.pos.x - base.pos.x) > 0.001 || Math.abs(r.pos.y - base.pos.y) > 0.001) return `la posición de plataformas cambió a ${r.fps} FPS: ${r.pos.x},${r.pos.y} vs ${base.pos.x},${base.pos.y}`;
+      if (Math.abs(r.cam.x - base.cam.x) > 0.001 || Math.abs(r.cam.y - base.cam.y) > 0.001) return `la cámara cambió a ${r.fps} FPS`;
+    }
+    if (!(base.pos.x > 5) || Math.abs(base.pos.y - 4) > 0.02) return `la simulación de plataformas no avanzó y aterrizó: ${base.pos.x},${base.pos.y}`;
+    const topdownRuns = [30, 60, 144].map((fps) => ({ fps, ...runAtFps('topdown', fps) }));
+    const tdBase = topdownRuns[0];
+    if (!tdBase || !Number.isFinite(tdBase.pos.x)) return 'no se pudo simular la escena cenital';
+    for (const r of topdownRuns) {
+      if (Math.abs(r.pos.x - tdBase.pos.x) > 0.001 || Math.abs(r.pos.y - tdBase.pos.y) > 0.001) return `el movimiento cenital cambió a ${r.fps} FPS`;
+      if (Math.abs(r.cam.x - tdBase.cam.x) > 0.001 || Math.abs(r.cam.y - tdBase.cam.y) > 0.001) return `la cámara cenital cambió a ${r.fps} FPS`;
+    }
+    const expected = 1 + (4 * 2) / Math.sqrt(2);
+    if (Math.abs(tdBase.pos.x - expected) > 0.03 || Math.abs(tdBase.pos.y - expected) > 0.03) return `el personaje cenital no avanzó en diagonal a la velocidad esperada: ${tdBase.pos.x},${tdBase.pos.y}`;
+    return true;
+  });
+
+  test('acciones del proyecto: teclado, mando y táctil, guardado y edición en Studio', () => {
+    const defs = defaultProjectActions();
+    for (const action of PROJECT_ACTIONS) {
+      if (!defs[action] || !Array.isArray(defs[action].keys) || !Array.isArray(defs[action].buttons) || typeof defs[action].touch !== 'string') return `la acción ${action} no trae teclado, mando y táctil`;
+    }
+    const clean = normalizeActionBindings({
+      left: { keys: ['KeyQ', 'KeyQ', '123'], buttons: [14, 99, 'x'], touch: 'joystick' },
+      jump: { keys: ['Space', 'KeyJ', 'KeyK', 'KeyL', 'KeyM'], buttons: [0, 1], touch: 'boton' },
+    });
+    if (clean.left.keys.join(',') !== 'KeyQ') return 'la normalización de teclas no limpia ni deduplica';
+    if (clean.left.buttons.join(',') !== '14') return 'la normalización de botones de mando no filtra valores inválidos';
+    if (clean.jump.keys.length !== 4 || clean.jump.touch !== '') return 'la normalización de acciones no limita teclas o valida el control táctil';
+    if (actionKeyLabel('KeyQ') !== 'Q' || actionKeyLabel('ArrowLeft') !== 'Flecha izquierda' || !gamepadButtonLabel(0)) return 'las etiquetas de acciones no se leen';
+    const applied = [];
+    const blank = new BlankGame({ saveKey: 'probon.test.actions' });
+    blank.engine = { input: { setActionBindings(bindings) { applied.push(bindings); return bindings; } } };
+    const next = blank.setActionBindings({
+      left: { keys: ['KeyQ'], buttons: [14], touch: 'joystick' },
+      right: { keys: ['KeyE'], buttons: [15], touch: 'joystick' },
+      up: { keys: ['KeyR'], buttons: [12], touch: 'joystick' },
+      down: { keys: ['KeyF'], buttons: [13], touch: 'joystick' },
+      jump: { keys: ['KeyJ'], buttons: [1], touch: 'button' },
+    });
+    if (!next || next.left.keys.join(',') !== 'KeyQ' || next.jump.touch !== 'button') return 'el juego no guardó las acciones del proyecto';
+    if (!applied.length || applied[applied.length - 1].jump.keys.join(',') !== 'KeyJ') return 'el juego no aplicó las acciones a la entrada';
+    const updated = blank.updateActionBinding('jump', { keys: ['KeyK'] });
+    if (!updated || updated.jump.keys.join(',') !== 'KeyK' || blank.updateActionBinding('salto', {}) !== null) return 'actualizar una acción no conservó las demás o aceptó una acción desconocida';
+    if (blank.getActionBindings().left.keys.join(',') !== 'KeyQ') return 'actualizar una acción perdió las demás';
+    if (typeof window === 'undefined') return true;
+    const input = new Input(null);
+    try {
+      input.setActionBindings(next);
+      input.down.add('KeyQ');
+      if (!input.isDown('left') || input.moveVector().x !== -1) return 'la tecla del proyecto no mueve a la izquierda';
+      input.down.clear();
+      input.touchMove.active = true;
+      input.touchMove.dx = 30;
+      input.touchMove.dy = 0;
+      if (!input.touchJoystickEnabled() || input.moveVector().x !== 1) return 'el joystick táctil no mueve la acción vinculada';
+      input.touchMove.active = false;
+      input.gamepad = () => ({ buttons: Array.from({ length: 16 }, (_, i) => ({ pressed: i === 1, value: i === 1 ? 1 : 0 })), axes: [0, 0] });
+      input.update();
+      if (!input.isDown('jump') || !input.pressed('jump')) return 'el botón de mando no activa Saltar';
+      input.endTick();
+      if (input.pressed('jump') || !input.isDown('jump')) return 'el flanco del mando no se limpió al terminar el tick';
+      input.gamepad = () => null;
+      input.update();
+      input.virtualAction('jump', true);
+      if (!input.isDown('jump') || !input.pressed('jump') || !input.touchButtonEnabled('jump')) return 'el botón táctil no activa Saltar';
+      input.endTick();
+      if (input.pressed('jump')) return 'el flanco táctil no se limpió';
+      input.virtualAction('jump', false);
+      if (input.isDown('jump')) return 'soltar el botón táctil no liberó Saltar';
+      input.setActionBindings({
+        ...next,
+        left: { keys: ['KeyQ'], buttons: [14], touch: '' },
+        right: { keys: ['KeyE'], buttons: [15], touch: '' },
+        up: { keys: ['KeyR'], buttons: [12], touch: '' },
+        down: { keys: ['KeyF'], buttons: [13], touch: '' },
+        jump: { keys: ['KeyJ'], buttons: [1], touch: '' },
+      });
+      input.touchMove.active = true;
+      input.touchMove.dx = 30;
+      input.touchMove.dy = 0;
+      if (input.touchJoystickEnabled() || input.moveVector().x !== 0) return 'el joystick táctil ignoró que las direcciones no están vinculadas al táctil';
+      if (input.touchButtonEnabled('jump')) return 'el botón táctil siguió activo sin vínculo';
+    } finally {
+      input.dispose();
+    }
+    const blankProject = Studio.prototype.newProjectContent.call({}, 'Acciones', PROJECT_MODE_BLANK);
+    if (!blankProject.actions || !blankProject.actions.jump || !blankProject.actions.left) return 'el proyecto nuevo no trae acciones por defecto';
+    const game = new BlankGame({ saveKey: 'probon.test.actions.project' });
+    game.world = { autotileRules: {}, wangRules: {} };
+    const applied2 = [];
+    game.engine = { input: { setActionBindings(b) { applied2.push(b); return b; } } };
+    const fakeStudio = {
+      projectName: 'Acciones', projectId: 'p', rightTab: 'escena',
+      library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
+      _q: () => null,
+      editor: null, mods: null, ui: null, diagnostics: null,
+      game,
+      graph: { getState: () => ({ nodes: [], edges: [] }), setState() {} },
+      gallery: { toJSON: () => blankProject.pixel, fromJSON() {} },
+      shaderGraph: { getState: () => null, setState() {} },
+      aiBridge: { getState: () => null, applyState() {} },
+      engineCode: { getCode: () => '', setCode() {} },
+      engine: { seed: 1337 },
+      history: { seed() {} },
+      log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
+    };
+    game.setActionBindings({ left: { keys: ['KeyQ'] }, jump: { keys: ['KeyJ'], buttons: [2], touch: 'button' } });
+    const built = Studio.prototype.buildProject.call(fakeStudio);
+    if (!built.actions || built.actions.left.keys.join(',') !== 'KeyQ' || built.actions.jump.buttons.join(',') !== '2' || built.actions.jump.touch !== 'button') return 'el proyecto .probon no guarda las acciones';
+    applied2.length = 0;
+    const project = {
+      ...blankProject, name: 'Acciones',
+      actions: { jump: { keys: ['KeyJ'], buttons: [1], touch: 'button' }, left: { keys: ['KeyQ'], buttons: [14], touch: 'joystick' } },
+      blankScene: game.getScene(),
+    };
+    Studio.prototype.applyProject.call(fakeStudio, project, { silent: true });
+    const after = game.getActionBindings();
+    if (!applied2.length || after.jump.keys.join(',') !== 'KeyJ' || after.jump.touch !== 'button') return 'aplicar el proyecto no restauró sus acciones';
+    return true;
+  });
+
+  test('recursos del proyecto: carpetas, búsqueda, miniaturas e identificadores persistentes', () => {
+    const lib = new ResourceLibrary();
+    if (!defaultResourceLibrary().items || defaultResourceLibrary().version !== 1) return 'la biblioteca de recursos por defecto no tiene el formato esperado';
+    const folder = lib.addFolder('Personajes');
+    const sub = lib.addFolder('Jefes', folder.id);
+    if (!folder || !sub || sub.parentId !== folder.id) return 'no se crearon las carpetas con su jerarquía';
+    if (lib.moveFolder(folder.id, sub.id)) return 'mover una carpeta dentro de su descendiente debe fallar';
+    if (lib.moveFolder(sub.id, folder.id) !== true) return 'mover una carpeta a su carpeta padre debería funcionar';
+    const image = lib.addItem({
+      type: 'image', name: 'Hoja héroe', folderId: folder.id,
+      dataUrl: 'data:image/png;base64,AAAA', jsonText: '{"frames":[]}',
+      frameNames: ['hero_01', 'hero_02'], width: 64, height: 32,
+    });
+    const sound = lib.addItem({
+      type: 'sound', name: 'Salto', folderId: folder.id,
+      dataUrl: 'data:audio/wav;base64,BBBB', mime: 'audio/wav', fileName: 'salto.wav', size: 1234,
+    });
+    const font = lib.addItem({
+      type: 'font', name: 'Título', folderId: sub.id, fontId: 'titulo',
+      glyphs: 12, atlasWidth: 64, atlasHeight: 64, fontData: { id: 'titulo', glyphs: {} },
+    });
+    const script = lib.addItem({
+      type: 'script', name: 'Jefe', folderId: sub.id, scriptId: 'jefe',
+      code: 'print("hola");', fileName: 'jefe.ps',
+    });
+    if (!image || !sound || !font || !script) return 'no se pudieron añadir los cuatro tipos de recurso';
+    if (new Set([image.id, sound.id, font.id, script.id]).size !== 4) return 'los identificadores de recurso no son únicos';
+    if (lib.listItems({ search: 'héroe' }).map((i) => i.id).join(',') !== image.id) return 'la búsqueda por nombre no encontró la imagen';
+    if (lib.listItems({ search: 'hero_02' }).map((i) => i.id).join(',') !== image.id) return 'la búsqueda no encuentra por nombre de frame';
+    if (lib.listItems({ search: image.id }).map((i) => i.id).join(',') !== image.id) return 'la búsqueda no encuentra por identificador';
+    if (lib.listItems({ type: 'sound' }).length !== 1 || lib.listItems({ type: 'sound' })[0].id !== sound.id) return 'el filtro de tipo no funciona';
+    if (lib.listItems({ folderId: sub.id }).length !== 2) return 'el filtro por carpeta hija no coincide';
+    if (lib.listItems({ folderId: folder.id }).length !== 2) return 'el filtro por carpeta principal no coincide';
+    if (lib.listItems({ search: 'salto', type: 'image' }).length !== 0) return 'la búsqueda combinada con tipo no filtra';
+    const moved = lib.moveItem(image.id, sub.id);
+    if (!moved || moved.id !== image.id || moved.folderId !== sub.id) return 'mover un recurso cambió su identificador';
+    if (lib.listItems({ folderId: sub.id }).length !== 3) return 'mover el recurso no actualizó su carpeta';
+    const renamed = lib.renameItem(sound.id, 'Salto nuevo');
+    if (!renamed || renamed.id !== sound.id || renamed.name !== 'Salto nuevo' || renamed.dataUrl !== sound.dataUrl) return 'renombrar un recurso perdió su identificador o datos';
+    const snapshot = lib.toJSON();
+    const reloaded = normalizeResourceLibrary(JSON.parse(JSON.stringify(snapshot)));
+    if (reloaded.items.length !== 4 || reloaded.folders.length !== 2) return 'la recarga perdió recursos o carpetas';
+    for (const item of snapshot.items) {
+      const back = reloaded.items.find((i) => i.id === item.id);
+      if (!back || back.type !== item.type || back.name !== item.name || back.folderId !== item.folderId) return `la recarga perdió el recurso ${item.id}`;
+      if (JSON.stringify(back) !== JSON.stringify(item)) return `la recarga alteró el archivo del recurso ${item.id}`;
+    }
+    if (!reloaded.folders.some((f) => f.id === folder.id && f.parentId === '') || !reloaded.folders.some((f) => f.id === sub.id && f.parentId === folder.id)) return 'la recarga perdió la jerarquía de carpetas';
+    const after = new ResourceLibrary(reloaded);
+    const extra = after.addItem({ type: 'image', name: 'Otra', dataUrl: 'data:image/png;base64,CCCC', frameNames: ['otro'] });
+    if (!extra || reloaded.items.some((i) => i.id === extra.id)) return 'el identificador nuevo choca con los existentes al recargar';
+    if (!after.deleteFolder(sub.id) || after.getFolder(sub.id)) return 'no se borró la carpeta hija';
+    if (!after.getFolder(folder.id)) return 'borrar la subcarpeta borró también la principal';
+    if (after.items.some((i) => i.folderId === sub.id)) return 'borrar la carpeta dejó recursos huérfanos';
+    if (after.getItem(image.id).folderId !== folder.id || after.getItem(font.id).folderId !== folder.id) return 'los recursos de la carpeta borrada no volvieron a la carpeta padre';
+    if (!after.getFolder(folder.id)) return 'la carpeta padre desapareció al borrar la hija';
+    const frames = extractAtlasFrameNames({ jsonText: JSON.stringify({ frames: { a: { filename: 'hoja_a.png' }, b: {} } }) });
+    if (frames.join(',') !== 'hoja_a.png,b') return 'no se extraen los nombres de frame del JSON del atlas';
+    return true;
+  });
+
+  test('recursos: renombrar y mover no rompe escenas ni prefabs; borrar muestra usos y sustituye', () => {
+    const fontData = (id) => ({
+      format: 'probon-sdf-font', id, name: id, atlasWidth: 1, atlasHeight: 1, atlas: 'AA==', baseSize: 16,
+      glyphs: { A: { x: 0, y: 0, w: 1, h: 1, advance: 1 } },
+    });
+    const lib = new ResourceLibrary();
+    const folder = lib.addFolder('Arte');
+    const imageA = lib.addItem({ type: 'image', name: 'Hoja A', folderId: folder.id, dataUrl: 'data:image/png;base64,AAAA', jsonText: '{"frames":[]}', frameNames: ['hero'], width: 16, height: 16 });
+    const imageB = lib.addItem({ type: 'image', name: 'Hoja B', dataUrl: 'data:image/png;base64,BBBB', jsonText: '{"frames":[]}', frameNames: ['foe'], width: 16, height: 16 });
+    const soundA = lib.addItem({ type: 'sound', name: 'Sonido A', dataUrl: 'data:audio/wav;base64,AAAA', mime: 'audio/wav' });
+    const soundB = lib.addItem({ type: 'sound', name: 'Sonido B', dataUrl: 'data:audio/wav;base64,BBBB', mime: 'audio/wav' });
+    const fontA = lib.addItem({ type: 'font', name: 'Título', fontId: 'titulo', glyphs: 1, fontData: fontData('titulo') });
+    const fontB = lib.addItem({ type: 'font', name: 'Cuerpo', fontId: 'cuerpo', glyphs: 1, fontData: fontData('cuerpo') });
+    const scriptA = lib.addItem({ type: 'script', name: 'Jefe', scriptId: 'jefe', code: 'let a = 1;' });
+    const scriptB = lib.addItem({ type: 'script', name: 'Jefe nuevo', scriptId: 'jefe2', code: 'let a = 2;' });
+    const game = new BlankGame({ saveKey: 'probon.test.resources.refs' });
+    game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+    game.applyScene({
+      version: 2,
+      scenes: [{
+        id: 'scene_1', name: 'Nivel', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 }, controlledId: 'hero',
+        objects: [
+          { id: 'hero', name: 'Héroe', frame: 'hero', x: 2, y: 3, sound: soundA.name, imageResourceId: imageA.id, fontId: 'titulo', scriptId: 'jefe' },
+          { id: 'hijo', name: 'Escudo', frame: 'gate', parentId: 'hero', x: 0.5, y: 0, soundId: soundA.id },
+        ],
+      }],
+      prefabs: [], initialSceneId: 'scene_1', activeSceneId: 'scene_1',
+    });
+    const prefab = game.saveSceneBranchAsPrefab('hero', 'Héroe prefab');
+    if (!prefab) return 'no se pudo guardar el prefab con referencias a recursos';
+    const prefabPart = game.getScene().prefabs[0].objects.find((o) => o.sound === soundA.name);
+    if (!prefabPart || prefabPart.fontId !== 'titulo' || prefabPart.scriptId !== 'jefe' || prefabPart.imageResourceId !== imageA.id) return 'el prefab perdió las referencias a recursos';
+    let engineCodeText = '';
+    const studio = Object.assign(Object.create(Studio.prototype), {
+      game,
+      engine: { seed: 1337, input: { setActionBindings() {} } },
+      editor: {
+        uiLayoutText: JSON.stringify({ version: 1, nodes: [{ type: 'label', font: 'titulo' }] }),
+        atlasImports: [], getAtlasImports: () => [], _refreshImportAtlasUi() {}, refreshUiTab() {}, applyUiHud() {},
+      },
+      ui: null, mods: null, resourceLibrary: lib,
+      resourceFolderId: 'all', resourceSearch: '', resourceTypeFilter: 'all',
+      resourceSelectedId: '', resourceDeleteId: '', resourceReplacementId: '',
+      engineCode: { getCode: () => engineCodeText, setCode: (v) => { engineCodeText = v; } },
+      history: null, diagnostics: null, openState: false, rightTab: 'resources', _q: () => null,
+      onToast() {}, onLive() {}, onApplied() {}, log() {},
+    });
+    const usagesImage = studio.resourceUsages(imageA.id);
+    if (!usagesImage.some((u) => u.kind === 'scene' && u.objectId === 'hero') || !usagesImage.some((u) => u.kind === 'prefab')) return 'el uso de la imagen no muestra escena y prefab';
+    const usagesSound = studio.resourceUsages(soundA.id);
+    if (usagesSound.length < 3 || !usagesSound.some((u) => u.kind === 'prefab')) return 'el uso del sonido no recorre objetos y prefabs';
+    const usagesFont = studio.resourceUsages(fontA.id);
+    if (!usagesFont.some((u) => u.kind === 'scene') || !usagesFont.some((u) => u.kind === 'prefab') || !usagesFont.some((u) => u.kind === 'ui')) return 'el uso de la fuente no incluye escena, prefab e interfaz';
+    const usagesScript = studio.resourceUsages(scriptA.id);
+    if (!usagesScript.some((u) => u.kind === 'scene') || !usagesScript.some((u) => u.kind === 'prefab')) return 'el uso del script no incluye escena y prefab';
+    if (!studio.moveResource(imageA.id, '')) return 'no se pudo mover la imagen fuera de su carpeta';
+    if (!studio.renameResource(imageA.id, 'Hoja renombrada')) return 'no se pudo renombrar la imagen';
+    const imageNow = lib.getItem(imageA.id);
+    if (!imageNow || imageNow.id !== imageA.id || imageNow.name !== 'Hoja renombrada') return 'renombrar o mover la imagen cambió su id o nombre';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hero').frame !== 'hero' || game.getScene().prefabs[0].objects.find((o) => o.id === 'root').frame !== 'hero') return 'mover o renombrar la imagen rompió el frame de escena o prefab';
+    if (!studio.renameResource(soundA.id, 'Sonido renombrado')) return 'no se pudo renombrar el sonido';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hero').sound !== 'Sonido renombrado') return 'renombrar el sonido no actualizó la referencia por nombre en la escena';
+    if (!game.getScene().prefabs[0].objects.some((o) => o.sound === 'Sonido renombrado')) return 'renombrar el sonido no actualizó la referencia en el prefab';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hijo').soundId !== soundA.id) return 'renombrar el sonido rompió la referencia por identificador';
+    if (!studio.renameResourceFolder(folder.id, 'Gráficos') || lib.getFolder(folder.id).name !== 'Gráficos') return 'renombrar la carpeta falló';
+    if (studio.deleteResource(fontA.id, soundB.id) !== false) return 'se permitió sustituir una fuente por un sonido';
+    if (!lib.getItem(fontA.id)) return 'un reemplazo de otro tipo borró el recurso';
+    if (!studio.deleteResource(soundA.id, soundB.id)) return 'no se pudo borrar el sonido sustituyéndolo';
+    if (lib.getItem(soundA.id) || !lib.getItem(soundB.id)) return 'sustituir el sonido no borró el viejo o perdió el nuevo';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hijo').soundId !== soundB.id) return 'sustituir el sonido no actualizó la referencia por id';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hero').sound !== soundB.id) return 'sustituir el sonido no actualizó la referencia por nombre';
+    if (!game.getScene().prefabs[0].objects.some((o) => o.sound === soundB.id)) return 'sustituir el sonido no actualizó el prefab';
+    if (!studio.deleteResource(fontA.id, fontB.id)) return 'no se pudo borrar la fuente sustituyéndola';
+    const layoutAfter = JSON.parse(studio.editor.uiLayoutText);
+    if (layoutAfter.nodes[0].font !== 'cuerpo') return 'sustituir la fuente no actualizó la interfaz';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hero').fontId !== 'cuerpo' || !game.getScene().prefabs[0].objects.some((o) => o.fontId === 'cuerpo')) return 'sustituir la fuente no actualizó escena y prefab';
+    if (lib.getItem(fontA.id) || !lib.getItem(fontB.id)) return 'sustituir la fuente no borró la vieja o perdió la nueva';
+    if (!studio.deleteResource(scriptA.id, scriptB.id)) return 'no se pudo borrar el script sustituyéndolo';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hero').scriptId !== 'jefe2' || !game.getScene().prefabs[0].objects.some((o) => o.scriptId === 'jefe2')) return 'sustituir el script no actualizó las referencias';
+    if (lib.getItem(scriptA.id) || !lib.getItem(scriptB.id)) return 'sustituir el script no borró el viejo o perdió el nuevo';
+    if (!studio.deleteResource(imageA.id, imageB.id)) return 'no se pudo borrar la imagen sustituyéndola';
+    const heroAfter = game.getScene().scenes[0].objects.find((o) => o.id === 'hero');
+    if (heroAfter.frame !== 'foe' || heroAfter.imageResourceId !== imageB.id) return 'sustituir la imagen no remapeó la escena';
+    if (!game.getScene().prefabs[0].objects.some((o) => o.frame === 'foe' && o.imageResourceId === imageB.id)) return 'sustituir la imagen no remapeó el prefab';
+    if (lib.getItem(imageA.id) || !lib.getItem(imageB.id)) return 'sustituir la imagen no borró la vieja o perdió la nueva';
+    const soundC = lib.addItem({ type: 'sound', name: 'Temporal', dataUrl: 'data:audio/wav;base64,CCCC' });
+    const sceneNow = game.getScene();
+    sceneNow.scenes[0].objects.find((o) => o.id === 'hijo').soundId = soundC.id;
+    game.applyScene(sceneNow);
+    if (!studio.deleteResource(soundC.id)) return 'no se pudo borrar un sonido sin sustituto';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === 'hijo').soundId !== undefined) return 'borrar sin sustituto dejó una referencia colgada';
+    if (game.getScene().prefabs.length !== 1 || game.getScene().prefabs[0].objects.length !== 2) return 'las operaciones de recursos dañaron el prefab';
+    return true;
+  });
+
+  test('studio: panel de recursos con carpetas, búsqueda, miniaturas y borrado con sustitución', () => {
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const body = document.createElement('div');
+      host.appendChild(body);
+      const game = new BlankGame({ saveKey: 'probon.test.resources.ui' });
+      game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 }, gate: { id: 13 } } };
+      const hero = game.addSceneSprite('hero', { x: 1, y: 2, name: 'Héroe' });
+      if (!hero) return 'no se preparó la escena del panel de recursos';
+      const toasts = [];
+      const studio = Object.assign(Object.create(Studio.prototype), {
+        game, engine: { seed: 1337, input: { setActionBindings() {} } }, editor: null, ui: null, mods: null, diagnostics: null,
+        resourceLibrary: new ResourceLibrary(), resourceFolderId: 'all', resourceSearch: '', resourceTypeFilter: 'all',
+        resourceSelectedId: '', resourceDeleteId: '', resourceReplacementId: '',
+        engineCode: { getCode: () => '', setCode() {} },
+        history: null, onToast: (m) => toasts.push(m), onLive() {}, onApplied() {}, log() {},
+        openState: true, rightTab: 'resources', _q: (sel) => (sel === '#studioRightBody' ? body : null),
+      });
+      studio._renderResources(body);
+      if (!body.querySelector('#resourceSearch') || !body.querySelector('#resourceAddFolder') || !body.querySelector('#resourceImportSound')) return 'el panel de recursos no muestra búsqueda, carpetas ni importación';
+      body.querySelector('#resourceFolderName').value = 'Niveles';
+      body.querySelector('#resourceAddFolder').click();
+      if (studio.resourceLibrary.folders.length !== 1) return 'Crear carpeta no añadió la carpeta';
+      const folderId = studio.resourceLibrary.folders[0].id;
+      let renameFolder = body.querySelector(`[data-resource-folder-rename="${folderId}"]`);
+      if (!renameFolder) return 'la carpeta nueva no aparece en el panel';
+      renameFolder.value = 'Mundo';
+      renameFolder.dispatchEvent(new Event('change', { bubbles: true }));
+      if (studio.resourceLibrary.getFolder(folderId).name !== 'Mundo') return 'renombrar la carpeta desde el panel falló';
+      const imageA = studio.addResource({ type: 'image', name: 'Hoja', dataUrl: 'data:image/png;base64,AAAA', jsonText: '{"frames":[]}', frameNames: ['hero'], width: 16, height: 16 });
+      const imageB = studio.addResource({ type: 'image', name: 'Hoja B', dataUrl: 'data:image/png;base64,BBBB', jsonText: '{"frames":[]}', frameNames: ['foe'], width: 16, height: 16 });
+      const sound = studio.addResource({ type: 'sound', name: 'Salto', dataUrl: 'data:audio/wav;base64,AAAA', mime: 'audio/wav', size: 2048 });
+      const font = studio.addResource({ type: 'font', name: 'Título', fontId: 'titulo', glyphs: 4 });
+      const script = studio.addResource({ type: 'script', name: 'Jefe', scriptId: '', code: 'print("hola");', fileName: 'jefe.ps' });
+      if (!imageA || !imageB || !sound || !font || !script) return 'el panel no añadió los recursos de los cuatro tipos';
+      studio.resourceSelectedId = '';
+      studio._renderResources(body);
+      let cards = [...body.querySelectorAll('[data-resource-item]')];
+      if (cards.length !== 5) return `el panel no lista los cinco recursos (${cards.length})`;
+      const imageCard = body.querySelector(`[data-resource-item="${imageA.id}"]`);
+      if (!imageCard || !imageCard.querySelector('.resource-thumb-img') || !imageCard.querySelector('.resource-thumb-img').getAttribute('src').includes('AAAA')) return 'la imagen no tiene miniatura';
+      if (!body.querySelector(`[data-resource-item="${sound.id}"] .resource-thumb-ico`)) return 'el sonido no tiene miniatura de icono';
+      if (body.querySelector(`[data-resource-item="${font.id}"] .resource-thumb-font`)?.textContent !== 'Aa') return 'la fuente no tiene miniatura';
+      if (!body.querySelector(`[data-resource-item="${script.id}"] .resource-thumb-ico`)) return 'el script no tiene miniatura';
+      const search = body.querySelector('#resourceSearch');
+      search.value = 'Salto';
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+      cards = [...body.querySelectorAll('[data-resource-item]')];
+      if (cards.length !== 1 || !cards[0].textContent.includes('Salto')) return 'la búsqueda del panel no filtra recursos';
+      const search2 = body.querySelector('#resourceSearch');
+      search2.value = '';
+      search2.dispatchEvent(new Event('input', { bubbles: true }));
+      body.querySelector(`[data-resource-item="${imageA.id}"]`).click();
+      if (!body.querySelector('#resourceDetail')) return 'pulsar un recurso no abre su detalle';
+      const folderSelect = body.querySelector('#resourceItemFolder');
+      folderSelect.value = folderId;
+      folderSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      if (studio.resourceLibrary.getItem(imageA.id).folderId !== folderId) return 'mover el recurso desde el panel no cambió la carpeta';
+      if (studio.resourceLibrary.getItem(imageA.id).id !== imageA.id) return 'mover el recurso cambió su id';
+      body.querySelector(`[data-resource-folder="${folderId}"]`).click();
+      cards = [...body.querySelectorAll('[data-resource-item]')];
+      if (cards.length !== 1 || cards[0].getAttribute('data-resource-item') !== imageA.id) return 'la pestaña de carpeta no filtra los recursos';
+      body.querySelector('[data-resource-folder="all"]').click();
+      body.querySelector(`[data-resource-item="${imageA.id}"]`).click();
+      const nameInput = body.querySelector('#resourceItemName');
+      nameInput.value = 'Hoja nueva';
+      nameInput.dispatchEvent(new Event('change', { bubbles: true }));
+      if (studio.resourceLibrary.getItem(imageA.id).name !== 'Hoja nueva' || studio.resourceLibrary.getItem(imageA.id).id !== imageA.id) return 'renombrar el recurso desde el panel cambió su id o nombre';
+      if (game.getScene().scenes[0].objects.find((o) => o.id === hero.id).frame !== 'hero') return 'renombrar la imagen rompió el frame de la escena';
+      body.querySelector(`[data-resource-item="${imageA.id}"]`).click();
+      body.querySelector('#resourceDelete').click();
+      if (!body.querySelector('#resourceDeleteDialog')) return 'Borrar recurso no mostró el diálogo de usos';
+      const usagesText = body.querySelector('.resource-usage-list')?.textContent || '';
+      if (!usagesText.includes('Héroe')) return `el diálogo de borrado no muestra el objeto que usa el recurso: ${usagesText}`;
+      const replacement = body.querySelector('#resourceReplacement');
+      if (!replacement || replacement.disabled) return 'el diálogo de borrado no ofrece sustituto';
+      replacement.value = imageB.id;
+      replacement.dispatchEvent(new Event('change', { bubbles: true }));
+      if (body.querySelector('#resourceConfirmDelete')?.textContent !== 'Sustituir y borrar') return 'el botón de borrar no indica la sustitución';
+      body.querySelector('#resourceConfirmDelete').click();
+      if (studio.resourceLibrary.getItem(imageA.id) || !studio.resourceLibrary.getItem(imageB.id)) return 'confirmar el borrado no sustituyó el recurso';
+      if (game.getScene().scenes[0].objects.find((o) => o.id === hero.id).frame !== 'foe') return 'sustituir la imagen no actualizó la escena';
+      if (!toasts.some((m) => /sustituido/.test(m))) return 'el panel no avisó de la sustitución';
+      const deleteFolderBtn = body.querySelector(`[data-resource-folder-delete="${folderId}"]`);
+      if (deleteFolderBtn) deleteFolderBtn.click();
+      if (studio.resourceLibrary.getFolder(folderId)) return 'Quitar carpeta no borró la carpeta';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('recursos: el .probon conserva archivos, referencias y carpetas al reabrir', () => {
+    const fontData = {
+      format: 'probon-sdf-font', id: 'titulo', name: 'titulo', atlasWidth: 1, atlasHeight: 1, atlas: 'AA==', baseSize: 16,
+      glyphs: { A: { x: 0, y: 0, w: 1, h: 1, advance: 1 } },
+    };
+    const lib = new ResourceLibrary();
+    const folder = lib.addFolder('Gráficos');
+    const image = lib.addItem({
+      type: 'image', name: 'Hoja héroe', folderId: folder.id,
+      dataUrl: 'data:image/png;base64,AAAA',
+      jsonText: JSON.stringify({ meta: { size: { w: 16, h: 16 } }, frames: [{ filename: 'hero_01', frame: { x: 0, y: 0, w: 16, h: 16 } }] }),
+      frameNames: ['hero_01'], width: 16, height: 16,
+    });
+    const sound = lib.addItem({ type: 'sound', name: 'Salto', folderId: folder.id, dataUrl: 'data:audio/wav;base64,BBBB', mime: 'audio/wav', fileName: 'salto.wav', size: 4321 });
+    const font = lib.addItem({ type: 'font', name: 'Título', folderId: folder.id, fontId: 'titulo', glyphs: 1, fontData });
+    const script = lib.addItem({ type: 'script', name: 'Jefe', folderId: folder.id, scriptId: 'jefe', code: 'let x = 2;', fileName: 'jefe.ps' });
+    let engineCodeText = 'print("motor");';
+    lib.syncScript('engine', engineCodeText, 'Código del motor');
+    const game = new BlankGame({ saveKey: 'probon.test.resources.project' });
+    game.atlas = { frames: { hero_01: { id: 11 }, hero: { id: 12 } } };
+    game.world = { autotileRules: {}, wangRules: {} };
+    game.applyScene({
+      version: 2,
+      scenes: [{
+        id: 'scene_1', name: 'Nivel', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 }, controlledId: 'obj',
+        objects: [{ id: 'obj', name: 'Héroe', frame: 'hero_01', x: 1, y: 2, soundId: sound.id, fontId: font.fontId, scriptId: script.scriptId }],
+      }],
+      prefabs: [], initialSceneId: 'scene_1', activeSceneId: 'scene_1',
+    });
+    if (!game.saveSceneBranchAsPrefab('obj', 'Héroe prefab')) return 'no se pudo preparar el prefab con referencias';
+    const fakeStudio = {
+      projectName: 'Recursos', projectId: 'p', rightTab: 'resources',
+      library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
+      _q: () => null, game,
+      engine: { seed: 1337, input: { setActionBindings() {} } },
+      editor: {
+        uiLayoutText: '', hudTargets: new Set(), atlasImports: [],
+        getAtlasImports: () => [], getMapPhysicsState: () => ({ version: 1, colliders: [], joints: [] }),
+        refreshUiTab() {}, applyUiHud() {}, _refreshImportAtlasUi() {},
+      },
+      ui: null, mods: null, diagnostics: null,
+      resourceLibrary: lib,
+      engineCode: { getCode: () => engineCodeText, setCode: (v) => { engineCodeText = v; } },
+      graph: { getState: () => ({ nodes: [], edges: [] }), setState() {} },
+      gallery: { toJSON: () => ({ layers: [] }), fromJSON() {} },
+      shaderGraph: { getState: () => null, setState() {} },
+      aiBridge: { getState: () => null, applyState() {} },
+      history: { seed() {} },
+      log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
+    };
+    const built = Studio.prototype.buildProject.call(fakeStudio);
+    if (!built.resources || built.resources.items.length !== 5 || built.resources.folders.length !== 1) return 'el proyecto no empaqueta todos los recursos y carpetas';
+    for (const item of [image, sound, font, script]) {
+      const inProject = built.resources.items.find((i) => i.id === item.id);
+      if (!inProject) return `el proyecto perdió el recurso ${item.id}`;
+      if (item.type === 'image' && (inProject.dataUrl !== item.dataUrl || inProject.jsonText !== item.jsonText || inProject.frameNames.join(',') !== 'hero_01')) return 'el proyecto perdió el archivo de la imagen';
+      if (item.type === 'sound' && (inProject.dataUrl !== item.dataUrl || inProject.mime !== 'audio/wav' || inProject.size !== 4321)) return 'el proyecto perdió el archivo del sonido';
+      if (item.type === 'font' && JSON.stringify(inProject.fontData) !== JSON.stringify(fontData)) return 'el proyecto perdió los datos de la fuente';
+      if (item.type === 'script' && (inProject.code !== item.code || inProject.fileName !== 'jefe.ps')) return 'el proyecto perdió el archivo del script';
+    }
+    if (!Array.isArray(built.atlasImports) || !built.atlasImports.some((r) => r.resourceId === image.id && r.imageDataURL === image.dataUrl)) return 'el proyecto no deriva los atlas de las imágenes';
+    if (built.engineCode !== engineCodeText) return 'el proyecto no conserva el código del motor';
+    const store = new ProjectStore({ storage: memoryStorage() });
+    if (!store.save(built)) return 'no se pudo guardar el .probon con recursos';
+    const loaded = store.load();
+    if (!loaded?.resources || loaded.resources.items.length !== 5) return 'el .probon reabierto no conserva los recursos';
+    loaded.atlasImports = [];
+    const game2 = new BlankGame({ saveKey: 'probon.test.resources.reload' });
+    game2.atlas = { frames: { hero_01: { id: 11 } } };
+    game2.world = { autotileRules: {}, wangRules: {} };
+    let atlasApplied = [];
+    let engineCode2 = '';
+    const registeredFonts = [];
+    const fakeStudio2 = {
+      projectName: 'Recursos', projectId: 'p', rightTab: 'resources',
+      library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
+      _q: () => null, game: game2,
+      engine: { seed: 1337, input: { setActionBindings() {} } },
+      editor: {
+        uiLayoutText: '', hudTargets: new Set(), atlasImports: [],
+        getAtlasImports: () => [], refreshUiTab() {}, applyUiHud() {},
+        applyAtlasImports: (records) => { atlasApplied = records; return Promise.resolve({ ok: records.length, failed: 0 }); },
+      },
+      ui: {
+        sdfFonts: new Map(), sdfDefault: '',
+        listSDFFonts() { return [...this.sdfFonts.entries()].map(([id, f]) => ({ id, name: f.name || id })); },
+        registerSDFFont(id, font) { registeredFonts.push(id); this.sdfFonts.set(id, font); },
+        getFontsState() { return { version: 1, default: this.sdfDefault, fonts: [] }; },
+        restoreFontsState() { return { ok: true, fonts: 0, errors: [] }; },
+      },
+      mods: null, diagnostics: null,
+      engineCode: { getCode: () => engineCode2, setCode: (v) => { engineCode2 = v; } },
+      graph: { getState: () => ({ nodes: [], edges: [] }), setState() {} },
+      gallery: { toJSON: () => ({ layers: [] }), fromJSON() {} },
+      shaderGraph: { getState: () => null, setState() {} },
+      aiBridge: { getState: () => null, applyState() {} },
+      history: { seed() {} },
+      log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
+    };
+    Studio.prototype.applyProject.call(fakeStudio2, loaded, { silent: true });
+    const reopened = fakeStudio2.resourceLibrary;
+    if (!reopened || reopened.items.length !== 5 || reopened.folders.length !== 1) return 'reabrir el proyecto no restauró recursos y carpetas';
+    for (const item of [image, sound, font, script]) {
+      const back = reopened.getItem(item.id);
+      if (!back) return `reabrir el proyecto perdió el recurso ${item.id}`;
+      if (back.folderId !== folder.id) return 'reabrir el proyecto perdió la carpeta del recurso';
+      if (item.type === 'image' && (back.dataUrl !== item.dataUrl || back.frameNames.join(',') !== 'hero_01')) return 'reabrir perdió la imagen';
+      if (item.type === 'sound' && back.dataUrl !== item.dataUrl) return 'reabrir perdió el sonido';
+      if (item.type === 'font' && JSON.stringify(back.fontData) !== JSON.stringify(fontData)) return 'reabrir perdió la fuente';
+      if (item.type === 'script' && back.code !== item.code) return 'reabrir perdió el script';
+    }
+    if (!reopened.findScriptByScriptId('engine') || reopened.findScriptByScriptId('engine').code !== engineCodeText) return 'reabrir perdió el script del motor';
+    if (engineCode2 !== engineCodeText) return 'reabrir no restauró el código del motor';
+    if (!registeredFonts.includes('titulo')) return 'reabrir no registró la fuente del recurso';
+    if (atlasApplied.length !== 1 || atlasApplied[0].resourceId !== image.id || atlasApplied[0].imageDataURL !== image.dataUrl) return 'reabrir no restauró la imagen en el editor desde los recursos';
+    const scene2 = game2.getScene();
+    const obj2 = scene2.scenes[0].objects.find((o) => o.id === 'obj');
+    if (!obj2 || obj2.frame !== 'hero_01' || obj2.soundId !== sound.id || obj2.fontId !== 'titulo' || obj2.scriptId !== 'jefe') return 'reabrir perdió las referencias de la escena';
+    const pref2 = scene2.prefabs[0]?.objects.find((o) => o.id === 'root');
+    if (!pref2 || pref2.frame !== 'hero_01' || pref2.soundId !== sound.id || pref2.fontId !== 'titulo' || pref2.scriptId !== 'jefe') return 'reabrir perdió las referencias del prefab';
     return true;
   });
 

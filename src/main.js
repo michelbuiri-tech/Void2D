@@ -14,10 +14,14 @@ import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
 import { ProjectStore } from './studio/project-store.js';
 import { ProjectLibrary } from './studio/project-library.js';
+import { GameTestSession } from './studio/test-session.js';
 import { normalizeProjectMode, PROJECT_MODE_BLANK } from './studio/project-mode.js';
 import { ProjectChooser } from './ui/project-chooser.js';
 import { ErrorLocator } from './core/diagnostics.js';
 import { Optimizer } from './core/optimizer.js';
+import {
+  SessionStatsStore, emptySessionStats, sessionStatsFromGame, hasStatsValues,
+} from './core/session-stats.js';
 import { WEATHER_NAMES } from './game/data.js';
 import { ACTION_LABELS } from './core/input.js';
 import { NetClient } from './net/client.js';
@@ -59,6 +63,9 @@ let hubPrevPaused = false;
 let hubPrevBlock = false;
 let projectLibrary = null;
 let projectChooser = null;
+let statsStore = null;
+let statsStoreProjectId = '';
+let statsSyncLast = 0;
 let chooserPrevPaused = false;
 let chooserPrevBlock = false;
 let net = null;
@@ -68,6 +75,7 @@ const pwaInstaller = createPwaInstaller(window, navigator);
 let appInstallPanel = null;
 let gameReady = false;
 let blankTesting = false;
+let blankTestSession = null;
 let suppressStudioReturn = false;
 let blankHudTimer = 0;
 let chatOpen = false;
@@ -508,6 +516,11 @@ function openHomeHub() {
   engine.setPaused(true);
   engine.input.blockGameInput = true;
   engine.input.clearClicks();
+  if (game && game.ready) {
+    try { game.save(true); } catch (err) { /* guardar no debe impedir abrir Inicio */ }
+  }
+  const stats = syncProjectStats(true);
+  homeHub.setStats(stats, activeProjectName());
   homeHub.open();
   syncPauseUi();
 }
@@ -521,6 +534,56 @@ function closeHomeHub(resumeGame = false) {
     engine.input.clearClicks();
   }
   syncPauseUi();
+}
+
+// Estadísticas de sesión del proyecto activo: se guardan en su propia clave
+// para conservar el récord aunque la partida se reinicie.
+function emptyStatsSnapshot() {
+  return { session: emptySessionStats(), record: emptySessionStats() };
+}
+
+function ensureStatsStore() {
+  if (!projectLibrary) return null;
+  const id = projectLibrary.activeId() || '';
+  if (!id) return null;
+  if (!statsStore || statsStoreProjectId !== id) {
+    statsStore = new SessionStatsStore({ key: projectLibrary.statsKey(id) });
+    statsStoreProjectId = id;
+  }
+  return statsStore;
+}
+
+function syncProjectStats(force = false) {
+  const store = ensureStatsStore();
+  if (!store) return emptyStatsSnapshot();
+  if (game && game.ready) {
+    const now = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+    if (force || now - statsSyncLast >= 750) {
+      statsSyncLast = now;
+      store.update(sessionStatsFromGame(game));
+    }
+  }
+  return store.snapshot();
+}
+
+function resetProjectStats() {
+  const store = ensureStatsStore();
+  if (!store) return emptyStatsSnapshot();
+  if (game && typeof game.resetTelemetry === 'function') game.resetTelemetry();
+  // Guarda la partida con la telemetría a cero para que la puesta a cero
+  // sobreviva también al recargar la página.
+  if (game && game.ready) {
+    try { game.save(true); } catch (err) { /* las estadísticas se reinician igualmente */ }
+  }
+  const snapshot = store.reset();
+  statsSyncLast = 0;
+  return snapshot;
+}
+
+function activeProjectName() {
+  const id = projectLibrary?.activeId ? projectLibrary.activeId() : '';
+  if (!id) return '';
+  return projectLibrary.get(id)?.name || 'Proyecto';
 }
 
 // Pantalla de proyectos: se muestra al entrar al motor (y desde Inicio →
@@ -723,8 +786,11 @@ function importProjectWithMode(data) {
 // barra para volver a editar.
 function playBlankScene() {
   if (!game || !isBlankProject()) return false;
-  if (typeof game.controlledSprite !== 'function' || !game.controlledSprite()) {
-    toast('Importa un sprite y colócalo en la escena para probar.');
+  const canStart = typeof game.canTest === 'function'
+    ? game.canTest('game')
+    : (typeof game.canStartTest === 'function' ? game.canStartTest() : (typeof game.controlledSprite === 'function' && !!game.controlledSprite()));
+  if (!canStart) {
+    toast('Importa un sprite y colócalo en la escena inicial para probar.');
     return false;
   }
   if (studio?.isOpen()) studio.close();
@@ -733,10 +799,16 @@ function playBlankScene() {
   if (projectChooser?.isOpen()) closeProjectChooser(false);
   if (activeModal) closeModal();
   if (chatOpen) setChatOpen(false);
-  if (typeof game.startTest !== 'function' || !game.startTest()) {
+  if (blankTestSession) {
+    blankTestSession.stop();
+    blankTestSession = null;
+  }
+  const session = new GameTestSession({ engine, game });
+  if (!session.start('game')) {
     toast('No se pudo iniciar la prueba de la escena.');
     return false;
   }
+  blankTestSession = session;
   blankTesting = true;
   engine.setPaused(false);
   engine.input.blockGameInput = false;
@@ -755,16 +827,19 @@ function playBlankScene() {
 // reopenStudio es false).
 function exitBlankTest(reopenStudio = true) {
   if (!isBlankProject()) return false;
-  if (blankTesting) {
-    blankTesting = false;
-    if (typeof game.stopTest === 'function') game.stopTest();
+  if (blankTestSession) {
+    blankTestSession.stop();
+    blankTestSession = null;
   }
+  if (game?.testing && typeof game.stopTest === 'function') game.stopTest();
+  blankTesting = false;
   app.classList.remove('blank-testing');
   $('blankTestBar')?.classList.add('hidden');
   if (engine) {
     engine.input.down.clear();
     engine.input.touchMove.active = false;
     engine.input.clearClicks();
+    engine.input.virtualAction?.('jump', false);
     engine.setPaused(false);
     engine.input.blockGameInput = true;
   }
@@ -898,7 +973,8 @@ function drawItemCanvas(canvasEl, itemId, size = 32) {
   ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
   ctx.imageSmoothingEnabled = false;
   const frame = engine.atlas.frame(engine.atlas.iconFrameName(itemId));
-  ctx.drawImage(engine.atlas.canvas, frame.x, frame.y, frame.w, frame.h, 0, 0, size, size);
+  const source = typeof engine.atlas.frameCanvas === 'function' ? engine.atlas.frameCanvas(frame) : engine.atlas.canvas;
+  if (source) ctx.drawImage(source, frame.x, frame.y, frame.w, frame.h, 0, 0, size, size);
 }
 
 function renderHotbar(state) {
@@ -1894,6 +1970,10 @@ function updateGamepadUi() {
 // ---------- eventos globales / arranque ----------
 function bindUi() {
   hydrateIcons(document);
+  window.addEventListener('pagehide', () => { syncProjectStats(true); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') syncProjectStats(true);
+  });
   $('btnHome')?.addEventListener('click', () => { openHomeHub(); audio.ui('click'); });
   $('btnEditor')?.addEventListener('click', () => {
     if (!engine) return;
@@ -1960,6 +2040,7 @@ function bindUi() {
     } else {
       game.save();
     }
+    syncProjectStats(true);
     audio.ui('click');
     if (!isBlankProject()) updateHud(game.getHudState());
   });
@@ -2069,7 +2150,8 @@ function bindUi() {
     joystick.addEventListener('pointerdown', (e) => {
       if (!engine) return;
       if (e.pointerType === 'mouse' && e.button !== 0) return;
-      if (activeModal || editor?.isOpen() || studio?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
+      if (activeModal || editor?.isOpen() || homeHub?.isOpen() || projectChooser?.isOpen()) return;
+      if (studio?.isOpen() && !game?.testing) return;
       if (joyId !== -1) return;
       e.preventDefault();
       e.stopPropagation();
@@ -2087,6 +2169,28 @@ function bindUi() {
     joystick.addEventListener('pointercancel', endJoy);
     joystick.addEventListener('lostpointercapture', () => { if (joyId !== -1) resetJoystick(); });
     window.addEventListener('blur', () => { if (joyId !== -1) resetJoystick(); });
+  }
+  const touchJump = $('touchJump');
+  if (touchJump) {
+    const pressJump = (e) => {
+      if (!engine || !game?.testing) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { touchJump.setPointerCapture?.(e.pointerId); } catch (err) { /* ignorar */ }
+      engine.input.virtualAction?.('jump', true);
+      touchJump.classList.add('active');
+      audio.ui('click');
+    };
+    const releaseJump = () => {
+      engine?.input?.virtualAction?.('jump', false);
+      touchJump.classList.remove('active');
+    };
+    touchJump.addEventListener('pointerdown', pressJump);
+    touchJump.addEventListener('pointerup', releaseJump);
+    touchJump.addEventListener('pointercancel', releaseJump);
+    touchJump.addEventListener('lostpointercapture', releaseJump);
+    window.addEventListener('blur', releaseJump);
   }
   $('colonyBody')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-col-action]');
@@ -2256,6 +2360,20 @@ async function boot() {
     setLoading(`Error al crear el mundo: ${err.message}`, 100);
     return;
   }
+  // Estadísticas por proyecto: si hay partida guardada se continúa su sesión;
+  // si empieza de cero, la sesión arranca a cero sin borrar el récord.
+  const initialStats = ensureStatsStore();
+  if (initialStats && game) {
+    if (game.hadSave) {
+      const savedStats = initialStats.snapshot();
+      if (hasStatsValues(savedStats.session) && typeof game.applyTelemetryStats === 'function') {
+        game.applyTelemetryStats(savedStats.session);
+      }
+    } else {
+      initialStats.startNewSession();
+    }
+    syncProjectStats(true);
+  }
   engine.input.setBindings(settings.bindings);
   engine.renderer.setQuality(settings.quality);
   if (mods) engine.addSystem('mods', (e, dt) => { mods.emit('tick', { dt, engine: e, game }); });
@@ -2270,6 +2388,8 @@ async function boot() {
     getNet: () => ensureNet(),
     getStudio: () => studio,
     getLibrary: () => projectLibrary,
+    getStats: () => syncProjectStats(false),
+    onResetStats: () => resetProjectStats(),
     onConsoleResult: (text, kind) => pushNetConsole(text, kind),
     onLoadTestResult: (result) => {
       if (!result) return;
@@ -2327,10 +2447,21 @@ async function boot() {
       studio.openShader();
       audio.ui('click');
     },
-    onSave: () => { if (studio) studio.saveAll(); else if (game) game.save(); audio.ui('click'); },
+    onSave: () => {
+      if (studio) studio.saveAll();
+      else if (game) game.save();
+      syncProjectStats(true);
+      audio.ui('click');
+    },
     onSettings: () => { closeHomeHub(false); openSettings(); },
     onMultiplayer: () => { closeHomeHub(false); toggleMultiplayer(); },
     onProjects: () => { closeHomeHub(false); openProjectChooser(); audio.ui('click'); },
+    onResetStats: () => {
+      const snapshot = resetProjectStats();
+      audio.ui('click');
+      toast('Estadísticas puestas a cero.');
+      return snapshot;
+    },
   });
   projectChooser = new ProjectChooser({
     library: projectLibrary,
@@ -2353,11 +2484,17 @@ async function boot() {
     updatePlayerLabels();
     updatePlayerTrails();
     updateMinimapPlayers();
+    if (gameReady) syncProjectStats(false);
     if (isBlankProject() && gameReady) {
       blankHudTimer -= dt;
       if (blankHudTimer <= 0) {
         blankHudTimer = 0.25;
         updateHud(game.getHudState());
+      }
+      const jumpBtn = $('touchJump');
+      if (jumpBtn) {
+        const showJump = !!game.testing && !!engine?.input?.touchButtonEnabled?.('jump');
+        jumpBtn.classList.toggle('hidden', !showJump);
       }
     }
   });

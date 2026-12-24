@@ -11,6 +11,9 @@ import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import { PROJECT_KEY, PROJECT_FORMAT } from '../studio/project-store.js';
 import { normalizeRoomWorld } from '../net/room-world.js';
 import {
+  PROJECT_ACTIONS, defaultProjectActions, normalizeActionBindings,
+} from '../core/actions.js';
+import {
   BUILDING_INDEX, BUILDING_ORDER, DEFAULT_QUESTS, RESOURCE_INFO,
   RESOURCE_KINDS, STARTING_HOTBAR, STARTING_INVENTORY, WEATHER_NAMES, createData,
 } from './data.js';
@@ -61,6 +64,7 @@ export class SampleGame {
     this.questManager = new QuestManager();
     for (const q of DEFAULT_QUESTS) if (!q.mod) this.questManager.add({ ...q });
     this.projectKey = options.projectKey || PROJECT_KEY;
+    this.actionBindings = defaultProjectActions();
     this.saveManager = new SaveManager(options.saveKey || 'probon.probony.save');
     this.inventory = {};
     this.hotbarItems = STARTING_HOTBAR.filter((id) => this.data.items[id]);
@@ -78,7 +82,8 @@ export class SampleGame {
     this.playerExp = 0;
     this.playerLevel = 1;
     this.kills = {};
-    this.telemetry = { sessionStart: nowMs(), playSeconds: 0, counters: { harvested: 0, crafted: 0, placed: 0, kills: 0, deaths: 0, chunksLoaded: 0 } };
+    this.telemetry = { sessionStart: nowMs(), playSeconds: 0, counters: { harvested: 0, crafted: 0, placed: 0, kills: 0, deaths: 0, chunksLoaded: 0, daysSurvived: 0 } };
+    this.hadSave = false;
     this.removedResources = new Set();
     this.occupancy = new Set();
     this.claimedResources = new Map();
@@ -342,6 +347,7 @@ export class SampleGame {
     this.ecs = engine.ecs;
     this.atlas = engine.atlas;
     this.stream = engine.stream;
+    engine.input?.setActionBindings?.(this.actionBindings);
     engine.renderer.setOccluderCheck((tx, ty) => this.world.tileForPhysics(tx, ty) === 10);
     this._defineComponents();
     // El proyecto (.probon) decide qué colliders y joints están activos en la
@@ -360,6 +366,7 @@ export class SampleGame {
     for (const id of Object.keys(this.data.items)) this._registerItemId(id);
 
     const save = this.saveManager.load();
+    this.hadSave = !!save;
     if (save) {
       if (Number.isFinite(save.seed)) {
         engine.seed = save.seed | 0;
@@ -371,6 +378,21 @@ export class SampleGame {
       }
       if (Number.isFinite(save.timeOfDay)) this.timeOfDay = save.timeOfDay;
       if (Number.isFinite(save.day)) this.day = save.day;
+      if (save.telemetry && typeof save.telemetry === 'object') {
+        const tel = save.telemetry;
+        const counters = tel.counters && typeof tel.counters === 'object' ? tel.counters : tel;
+        for (const key of ['harvested', 'crafted', 'placed', 'kills', 'deaths', 'chunksLoaded', 'daysSurvived']) {
+          if (Number.isFinite(Number(counters[key]))) {
+            this.telemetry.counters[key] = Math.max(0, Math.trunc(Number(counters[key])));
+          }
+        }
+        if (!Number.isFinite(Number(counters.daysSurvived))) {
+          this.telemetry.counters.daysSurvived = Math.max(0, Math.trunc(Number(this.day) || 1) - 1);
+        }
+        if (Number.isFinite(Number(tel.playSeconds))) this.telemetry.playSeconds = Math.max(0, Number(tel.playSeconds));
+      } else {
+        this.telemetry.counters.daysSurvived = Math.max(0, Math.trunc(Number(this.day) || 1) - 1);
+      }
       if (save.weather && WEATHER_NAMES[save.weather.kind]) {
         this.weather = { kind: save.weather.kind, timer: Number(save.weather.timer) || 45 };
       }
@@ -829,6 +851,26 @@ export class SampleGame {
     return true;
   }
 
+  getActionBindings() {
+    return normalizeActionBindings(this.actionBindings);
+  }
+
+  setActionBindings(raw) {
+    this.actionBindings = normalizeActionBindings(raw);
+    this.engine?.input?.setActionBindings?.(this.actionBindings);
+    return this.getActionBindings();
+  }
+
+  updateActionBinding(action, patch = {}) {
+    if (!PROJECT_ACTIONS.includes(action)) return null;
+    const current = this.getActionBindings();
+    const merge = patch && typeof patch === 'object' ? patch : {};
+    return this.setActionBindings({
+      ...current,
+      [action]: { ...current[action], ...merge },
+    });
+  }
+
   // ---------- física del mapa en runtime ----------
   _projectMapPhysics() {
     try {
@@ -1234,6 +1276,7 @@ export class SampleGame {
 
   _sleep() {
     this.day++;
+    this.telemetry.counters.daysSurvived = Math.max(0, Math.trunc(Number(this.telemetry.counters.daysSurvived) || 0) + 1);
     this.timeOfDay = 0.3;
     this.playerEnergy = 100;
     this.playerHunger = clamp(this.playerHunger - 4, 0, 100);
@@ -1837,7 +1880,12 @@ export class SampleGame {
       this.save(true);
     }
     this.timeOfDay += dt / this.dayLength;
-    if (this.timeOfDay >= 1) { this.timeOfDay -= 1; this.day++; this._hudDirty = true; }
+    if (this.timeOfDay >= 1) {
+      this.timeOfDay -= 1;
+      this.day++;
+      this.telemetry.counters.daysSurvived = Math.max(0, Math.trunc(Number(this.telemetry.counters.daysSurvived) || 0) + 1);
+      this._hudDirty = true;
+    }
     this.weather.timer -= dt;
     if (this.weather.timer <= 0) this._chooseNextWeather();
 
@@ -2368,6 +2416,29 @@ export class SampleGame {
 
   getTelemetry() {
     return { ...this.telemetry, counters: { ...this.telemetry.counters } };
+  }
+
+  // Aplica al juego las estadísticas de la sesión guardadas del proyecto para
+  // continuar la partida donde estaba al recargar la página.
+  applyTelemetryStats(stats = {}) {
+    const c = this.telemetry.counters;
+    c.daysSurvived = Math.max(0, Math.trunc(Number(stats.daysSurvived) || 0));
+    c.kills = Math.max(0, Math.trunc(Number(stats.enemiesDefeated) || 0));
+    c.crafted = Math.max(0, Math.trunc(Number(stats.itemsCrafted) || 0));
+    c.harvested = Math.max(0, Math.trunc(Number(stats.resourcesCollected) || 0));
+    this.telemetry.playSeconds = Math.max(0, Number(stats.timePlayed) || 0);
+    this._hudDirty = true;
+    return this.getTelemetry();
+  }
+
+  // Pone a cero los contadores de la sesión sin tocar el mundo ni el guardado.
+  resetTelemetry() {
+    const c = this.telemetry.counters;
+    for (const key of Object.keys(c)) c[key] = 0;
+    this.telemetry.playSeconds = 0;
+    this.telemetry.sessionStart = nowMs();
+    this._hudDirty = true;
+    return this.getTelemetry();
   }
 
   // Un paso de la cámara normal: sigue al jugador con suavizado exponencial

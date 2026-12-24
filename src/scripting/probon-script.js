@@ -596,7 +596,7 @@ export class ScriptRuntime {
     }
     const game = this.globals.vars.get('game');
     if (game && (p === '' || p.startsWith('game.') || p === 'game')) {
-      for (const k of ['timeOfDay', 'playerEnergy', 'playerHunger', 'day', 'weather', 'countItem', 'inventory', 'stockpile']) {
+      for (const k of ['timeOfDay', 'playerEnergy', 'playerHunger', 'day', 'weather', 'countItem', 'inventory', 'stockpile', 'changeScene']) {
         if (p.endsWith('.') || `game.${k}`.toLowerCase().includes(p)) out.add(`game.${k}`);
       }
     }

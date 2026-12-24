@@ -13,6 +13,14 @@ import { ShaderGraph } from './shader-graph.js';
 import { AIBridge } from './ai-bridge.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE } from './engine-code.js';
 import { History } from './history.js';
+import { GameTestSession, TEST_MODE_SCENE, TEST_MODE_GAME } from './test-session.js';
+import { gridAtlas } from '../editor/importers.js';
+import { SDFFont } from '../ui/sdf-font.js';
+import {
+  ResourceLibrary, defaultResourceLibrary, RESOURCE_TYPES, RESOURCE_TYPE_LABELS,
+  collectResourceUsages, replaceSceneResourceReferences, replaceFontInUiLayout,
+  renameObjectResourceRefs, cleanFolderName, cleanResourceName,
+} from './resource-library.js';
 import { VersionStore } from './versions.js';
 import { generateChunkTiles } from '../core/worldgen.js';
 import { icon } from '../ui/icons.js';
@@ -20,9 +28,19 @@ import { UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 import { createData } from '../game/data.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { defaultBlankScene } from '../game/blank.js';
+import { buildSceneTree, objectSubtreeIds, normalizeSceneLibrary, findPrefabByRef, prefabRootPart, findPrefabCycle } from '../core/scene-tree.js';
+import { CHARACTER_MODES, CHARACTER_MODE_LABELS } from '../core/character.js';
+import {
+  PROJECT_ACTIONS, PROJECT_ACTION_LABELS, GAMEPAD_BUTTON_IDS,
+  actionKeyLabel, gamepadButtonLabel, defaultProjectActions,
+} from '../core/actions.js';
 import {
   normalizeProjectMode, PROJECT_MODE_BLANK, PROJECT_MODE_COLONY,
 } from './project-mode.js';
+import {
+  RULE_OPERATORS, RULE_OPERATOR_LABELS, isRuleNodeKind, ruleNodeMeta,
+  normalizeRuleConfig, ruleNodeSummary,
+} from '../core/visual-rules.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
@@ -74,6 +92,20 @@ export class Studio {
     this.openState = false;
     this.rightTab = this.game?.mode === PROJECT_MODE_BLANK ? 'escena' : 'ia';
     this.blankFrameChoice = '';
+    this.blankSelectedObject = '';
+    this.blankEditingPrefab = '';
+    this.blankSelectedPrefabPart = '';
+    this.blankPrefabNameDraft = '';
+    this.testSession = null;
+    this.testUi = null;
+    this.testMode = this.game?.mode === PROJECT_MODE_BLANK ? TEST_MODE_SCENE : TEST_MODE_GAME;
+    this.resourceLibrary = new ResourceLibrary();
+    this.resourceFolderId = 'all';
+    this.resourceSearch = '';
+    this.resourceTypeFilter = 'all';
+    this.resourceSelectedId = '';
+    this.resourceDeleteId = '';
+    this.resourceReplacementId = '';
     this.mobileGraph = false;
     this.viewportEl = null;
     this._vpKey = 'full';
@@ -89,7 +121,10 @@ export class Studio {
     this.graph = new NodeGraph({
       onSelect: (node) => this._onGraphSelect(node),
       onToast: (m) => this.onToast(m),
+      onChange: (label, key) => this._onGraphEdited(label, key),
+      getRuleContext: () => this._ruleValidationContext(),
     });
+    this.game?.setRuleGraph?.(this.graph.getState());
     this.gallery = new PixelGallery({
       onToast: (m) => this.onToast(m),
       onChange: (label, key) => this._recordHistory(label, 'galería', key),
@@ -134,7 +169,7 @@ export class Studio {
     this.history.seed('Inicio');
     if (this.game?.mode === PROJECT_MODE_BLANK) {
       this.game.onSceneChange = () => {
-        if (this.openState && this.rightTab === 'escena') this.showRight('escena');
+        if (this.openState && this.rightTab === 'escena' && !this.game.testing) this.showRight('escena');
       };
     }
     this._createDom();
@@ -185,6 +220,8 @@ export class Studio {
       autotile: defaultAutotileRules(),
       wang: defaultWangRules(),
       mapPhysics: { version: 1, colliders: [], joints: [] },
+      actions: defaultProjectActions(),
+      resources: defaultResourceLibrary(),
       blankScene: projectMode === PROJECT_MODE_BLANK ? defaultBlankScene() : null,
     };
   }
@@ -215,7 +252,10 @@ export class Studio {
   isBlankProject() { return this.game?.mode === PROJECT_MODE_BLANK; }
 
   _rightTabs() {
-    return this.isBlankProject() ? [['escena', 'Escena'], ...RIGHT_TABS] : RIGHT_TABS;
+    const resources = [['resources', 'Recursos']];
+    return this.isBlankProject()
+      ? [['escena', 'Escena'], ...resources, ...RIGHT_TABS]
+      : [...resources, ...RIGHT_TABS];
   }
 
   _createDom() {
@@ -261,6 +301,7 @@ export class Studio {
           ${this.isBlankProject()
             ? `<button type="button" data-right="escena" data-focusable><span aria-hidden="true">${icon('layout')}</span><small>Escena</small></button>`
             : `<button type="button" data-mobile-graph data-focusable><span aria-hidden="true">${icon('sitemap')}</span><small>Escena</small></button>`}
+          <button type="button" data-right="resources" data-focusable><span aria-hidden="true">${icon('folder')}</span><small>Recursos</small></button>
           <button type="button" data-right="ia" data-focusable><span aria-hidden="true">${icon('cpu')}</span><small>IA</small></button>
           <button type="button" data-right="inspector" data-focusable><span aria-hidden="true">${icon('search')}</span><small>Inspector</small></button>
           <button type="button" data-right="gallery" data-focusable><span aria-hidden="true">${icon('image')}</span><small>Galería</small></button>
@@ -278,6 +319,18 @@ export class Studio {
         <main class="studio-viewport" id="studioViewport">
           <div class="studio-viewport-tag"><span class="studio-live-dot"></span> VIEWPORT · juego en tiempo real</div>
           <div class="studio-viewport-corner" id="studioViewportInfo"></div>
+          <div class="studio-test-bar" id="studioTestBar" role="group" aria-label="Pruebas del juego">
+            <select id="studioTestMode" data-focusable aria-label="Qué probar">
+              ${this.isBlankProject()
+                ? `<option value="${TEST_MODE_SCENE}"${this.testMode === TEST_MODE_SCENE ? ' selected' : ''}>Escena actual</option><option value="${TEST_MODE_GAME}"${this.testMode === TEST_MODE_GAME ? ' selected' : ''}>Juego completo</option>`
+                : `<option value="${TEST_MODE_GAME}" selected>Juego completo</option>`}
+            </select>
+            <button type="button" class="btn accent small" id="studioTestPlay" data-focusable>${icon('play')}<span>Probar</span></button>
+            <button type="button" class="btn ghost small" id="studioTestPause" data-focusable disabled aria-pressed="false">${icon('pause')}<span>Pausar</span></button>
+            <button type="button" class="btn ghost small" id="studioTestStep" data-focusable disabled>Avanzar un paso</button>
+            <button type="button" class="btn ghost small" id="studioTestStop" data-focusable disabled>${icon('square')}<span>Detener</span></button>
+            <span class="studio-test-status" id="studioTestStatus" role="status" aria-live="polite">Editando</span>
+          </div>
         </main>
         <aside class="studio-dock studio-right" aria-label="Inspector, IA, galería y diagnóstico">
           <nav class="studio-right-tabs" id="studioRightTabs" aria-label="Paneles del Studio">
@@ -316,6 +369,30 @@ export class Studio {
       if (this.isBlankProject() && typeof this.onPlay === 'function') this.onPlay();
       else this.close();
     });
+    const testModeSel = root.querySelector('#studioTestMode');
+    if (testModeSel) {
+      testModeSel.value = this.testMode;
+      testModeSel.addEventListener('change', () => {
+        this.testMode = testModeSel.value === TEST_MODE_SCENE && this.isBlankProject() ? TEST_MODE_SCENE : TEST_MODE_GAME;
+        this._refreshTestBar();
+      });
+    }
+    root.querySelector('#studioTestPlay')?.addEventListener('click', () => {
+      this.audio?.ui('click');
+      this.startTest();
+    });
+    root.querySelector('#studioTestPause')?.addEventListener('click', () => {
+      this.audio?.ui('click');
+      this.togglePauseTest();
+    });
+    root.querySelector('#studioTestStep')?.addEventListener('click', () => {
+      this.audio?.ui('click');
+      this.stepTest();
+    });
+    root.querySelector('#studioTestStop')?.addEventListener('click', () => {
+      this.audio?.ui('click');
+      this.stopTest();
+    });
     const file = root.querySelector('#studioProjectFile');
     if (file) file.addEventListener('change', async () => {
       const f = file.files && file.files[0];
@@ -345,6 +422,7 @@ export class Studio {
     for (const b of root.querySelectorAll('[data-right]')) b.addEventListener('click', () => this.showRight(b.dataset.right));
     for (const b of root.querySelectorAll('[data-mobile-graph]')) b.addEventListener('click', () => this.showMobileGraph());
     this._refreshRightTabs();
+    this._refreshTestBar();
   }
 
   open(options = {}) {
@@ -422,6 +500,7 @@ export class Studio {
 
   close() {
     if (!this.openState) return;
+    if (this.testSession?.active) this.stopTest();
     this.openState = false;
     this.shaderGraph?.close();
     this.root?.classList.remove('shader-mode');
@@ -491,6 +570,7 @@ export class Studio {
     if (!body) return;
     body.innerHTML = '';
     if (tab === 'escena') this._renderBlankScene(body);
+    else if (tab === 'resources') this._renderResources(body);
     else if (tab === 'ia') this._renderAi(body);
     else if (tab === 'inspector') this._renderInspector(body);
     else if (tab === 'gallery') {
@@ -506,111 +586,879 @@ export class Studio {
     if (this.openState && this.rightTab === 'escena' && this.isBlankProject()) this.showRight('escena');
   }
 
+  _blankTreeEdited(message = '', historyLabel = '') {
+    if (historyLabel) this._recordHistory(historyLabel, 'escena');
+    if (message) this.onToast(message);
+    this.audio?.ui('click');
+    this.onLive();
+    this.refreshBlankScene();
+  }
+
+  // ---------- Pruebas aisladas: Probar, Pausar, Avanzar un paso y Detener ----------
+  canTestMode(mode = this.testMode) {
+    if (!this.game) return false;
+    if (typeof this.game.canTest === 'function') return !!this.game.canTest(mode);
+    return true;
+  }
+
+  _snapshotTestUi() {
+    const history = this.history;
+    return {
+      selectedObject: this.blankSelectedObject,
+      editingPrefab: this.blankEditingPrefab,
+      selectedPrefabPart: this.blankSelectedPrefabPart,
+      frameChoice: this.blankFrameChoice,
+      prefabNameDraft: this.blankPrefabNameDraft,
+      historyIndex: history ? history.index : -1,
+      historyEntries: history && Array.isArray(history.entries) ? history.entries.map((e) => ({ ...e })) : null,
+      historyReplaying: history ? !!history.replaying : false,
+      graphSelected: this.graph?.selected ?? null,
+    };
+  }
+
+  _restoreTestUi(snapshot) {
+    if (!snapshot) return;
+    if (snapshot.selectedObject !== undefined) this.blankSelectedObject = snapshot.selectedObject;
+    if (snapshot.editingPrefab !== undefined) this.blankEditingPrefab = snapshot.editingPrefab;
+    if (snapshot.selectedPrefabPart !== undefined) this.blankSelectedPrefabPart = snapshot.selectedPrefabPart;
+    if (snapshot.frameChoice !== undefined) this.blankFrameChoice = snapshot.frameChoice;
+    if (snapshot.prefabNameDraft !== undefined) this.blankPrefabNameDraft = snapshot.prefabNameDraft;
+    if (snapshot.graphSelected && this.graph?.select && this.graph.nodes?.has?.(snapshot.graphSelected)) {
+      this.graph.select(snapshot.graphSelected);
+    }
+    const history = this.history;
+    if (history && snapshot.historyEntries) {
+      history.entries = snapshot.historyEntries.map((e) => ({ ...e }));
+      history.index = snapshot.historyIndex;
+      history.replaying = snapshot.historyReplaying;
+      this._onHistoryChange?.();
+    }
+  }
+
+  startTest(mode = this.testMode) {
+    if (!this.game || !this.engine) return false;
+    if (!this.testSession) {
+      this.testSession = new GameTestSession({ engine: this.engine, game: this.game });
+    }
+    const session = this.testSession;
+    if (session.active) return false;
+    const testMode = this.isBlankProject() && mode === TEST_MODE_SCENE ? TEST_MODE_SCENE : TEST_MODE_GAME;
+    if (!this.canTestMode(testMode)) {
+      this.onToast?.(testMode === TEST_MODE_SCENE
+        ? 'No hay objetos visibles en la escena actual para probar.'
+        : 'No hay objetos visibles en la escena inicial para probar.');
+      return false;
+    }
+    const ui = this._snapshotTestUi();
+    if (!session.start(testMode)) {
+      this.onToast?.(session.error || 'No se pudo iniciar la prueba del juego.');
+      return false;
+    }
+    const ruleValidation = this.graph?.validateRules ? this.graph.validateRules() : null;
+    if (ruleValidation && !ruleValidation.valid && ruleValidation.issues.length) {
+      const count = ruleValidation.issues.length;
+      const message = `Reglas: ${count} conexión${count === 1 ? '' : 'es'} inválida${count === 1 ? '' : 's'} antes de probar.`;
+      this.log(message, 'warn');
+      this.onToast?.(message);
+    }
+    this.testUi = ui;
+    this.testMode = testMode;
+    document.getElementById('app')?.classList.add('studio-testing');
+    this._refreshTestBar();
+    this.onLive?.();
+    return true;
+  }
+
+  togglePauseTest() {
+    const session = this.testSession;
+    if (!session?.active) return false;
+    if (session.paused) session.resume();
+    else session.pause();
+    this._refreshTestBar();
+    this.onLive?.();
+    return true;
+  }
+
+  stepTest(dt) {
+    const session = this.testSession;
+    if (!session?.active) return false;
+    if (!session.step(dt)) return false;
+    this._refreshTestBar();
+    this.onLive?.();
+    return true;
+  }
+
+  stopTest() {
+    const session = this.testSession;
+    if (!session?.active) {
+      this._refreshTestBar();
+      return false;
+    }
+    const ui = this.testUi;
+    session.stop();
+    this.testUi = null;
+    const engine = this.engine;
+    if (engine) {
+      if (typeof engine.setPaused === 'function') engine.setPaused(false);
+      else engine.paused = false;
+      if (engine.input) {
+        engine.input.blockGameInput = true;
+        if (typeof engine.input.clearClicks === 'function') engine.input.clearClicks();
+      }
+    }
+    if (this.game) this.game.studioMode = !!this.openState;
+    document.getElementById('app')?.classList.remove('studio-testing');
+    this._restoreTestUi(ui);
+    if (this.isBlankProject() && this.openState && this.rightTab === 'escena' && typeof this.refreshBlankScene === 'function') {
+      this.refreshBlankScene();
+    }
+    this._refreshTestBar();
+    this.onLive?.();
+    return true;
+  }
+
+  _refreshTestBar() {
+    const bar = this._q('#studioTestBar');
+    if (!bar) return;
+    const session = this.testSession;
+    const active = !!session?.active;
+    const paused = active && session.paused;
+    const play = this._q('#studioTestPlay');
+    const pause = this._q('#studioTestPause');
+    const step = this._q('#studioTestStep');
+    const stop = this._q('#studioTestStop');
+    const mode = this._q('#studioTestMode');
+    const status = this._q('#studioTestStatus');
+    if (play) play.disabled = active || !this.canTestMode(this.testMode);
+    if (mode) {
+      mode.disabled = active;
+      mode.value = this.testMode;
+    }
+    if (pause) {
+      pause.disabled = !active;
+      const label = pause.querySelector('span');
+      if (label) label.textContent = paused ? 'Reanudar' : 'Pausar';
+      pause.setAttribute('aria-pressed', paused ? 'true' : 'false');
+    }
+    if (step) step.disabled = !active;
+    if (stop) stop.disabled = !active;
+    bar.classList.toggle('testing', active);
+    bar.classList.toggle('paused', paused);
+    if (status) {
+      if (!active) status.textContent = 'Editando';
+      else {
+        const steps = Number(session.steps) || 0;
+        const seconds = (Number(session.elapsed) || 0).toFixed(1);
+        status.textContent = `${paused ? 'En pausa' : 'Probando'} · ${session.modeLabel} · ${steps} paso${steps === 1 ? '' : 's'} · ${seconds} s`;
+      }
+    }
+  }
+
   _renderBlankScene(body) {
     if (!this.isBlankProject() || !body) return;
     const game = this.game;
-    const scene = game.getScene ? game.getScene() : { sprites: [], controlledId: '' };
+    const state = game.getScene ? game.getScene() : defaultBlankScene();
+    const normalized = normalizeSceneLibrary(state);
     const atlas = this.engine?.atlas;
     const imported = this.editor?.getImportedFrameNames ? this.editor.getImportedFrameNames() : [];
     const frames = imported.filter((name) => atlas?.frames && atlas.frames[name]);
     if (!frames.includes(this.blankFrameChoice)) this.blankFrameChoice = frames[0] || '';
-    const sprites = Array.isArray(scene.sprites) ? scene.sprites : [];
-    const controlled = scene.controlledId || sprites[0]?.id || '';
-    const cam = scene.camera && typeof scene.camera === 'object' ? scene.camera : { x: 0, y: 0, zoom: 1.5 };
-    const rows = sprites.map((rec) => {
-      const isCtrl = rec.id === controlled;
+    const frameOptionsFor = (current = '') => {
+      const names = [...frames];
+      if (current && !names.includes(current)) names.unshift(current);
+      return names.map((name) => `<option value="${esc(name)}"${name === current ? ' selected' : ''}>${esc(name)}</option>`).join('');
+    };
+    const scenes = Array.isArray(normalized.scenes) ? normalized.scenes : [];
+    const prefabs = Array.isArray(normalized.prefabs) ? normalized.prefabs : [];
+    const prefabCycle = findPrefabCycle(prefabs);
+    const prefabInstances = new Map();
+    for (const scene of scenes) {
+      for (const obj of scene.objects || []) {
+        if (!obj.prefabId || !obj.prefabInstanceId) continue;
+        if (!prefabInstances.has(obj.prefabId)) prefabInstances.set(obj.prefabId, new Set());
+        prefabInstances.get(obj.prefabId).add(obj.prefabInstanceId);
+      }
+    }
+    if (this.blankEditingPrefab && !prefabs.some((p) => p.id === this.blankEditingPrefab)) this.blankEditingPrefab = '';
+    const editingPrefab = this.blankEditingPrefab ? prefabs.find((p) => p.id === this.blankEditingPrefab) : null;
+    if (editingPrefab && !editingPrefab.objects.some((o) => o.id === this.blankSelectedPrefabPart)) {
+      this.blankSelectedPrefabPart = prefabRootPart(editingPrefab)?.id || editingPrefab.objects[0]?.id || '';
+    }
+    if (!editingPrefab) this.blankSelectedPrefabPart = '';
+    const activeId = normalized.activeSceneId;
+    const initialId = normalized.initialSceneId;
+    const active = scenes.find((s) => s.id === activeId) || scenes[0] || null;
+    const activeObjects = Array.isArray(active?.objects) ? active.objects : [];
+    const tree = active ? buildSceneTree(active) : [];
+    if (!activeObjects.some((o) => o.id === this.blankSelectedObject)) {
+      this.blankSelectedObject = active?.controlledId || activeObjects[0]?.id || '';
+    }
+    const selected = activeObjects.find((o) => o.id === this.blankSelectedObject) || null;
+    const controlled = active?.controlledId || '';
+    const cam = active?.camera || normalized.camera || { x: 0, y: 0, zoom: 1.5 };
+    const canTest = typeof game.canStartTest === 'function' ? game.canStartTest() : activeObjects.length > 0;
+    const initialScene = scenes.find((s) => s.id === initialId) || null;
+
+    const siblingInfo = new Map();
+    const byParent = new Map();
+    for (const obj of activeObjects) {
+      const key = obj.parentId || '';
+      if (!byParent.has(key)) byParent.set(key, []);
+      byParent.get(key).push(obj);
+    }
+    for (const list of byParent.values()) {
+      list.sort((a, b) => a.order - b.order);
+      list.forEach((obj, index) => siblingInfo.set(obj.id, { index, count: list.length }));
+    }
+
+    const sceneRows = scenes.map((scene, index) => {
+      const isActive = scene.id === activeId;
+      const isInitial = scene.id === initialId;
+      const count = scene.objects.length;
       return `
-        <div class="blank-sprite-row${isCtrl ? ' controlled' : ''}" data-blank-sprite="${esc(rec.id)}">
-          <div class="blank-sprite-copy">
-            <strong>${esc(rec.name)}</strong>
-            <small>${esc(rec.frame)}${isCtrl ? ' · se mueve al probar' : ''}</small>
+        <div class="blank-scene-row${isActive ? ' active' : ''}${isInitial ? ' initial' : ''}" data-blank-scene-row="${esc(scene.id)}">
+          <div class="blank-scene-row-head">
+            <button type="button" class="blank-tree-select" data-blank-scene-select="${esc(scene.id)}" data-focusable aria-pressed="${isActive ? 'true' : 'false'}" aria-label="Abrir escena ${esc(scene.name)}">
+              <strong>${esc(scene.name)}</strong>
+              <small>${count} objeto${count === 1 ? '' : 's'}${isActive ? ' · activa' : ''}</small>
+            </button>
+            ${isInitial ? '<span class="badge good">Inicial</span>' : ''}
           </div>
-          <div class="blank-sprite-fields">
-            <label>X<input type="number" step="0.25" value="${Number(rec.x).toFixed(2)}" data-blank-x="${esc(rec.id)}" aria-label="X de ${esc(rec.name)}"></label>
-            <label>Y<input type="number" step="0.25" value="${Number(rec.y).toFixed(2)}" data-blank-y="${esc(rec.id)}" aria-label="Y de ${esc(rec.name)}"></label>
+          <div class="blank-scene-fields">
+            <label>Nombre<input type="text" maxlength="40" value="${esc(scene.name)}" data-blank-scene-rename="${esc(scene.id)}" data-focusable aria-label="Renombrar escena ${esc(scene.name)}"></label>
           </div>
           <div class="tool-row">
-            <button type="button" class="btn ghost small${isCtrl ? ' active' : ''}" data-blank-control="${esc(rec.id)}" data-focusable aria-pressed="${isCtrl ? 'true' : 'false'}">${isCtrl ? 'Controlado' : 'Mover al probar'}</button>
-            <button type="button" class="btn ghost small" data-blank-remove="${esc(rec.id)}" data-focusable aria-label="Quitar ${esc(rec.name)}">${icon('trash')}<span>Quitar</span></button>
+            <button type="button" class="btn ghost small" data-blank-scene-initial="${esc(scene.id)}" data-focusable ${isInitial ? 'disabled' : ''}>${isInitial ? 'Es inicial' : 'Elegir inicial'}</button>
+            <button type="button" class="btn ghost small" data-blank-scene-move="${esc(scene.id)}" data-dir="-1" data-focusable ${index === 0 ? 'disabled' : ''} aria-label="Subir escena ${esc(scene.name)}">Subir</button>
+            <button type="button" class="btn ghost small" data-blank-scene-move="${esc(scene.id)}" data-dir="1" data-focusable ${index === scenes.length - 1 ? 'disabled' : ''} aria-label="Bajar escena ${esc(scene.name)}">Bajar</button>
+            <button type="button" class="btn ghost small" data-blank-scene-duplicate="${esc(scene.id)}" data-focusable>Duplicar</button>
+            <button type="button" class="btn ghost small" data-blank-scene-remove="${esc(scene.id)}" data-focusable aria-label="Borrar escena ${esc(scene.name)}" ${scenes.length <= 1 ? 'disabled' : ''}>${icon('trash')}<span>Borrar</span></button>
           </div>
         </div>`;
     }).join('');
+
+    const objectRows = tree.map((obj) => {
+      const isSelected = obj.id === this.blankSelectedObject;
+      const isCtrl = obj.id === controlled;
+      const info = siblingInfo.get(obj.id) || { index: 0, count: 1 };
+      const hidden = obj.visible === false;
+      const objPrefab = obj.prefabId ? prefabs.find((p) => p.id === obj.prefabId) : null;
+      return `
+        <div class="blank-tree-row${isSelected ? ' selected' : ''}${isCtrl ? ' controlled' : ''}${hidden ? ' hidden-object' : ''}" data-blank-object="${esc(obj.id)}" data-depth="${obj.depth || 0}" style="--depth:${obj.depth || 0}">
+          <span class="blank-tree-branch" aria-hidden="true">${obj.depth ? '↳' : ''}</span>
+          <button type="button" class="blank-tree-visibility" data-blank-visible="${esc(obj.id)}" data-focusable aria-pressed="${hidden ? 'false' : 'true'}" aria-label="${hidden ? 'Mostrar' : 'Ocultar'} ${esc(obj.name)}" title="${hidden ? 'Oculto' : 'Visible'}">${icon(hidden ? 'eyeOff' : 'eye')}</button>
+          <button type="button" class="blank-tree-select" data-blank-select="${esc(obj.id)}" data-focusable aria-pressed="${isSelected ? 'true' : 'false'}">
+            <strong>${esc(obj.name)}</strong>
+            <small>${esc(obj.frame)} · x ${Number(obj.x).toFixed(2)} · y ${Number(obj.y).toFixed(2)}${isCtrl ? ' · controlado' : ''}${hidden ? ' · oculto' : ''}${objPrefab ? ` · prefab ${esc(objPrefab.name)}` : ''}</small>
+          </button>
+          <div class="blank-tree-actions">
+            <button type="button" class="btn ghost small" data-blank-object-up="${esc(obj.id)}" data-focusable ${info.index <= 0 ? 'disabled' : ''} aria-label="Subir ${esc(obj.name)}">↑</button>
+            <button type="button" class="btn ghost small" data-blank-object-down="${esc(obj.id)}" data-focusable ${info.index >= info.count - 1 ? 'disabled' : ''} aria-label="Bajar ${esc(obj.name)}">↓</button>
+            <button type="button" class="btn ghost small" data-blank-duplicate="${esc(obj.id)}" data-focusable aria-label="Duplicar ${esc(obj.name)}">Duplicar</button>
+            <button type="button" class="btn ghost small" data-blank-remove="${esc(obj.id)}" data-focusable aria-label="Borrar ${esc(obj.name)}">${icon('trash')}<span>Quitar</span></button>
+          </div>
+        </div>`;
+    }).join('');
+
+    const selectedPrefab = selected?.prefabId ? (prefabs.find((p) => p.id === selected.prefabId) || null) : null;
+    const selectedPrefabTpl = selectedPrefab ? (selectedPrefab.objects.find((o) => o.id === selected.prefabPartId) || null) : null;
+    const selectedOverrides = selected?.prefabOverrides || {};
+    const modifiedProps = Object.keys(selectedOverrides).filter((k) => selectedOverrides[k]);
+    const prefabPropRows = [['name', 'Nombre'], ['frame', 'Frame'], ['visible', 'Visible'], ['x', 'X'], ['y', 'Y'], ['rotation', 'Rotación']];
+    const prefabValueText = (prop, value) => {
+      if (prop === 'visible') return value === false ? 'no' : 'sí';
+      if (typeof value === 'number') return value.toFixed(2);
+      return String(value ?? '');
+    };
+    const prefabRows = prefabs.map((prefab) => {
+      const copies = prefabInstances.get(prefab.id)?.size || 0;
+      const isEditing = editingPrefab && editingPrefab.id === prefab.id;
+      const cyclic = prefabCycle && prefabCycle.includes(prefab.id);
+      const partCount = prefab.objects.length;
+      const deps = Array.isArray(prefab.dependencies) ? prefab.dependencies.length : 0;
+      return `
+        <div class="blank-scene-row blank-prefab-row${isEditing ? ' active' : ''}" data-blank-prefab-row="${esc(prefab.id)}">
+          <div class="blank-scene-row-head">
+            <button type="button" class="blank-tree-select" data-blank-prefab-edit="${esc(prefab.id)}" data-focusable aria-pressed="${isEditing ? 'true' : 'false'}" aria-label="Editar plantilla ${esc(prefab.name)}">
+              <strong>${esc(prefab.name)}</strong>
+              <small>${partCount} parte${partCount === 1 ? '' : 's'} · ${copies} copia${copies === 1 ? '' : 's'}${deps ? ` · usa ${deps} prefab${deps === 1 ? '' : 's'}` : ''}</small>
+            </button>
+            ${cyclic ? '<span class="badge warn">Ciclo</span>' : ''}
+          </div>
+          <div class="tool-row">
+            <button type="button" class="btn accent small" data-blank-prefab-instantiate="${esc(prefab.id)}" data-focusable>Instanciar</button>
+            <button type="button" class="btn ghost small" data-blank-prefab-edit="${esc(prefab.id)}" data-focusable>${isEditing ? 'Cerrar plantilla' : 'Editar plantilla'}</button>
+            <button type="button" class="btn ghost small" data-blank-prefab-update="${esc(prefab.id)}" data-focusable ${selected ? '' : 'disabled'} title="Guardar la rama seleccionada como plantilla de este prefab">Usar selección</button>
+          </div>
+        </div>`;
+    }).join('');
+    const templateTree = editingPrefab ? buildSceneTree(editingPrefab) : [];
+    const selectedTemplatePart = editingPrefab ? (editingPrefab.objects.find((o) => o.id === this.blankSelectedPrefabPart) || null) : null;
+    const templateRows = templateTree.map((part) => {
+      const isSel = part.id === this.blankSelectedPrefabPart;
+      const hidden = part.visible === false;
+      return `
+        <div class="blank-tree-row${isSel ? ' selected' : ''}${hidden ? ' hidden-object' : ''}" data-blank-template-part="${esc(part.id)}" data-depth="${part.depth || 0}" style="--depth:${part.depth || 0}">
+          <span class="blank-tree-branch" aria-hidden="true">${part.depth ? '↳' : ''}</span>
+          <button type="button" class="blank-tree-select" data-blank-template-select="${esc(part.id)}" data-focusable aria-pressed="${isSel ? 'true' : 'false'}">
+            <strong>${esc(part.name)}</strong>
+            <small>${esc(part.frame)} · x ${Number(part.x).toFixed(2)} · y ${Number(part.y).toFixed(2)}${hidden ? ' · oculta' : ''}</small>
+          </button>
+        </div>`;
+    }).join('');
+    const templateEditorHtml = editingPrefab ? `
+      <div class="studio-insp-section blank-scene-section" id="blankTemplateEditor">
+        <h3>Plantilla «${esc(editingPrefab.name)}»</h3>
+        <p class="muted">Editar la plantilla actualiza todas sus copias y conserva sus posiciones y excepciones locales.</p>
+        <div class="blank-tree-list" id="blankTemplateTree">${templateRows || '<p class="muted">La plantilla no tiene partes.</p>'}</div>
+        ${selectedTemplatePart ? `
+          <h3>Parte seleccionada</h3>
+          <div class="field-row"><label for="blankTplName">Nombre</label><input id="blankTplName" type="text" maxlength="40" value="${esc(selectedTemplatePart.name)}" data-focusable></div>
+          <div class="field-row"><label for="blankTplFrame">Frame</label><select id="blankTplFrame" data-focusable>${frameOptionsFor(selectedTemplatePart.frame)}</select></div>
+          <div class="blank-sprite-fields">
+            <label>X<input id="blankTplX" type="number" step="0.25" value="${Number(selectedTemplatePart.x).toFixed(2)}" data-focusable aria-label="X de plantilla"></label>
+            <label>Y<input id="blankTplY" type="number" step="0.25" value="${Number(selectedTemplatePart.y).toFixed(2)}" data-focusable aria-label="Y de plantilla"></label>
+            <label>Rotación°<input id="blankTplRot" type="number" step="15" value="${Number(selectedTemplatePart.rotation || 0).toFixed(1)}" data-focusable aria-label="Rotación de plantilla"></label>
+          </div>
+          <div class="tool-row">
+            <button type="button" class="btn ghost small" id="blankTplVisible" data-focusable>${selectedTemplatePart.visible !== false ? 'Ocultar en copias' : 'Mostrar en copias'}</button>
+            <button type="button" class="btn ghost small" id="blankTplClose" data-focusable>Cerrar plantilla</button>
+          </div>
+        ` : ''}
+      </div>` : '';
+    const draftPrefabName = this.blankPrefabNameDraft || (selected ? selected.name : '');
+    const prefabSectionHtml = `
+      <div class="studio-insp-section blank-scene-section" id="blankPrefabsSection">
+        <h3>Prefabs (${prefabs.length})</h3>
+        ${prefabCycle ? `<p class="muted blank-prefab-warning">Referencia circular entre prefabs: ${esc(prefabCycle.join(' → '))}</p>` : ''}
+        <div class="blank-scene-list">${prefabRows || '<p class="muted">Aún no hay prefabs. Selecciona una rama y guárdala como prefab.</p>'}</div>
+        <div class="field-row"><label for="blankPrefabName">Nombre</label><input id="blankPrefabName" type="text" maxlength="40" value="${esc(draftPrefabName)}" placeholder="Nombre del prefab" data-focusable></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="blankSavePrefab" data-focusable ${selected ? '' : 'disabled'}>Guardar rama como prefab</button>
+        </div>
+        <p class="muted">Selecciona un objeto o rama en el árbol y guárdala como prefab para instanciarla en varias escenas.</p>
+      </div>`;
+    const descendants = selected ? objectSubtreeIds(active, selected.id) : new Set();
+    const parentOptions = selected
+      ? activeObjects
+        .filter((o) => !descendants.has(o.id))
+        .map((o) => `<option value="${esc(o.id)}"${selected.parentId === o.id ? ' selected' : ''}>${esc(o.name)}</option>`)
+        .join('')
+      : '';
+    const selectedHtml = selected ? (() => {
+      const charCfg = selected.character || { mode: 'topdown', speed: 4.5, gravity: 24, jump: 8.5 };
+      const colCfg = selected.collider || { enabled: true, solid: false, width: 1, height: 1 };
+      const camFollowCfg = selected.cameraFollow || { enabled: true, smooth: 9, offsetX: 0, offsetY: 0 };
+      const charModeOptions = CHARACTER_MODES.map((mode) => `<option value="${mode}"${charCfg.mode === mode ? ' selected' : ''}>${esc(CHARACTER_MODE_LABELS[mode] || mode)}</option>`).join('');
+      return `
+      <div class="field-row"><label for="blankObjName">Nombre</label><input id="blankObjName" type="text" maxlength="40" value="${esc(selected.name)}" data-focusable></div>
+      <div class="field-row"><label for="blankObjFrame">Frame</label><select id="blankObjFrame" data-focusable>${frameOptionsFor(selected.frame)}</select></div>
+      <div class="field-row"><label for="blankObjParent">Padre</label><select id="blankObjParent" data-focusable><option value="">Sin padre (raíz)</option>${parentOptions}</select></div>
+      <div class="blank-sprite-fields">
+        <label>X local<input id="blankObjX" type="number" step="0.25" value="${Number(selected.x).toFixed(2)}" data-focusable aria-label="X local de ${esc(selected.name)}"></label>
+        <label>Y local<input id="blankObjY" type="number" step="0.25" value="${Number(selected.y).toFixed(2)}" data-focusable aria-label="Y local de ${esc(selected.name)}"></label>
+        <label>Rotación°<input id="blankObjRot" type="number" step="15" value="${Number(selected.rotation || 0).toFixed(1)}" data-focusable aria-label="Rotación de ${esc(selected.name)}"></label>
+      </div>
+      <div class="tool-row">
+        <button type="button" class="btn accent small${selected.id === controlled ? ' active' : ''}" id="blankObjControl" data-focusable aria-pressed="${selected.id === controlled ? 'true' : 'false'}" ${selected.visible ? '' : 'disabled'}>${selected.id === controlled ? 'Controlado' : 'Mover al probar'}</button>
+        <button type="button" class="btn ghost small" id="blankObjVisible" data-focusable>${selected.visible ? 'Ocultar' : 'Mostrar'}</button>
+        <button type="button" class="btn ghost small" id="blankObjAddChild" data-focusable ${frames.length ? '' : 'disabled'}>Añadir hijo</button>
+      </div>
+      <div class="blank-component-group" id="blankCharacterGroup">
+        <h3>Personaje: movimiento</h3>
+        <div class="field-row"><label for="blankCharMode">Modo</label><select id="blankCharMode" data-focusable>${charModeOptions}</select></div>
+        <div class="blank-sprite-fields">
+          <label>Velocidad<input id="blankCharSpeed" type="number" step="0.1" min="0.1" max="30" value="${Number(charCfg.speed).toFixed(2)}" data-focusable aria-label="Velocidad de ${esc(selected.name)}"></label>
+          <label>Gravedad<input id="blankCharGravity" type="number" step="0.5" min="0" max="120" value="${Number(charCfg.gravity).toFixed(2)}" data-focusable aria-label="Gravedad de ${esc(selected.name)}"></label>
+          <label>Salto<input id="blankCharJump" type="number" step="0.25" min="0" max="40" value="${Number(charCfg.jump).toFixed(2)}" data-focusable aria-label="Salto de ${esc(selected.name)}"></label>
+        </div>
+        <h3>Colisión</h3>
+        <div class="field-row"><label for="blankColEnabled">Colisión activa</label><input id="blankColEnabled" type="checkbox" ${colCfg.enabled ? 'checked' : ''} data-focusable></div>
+        <div class="field-row"><label for="blankColSolid">Sólido (bloquea personajes)</label><input id="blankColSolid" type="checkbox" ${colCfg.solid ? 'checked' : ''} data-focusable></div>
+        <div class="blank-sprite-fields">
+          <label>Ancho<input id="blankColWidth" type="number" step="0.1" min="0.1" max="8" value="${Number(colCfg.width).toFixed(2)}" data-focusable aria-label="Ancho de colisión"></label>
+          <label>Alto<input id="blankColHeight" type="number" step="0.1" min="0.1" max="8" value="${Number(colCfg.height).toFixed(2)}" data-focusable aria-label="Alto de colisión"></label>
+        </div>
+        <h3>Cámara</h3>
+        <div class="field-row"><label for="blankCamFollow">Seguir con la cámara</label><input id="blankCamFollow" type="checkbox" ${camFollowCfg.enabled ? 'checked' : ''} data-focusable></div>
+        <div class="blank-sprite-fields">
+          <label>Suavizado<input id="blankCamSmooth" type="number" step="0.5" min="0" max="40" value="${Number(camFollowCfg.smooth).toFixed(2)}" data-focusable aria-label="Suavizado de cámara"></label>
+          <label>Desfase X<input id="blankCamOffsetX" type="number" step="0.25" min="-32" max="32" value="${Number(camFollowCfg.offsetX).toFixed(2)}" data-focusable aria-label="Desfase X de cámara"></label>
+          <label>Desfase Y<input id="blankCamOffsetY" type="number" step="0.25" min="-32" max="32" value="${Number(camFollowCfg.offsetY).toFixed(2)}" data-focusable aria-label="Desfase Y de cámara"></label>
+        </div>
+        <p class="muted">Cenital mueve en 4 direcciones; Plataformas aplica gravedad y salto. Los objetos sólidos bloquean al personaje.</p>
+      </div>
+      ${selectedPrefab && selectedPrefabTpl ? `
+      <div class="blank-prefab-inspector" id="blankPrefabInspector">
+        <p class="muted blank-prefab-tag"><b>Prefab:</b> ${esc(selectedPrefab.name)} · parte ${esc(selected.prefabPartId)} · instancia ${esc(selected.prefabInstanceId || '')}${modifiedProps.length ? ` · ${modifiedProps.length} cambio${modifiedProps.length === 1 ? '' : 's'} local${modifiedProps.length === 1 ? '' : 'es'}` : ' · sin cambios locales'}</p>
+        <div class="blank-prefab-props" id="blankPrefabProps">
+          ${prefabPropRows.map(([prop, label]) => {
+            const modified = !!selectedOverrides[prop];
+            return `<div class="blank-prefab-prop${modified ? ' modified' : ''}" data-prefab-prop="${prop}" data-prefab-modified="${modified ? 'true' : 'false'}">
+              <span>${label}</span>
+              <small>Heredado: ${esc(prefabValueText(prop, selectedPrefabTpl[prop]))}</small>
+              <b>Local: ${esc(prefabValueText(prop, selected[prop]))}${modified ? ' · modificado' : ''}</b>
+            </div>`;
+          }).join('')}
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="blankPrefabApply" data-focusable ${modifiedProps.length ? '' : 'disabled'}>Aplicar a plantilla</button>
+          <button type="button" class="btn ghost small" id="blankPrefabRevert" data-focusable ${modifiedProps.length ? '' : 'disabled'}>Revertir</button>
+        </div>
+      </div>` : ''}
+    `;
+    })() : '<p class="muted">Selecciona un objeto del árbol para editar su nombre, padre y transformación local.</p>';
+
+    const actionBindings = typeof game.getActionBindings === 'function' ? game.getActionBindings() : defaultProjectActions();
+    const actionRows = PROJECT_ACTIONS.map((action) => {
+      const def = actionBindings[action] || { keys: [], buttons: [], touch: '' };
+      const label = PROJECT_ACTION_LABELS[action] || action;
+      const keyText = def.keys && def.keys.length ? def.keys.map(actionKeyLabel).join(' + ') : 'Sin tecla';
+      const padValue = def.buttons && def.buttons.length ? String(def.buttons[0]) : '';
+      const padOptions = [
+        `<option value=""${padValue === '' ? ' selected' : ''}>Sin mando</option>`,
+        ...GAMEPAD_BUTTON_IDS.map((id) => `<option value="${id}"${padValue === String(id) ? ' selected' : ''}>${esc(gamepadButtonLabel(id))}</option>`),
+      ].join('');
+      const touchChoices = action === 'jump'
+        ? [['button', 'Botón táctil'], ['', 'Sin control táctil']]
+        : [['joystick', 'Joystick táctil'], ['', 'Sin control táctil']];
+      const touchOptions = touchChoices.map(([value, text]) => `<option value="${value}"${(def.touch || '') === value ? ' selected' : ''}>${esc(text)}</option>`).join('');
+      return `<div class="blank-scene-row blank-action-row" data-blank-action-row="${esc(action)}">
+        <div class="blank-scene-row-head"><strong>${esc(label)}</strong></div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" data-blank-action-key="${esc(action)}" data-focusable aria-label="Tecla para ${esc(label)}">${esc(keyText)}</button>
+          <select data-blank-action-pad="${esc(action)}" data-focusable aria-label="Mando para ${esc(label)}">${padOptions}</select>
+          <select data-blank-action-touch="${esc(action)}" data-focusable aria-label="Táctil para ${esc(label)}">${touchOptions}</select>
+        </div>
+      </div>`;
+    }).join('');
+    const actionsSectionHtml = `
+      <div class="studio-insp-section blank-scene-section" id="blankActionsSection">
+        <h3>Acciones del proyecto</h3>
+        <p class="muted">Teclado, mando y control táctil para mover al personaje y saltar.</p>
+        <div class="blank-scene-list">${actionRows}</div>
+      </div>`;
+
     body.innerHTML = `
       <div class="studio-panel-head">
-        <div><strong>ESCENA 2D</strong><small>escena inicial · fondo y cámara</small></div>
+        <div><strong>ESCENAS Y OBJETOS</strong><small>árbol jerárquico · escena inicial · transformaciones locales</small></div>
         <span class="badge">2D vacío</span>
       </div>
-      <p class="muted blank-scene-meta">Fondo ${esc(scene.background || '#0b2033')} · cámara (${Number(cam.x || 0).toFixed(1)}, ${Number(cam.y || 0).toFixed(1)}) · zoom ${Number(cam.zoom || 1.5).toFixed(2)}×</p>
+      <p class="muted blank-scene-meta">Activa <b>${esc(active?.name || '—')}</b> · Inicial <b>${esc(initialScene?.name || '—')}</b> · Fondo ${esc(active?.background || '#0b2033')} · cámara (${Number(cam.x || 0).toFixed(1)}, ${Number(cam.y || 0).toFixed(1)}) · zoom ${Number(cam.zoom || 1.5).toFixed(2)}×</p>
       <div class="studio-insp-section blank-scene-section">
-        <h3>Colocar sprite importado</h3>
+        <h3>Escenas (${scenes.length})</h3>
+        <div class="blank-scene-list">${sceneRows || '<p class="muted">Aún no hay escenas.</p>'}</div>
+        <div class="field-row"><label for="blankNewSceneName">Nueva escena</label><input id="blankNewSceneName" type="text" maxlength="40" placeholder="Nombre de la escena" data-focusable></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="blankAddScene" data-focusable>Crear escena</button>
+        </div>
+      </div>
+      <div class="studio-insp-section blank-scene-section">
+        <h3>Objetos de «${esc(active?.name || '')}» (${activeObjects.length})</h3>
+        <div class="blank-tree-list">${objectRows || '<p class="muted">Aún no hay objetos. Importa una hoja PNG y coloca un sprite.</p>'}</div>
+      </div>
+      ${prefabSectionHtml}
+      ${templateEditorHtml}
+      <div class="studio-insp-section blank-scene-section">
+        <h3>Colocar objeto</h3>
         <div class="field-row"><label for="blankFrameSel">Frame</label>
-          <select id="blankFrameSel" ${frames.length ? '' : 'disabled'}>
+          <select id="blankFrameSel" data-focusable ${frames.length ? '' : 'disabled'}>
             ${frames.length ? frames.map((name) => `<option value="${esc(name)}"${name === this.blankFrameChoice ? ' selected' : ''}>${esc(name)}</option>`).join('') : '<option value="">Sin frames importados</option>'}
           </select>
         </div>
         <div class="tool-row">
-          <button type="button" class="btn accent small" id="blankAddSprite" data-focusable ${frames.length ? '' : 'disabled'}>Colocar sprite</button>
+          <button type="button" class="btn accent small" id="blankAddSprite" data-focusable ${frames.length ? '' : 'disabled'}>Colocar objeto</button>
           <button type="button" class="btn ghost small" id="blankImportFrames" data-focusable>Importar PNG</button>
         </div>
-        <p class="muted">${frames.length ? 'Elige un frame de la hoja PNG importada y colócalo en la escena. También puedes crearlo desde Herramientas → Importar.' : 'Importa una hoja PNG (cuadrícula, Aseprite o TexturePacker) para tener frames que colocar.'}</p>
+        <p class="muted">${frames.length ? 'Elige un frame de la hoja PNG importada y colócalo en la escena activa.' : 'Importa una hoja PNG (cuadrícula, Aseprite o TexturePacker) para tener frames que colocar.'}</p>
       </div>
-      <div class="studio-insp-section blank-scene-section">
-        <h3>Sprites de la escena (${sprites.length})</h3>
-        <div class="blank-sprite-list">${rows || '<p class="muted">Aún no hay sprites. Importa una hoja PNG y coloca uno.</p>'}</div>
+      <div class="studio-insp-section blank-scene-section" id="blankObjectEditor">
+        <h3>Objeto seleccionado</h3>
+        ${selectedHtml}
       </div>
+      ${actionsSectionHtml}
       <div class="studio-insp-section blank-scene-section">
         <div class="tool-row">
-          <button type="button" class="btn accent" id="blankTestBtn" data-focusable ${sprites.length ? '' : 'disabled'}>${icon('play')}<span>Probar escena</span></button>
+          <button type="button" class="btn accent" id="blankTestBtn" data-focusable ${canTest ? '' : 'disabled'}>${icon('play')}<span>Probar escena inicial</span></button>
         </div>
-        <p class="muted">Al probar, mueve el sprite controlado con WASD, flechas, mando o el joystick táctil. Después vuelve a editar para colocarlo en otra posición; la escena guardada no cambia al probar.</p>
+        <p class="muted">Al probar se usa la escena inicial; mueve el objeto controlado con las acciones del proyecto (teclado, mando o control táctil). Puedes cambiar de escena desde ProbonScript con game.changeScene("Nombre") y volver sin duplicar entidades ni cámara.</p>
       </div>
     `;
+
     const sel = body.querySelector('#blankFrameSel');
     sel?.addEventListener('change', () => { this.blankFrameChoice = sel.value; });
     body.querySelector('#blankAddSprite')?.addEventListener('click', () => {
       const frame = this.blankFrameChoice || frames[0] || '';
       if (!frame) { this.onToast('Importa primero una hoja PNG.'); return; }
       const rec = game.addSceneSprite(frame);
-      if (!rec) { this.onToast('No se pudo colocar el sprite en la escena.'); return; }
-      this.onToast(`Sprite "${frame}" colocado en la escena.`);
-      this.audio?.ui('click');
-      this.onLive();
+      if (!rec) { this.onToast('No se pudo colocar el objeto en la escena.'); return; }
+      this.blankSelectedObject = rec.id;
+      this._blankTreeEdited(`Objeto «${rec.name}» colocado en la escena.`, 'Escena: colocar objeto');
     });
     body.querySelector('#blankImportFrames')?.addEventListener('click', () => {
       this.audio?.ui('click');
       this.openClassic('importar');
     });
     body.querySelector('#blankTestBtn')?.addEventListener('click', () => {
+      if (this.isBlankProject() && typeof this.startTest === 'function') {
+        this.startTest(TEST_MODE_GAME);
+        return;
+      }
       if (typeof this.onPlay === 'function') this.onPlay();
       else this.close();
     });
-    for (const btn of body.querySelectorAll('[data-blank-control]')) {
+
+    for (const btn of body.querySelectorAll('[data-blank-scene-select]')) {
       btn.addEventListener('click', () => {
-        game.setControlledSprite(btn.dataset.blankControl);
+        const id = btn.dataset.blankSceneSelect;
+        if (!game.changeScene(id)) { this.onToast('No se pudo abrir la escena.'); return; }
+        this.blankSelectedObject = '';
+        this._blankTreeEdited();
+      });
+    }
+    for (const input of body.querySelectorAll('[data-blank-scene-rename]')) {
+      input.addEventListener('change', () => {
+        const id = input.dataset.blankSceneRename;
+        if (!game.renameScene(id, input.value)) { this.onToast('Escribe un nombre para la escena.'); this._blankTreeEdited(); return; }
+        this._blankTreeEdited('Escena renombrada.', 'Escena: renombrar escena');
+      });
+    }
+    body.querySelector('#blankAddScene')?.addEventListener('click', () => {
+      const nameInput = body.querySelector('#blankNewSceneName');
+      const created = game.addScene(nameInput?.value || '');
+      if (!created) { this.onToast('No se pudo crear la escena.'); return; }
+      this.blankSelectedObject = '';
+      this._blankTreeEdited(`Escena «${created.name}» creada.`, 'Escena: crear escena');
+    });
+    for (const btn of body.querySelectorAll('[data-blank-scene-initial]')) {
+      btn.addEventListener('click', () => {
+        if (!game.setInitialScene(btn.dataset.blankSceneInitial)) return;
+        this._blankTreeEdited('Escena inicial actualizada.', 'Escena: escena inicial');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-scene-move]')) {
+      btn.addEventListener('click', () => {
+        const dir = Number(btn.dataset.dir) || -1;
+        if (!game.moveScene(btn.dataset.blankSceneMove, dir)) return;
+        this._blankTreeEdited('', 'Escena: reordenar escenas');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-scene-duplicate]')) {
+      btn.addEventListener('click', () => {
+        const created = game.duplicateScene(btn.dataset.blankSceneDuplicate);
+        if (!created) { this.onToast('No se pudo duplicar la escena.'); return; }
+        this.blankSelectedObject = '';
+        this._blankTreeEdited(`Escena «${created.name}» duplicada.`, 'Escena: duplicar escena');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-scene-remove]')) {
+      btn.addEventListener('click', () => {
+        if (!game.removeScene(btn.dataset.blankSceneRemove)) { this.onToast('Debe quedar al menos una escena.'); return; }
+        this.blankSelectedObject = '';
+        this._blankTreeEdited('Escena borrada.', 'Escena: borrar escena');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-select]')) {
+      btn.addEventListener('click', () => {
+        this.blankSelectedObject = btn.dataset.blankSelect;
         this.audio?.ui('click');
-        this.onLive();
+        this.refreshBlankScene();
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-visible]')) {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.blankVisible;
+        const obj = activeObjects.find((o) => o.id === id);
+        if (!obj) return;
+        if (!game.setSceneObjectVisible(id, !obj.visible)) return;
+        this._blankTreeEdited(obj.visible ? `«${obj.name}» oculto.` : `«${obj.name}» visible.`, 'Escena: visibilidad');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-object-up]')) {
+      btn.addEventListener('click', () => {
+        if (!game.moveSceneObject(btn.dataset.blankObjectUp, -1)) return;
+        this._blankTreeEdited('', 'Escena: reordenar objeto');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-object-down]')) {
+      btn.addEventListener('click', () => {
+        if (!game.moveSceneObject(btn.dataset.blankObjectDown, 1)) return;
+        this._blankTreeEdited('', 'Escena: reordenar objeto');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-duplicate]')) {
+      btn.addEventListener('click', () => {
+        const copy = game.duplicateSceneSprite(btn.dataset.blankDuplicate);
+        if (!copy) { this.onToast('No se pudo duplicar el objeto.'); return; }
+        this.blankSelectedObject = copy.id;
+        this._blankTreeEdited(`Objeto «${copy.name}» duplicado.`, 'Escena: duplicar objeto');
       });
     }
     for (const btn of body.querySelectorAll('[data-blank-remove]')) {
       btn.addEventListener('click', () => {
-        game.removeSceneSprite(btn.dataset.blankRemove);
-        this.onToast('Sprite quitado de la escena.');
-        this.audio?.ui('click');
-        this.onLive();
+        const id = btn.dataset.blankRemove;
+        if (!game.removeSceneSprite(id)) return;
+        if (this.blankSelectedObject === id) this.blankSelectedObject = '';
+        this._blankTreeEdited('Objeto quitado de la escena.', 'Escena: borrar objeto');
       });
     }
-    const applyPos = (input) => {
-      const id = input.dataset.blankX ? input.dataset.blankX : input.dataset.blankY;
-      const xI = body.querySelector(`[data-blank-x="${id}"]`);
-      const yI = body.querySelector(`[data-blank-y="${id}"]`);
-      const x = parseFloat(xI?.value);
-      const y = parseFloat(yI?.value);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      game.updateSceneSprite(id, { x, y });
-      this.onLive();
-    };
-    for (const input of body.querySelectorAll('[data-blank-x],[data-blank-y]')) {
-      input.addEventListener('change', () => applyPos(input));
+
+    // Prefabs: guardar rama, instanciar, editar plantilla, aplicar y revertir.
+    const prefabNameInput = body.querySelector('#blankPrefabName');
+    prefabNameInput?.addEventListener('input', () => { this.blankPrefabNameDraft = prefabNameInput.value; });
+    body.querySelector('#blankSavePrefab')?.addEventListener('click', () => {
+      if (!selected) { this.onToast('Selecciona un objeto o rama para guardar como prefab.'); return; }
+      const saved = game.saveSceneBranchAsPrefab(selected.id, prefabNameInput?.value || '');
+      if (!saved) {
+        this.onToast(game.lastPrefabError || 'No se pudo guardar el prefab.');
+        this.refreshBlankScene();
+        return;
+      }
+      this.blankPrefabNameDraft = '';
+      this._blankTreeEdited(`Prefab «${saved.name}» guardado.`, 'Escena: guardar prefab');
+    });
+    for (const btn of body.querySelectorAll('[data-blank-prefab-instantiate]')) {
+      btn.addEventListener('click', () => {
+        const created = game.instantiatePrefab(btn.dataset.blankPrefabInstantiate);
+        if (!created) {
+          this.onToast(game.lastPrefabError || 'No se pudo instanciar el prefab.');
+          this.refreshBlankScene();
+          return;
+        }
+        this.blankSelectedObject = created.id;
+        this._blankTreeEdited('Prefab instanciado en la escena activa.', 'Escena: instanciar prefab');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-prefab-edit]')) {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.blankPrefabEdit;
+        this.blankEditingPrefab = this.blankEditingPrefab === id ? '' : id;
+        this.blankSelectedPrefabPart = '';
+        this.audio?.ui('click');
+        this.refreshBlankScene();
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-prefab-update]')) {
+      btn.addEventListener('click', () => {
+        if (!selected) { this.onToast('Selecciona una rama de la escena para actualizar la plantilla.'); return; }
+        if (!game.updatePrefabTemplateFromBranch(btn.dataset.blankPrefabUpdate, selected.id)) {
+          this.onToast(game.lastPrefabError || 'No se pudo actualizar la plantilla.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited('Plantilla del prefab actualizada en todas sus copias.', 'Escena: actualizar plantilla');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-template-select]')) {
+      btn.addEventListener('click', () => {
+        this.blankSelectedPrefabPart = btn.dataset.blankTemplateSelect;
+        this.audio?.ui('click');
+        this.refreshBlankScene();
+      });
+    }
+    if (editingPrefab && selectedTemplatePart) {
+      const applyTemplatePart = (patch) => {
+        const updated = game.updatePrefabPart(editingPrefab.id, selectedTemplatePart.id, patch);
+        if (!updated) {
+          this.onToast(game.lastPrefabError || 'No se pudo actualizar la plantilla.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited('Plantilla actualizada en todas las copias.', 'Escena: editar plantilla');
+      };
+      const tplName = body.querySelector('#blankTplName');
+      tplName?.addEventListener('change', () => { applyTemplatePart({ name: tplName.value }); });
+      const tplFrame = body.querySelector('#blankTplFrame');
+      tplFrame?.addEventListener('change', () => { applyTemplatePart({ frame: tplFrame.value }); });
+      const applyTemplateTransform = () => {
+        const x = parseFloat(body.querySelector('#blankTplX')?.value);
+        const y = parseFloat(body.querySelector('#blankTplY')?.value);
+        const rotation = parseFloat(body.querySelector('#blankTplRot')?.value);
+        const patch = {};
+        if (Number.isFinite(x)) patch.x = x;
+        if (Number.isFinite(y)) patch.y = y;
+        if (Number.isFinite(rotation)) patch.rotation = rotation;
+        if (Object.keys(patch).length) applyTemplatePart(patch);
+      };
+      for (const input of ['#blankTplX', '#blankTplY', '#blankTplRot']) {
+        body.querySelector(input)?.addEventListener('change', applyTemplateTransform);
+      }
+      body.querySelector('#blankTplVisible')?.addEventListener('click', () => {
+        applyTemplatePart({ visible: selectedTemplatePart.visible === false });
+      });
+      body.querySelector('#blankTplClose')?.addEventListener('click', () => {
+        this.blankEditingPrefab = '';
+        this.blankSelectedPrefabPart = '';
+        this.audio?.ui('click');
+        this.refreshBlankScene();
+      });
+    }
+
+    if (selected) {
+      const nameInput = body.querySelector('#blankObjName');
+      nameInput?.addEventListener('change', () => {
+        if (!game.updateSceneSprite(selected.id, { name: nameInput.value })) return;
+        this._blankTreeEdited('Objeto renombrado.', 'Escena: editar objeto');
+      });
+      const frameInput = body.querySelector('#blankObjFrame');
+      frameInput?.addEventListener('change', () => {
+        if (!game.updateSceneSprite(selected.id, { frame: frameInput.value })) {
+          this.onToast('Ese frame no está disponible en el atlas.');
+          this._blankTreeEdited();
+          return;
+        }
+        this._blankTreeEdited('Frame del objeto actualizado.', 'Escena: editar objeto');
+      });
+      const parentInput = body.querySelector('#blankObjParent');
+      parentInput?.addEventListener('change', () => {
+        if (!game.updateSceneSprite(selected.id, { parentId: parentInput.value })) {
+          this.onToast('No se puede usar ese padre: crearía un ciclo.');
+          this._blankTreeEdited();
+          return;
+        }
+        this._blankTreeEdited('Padre del objeto actualizado.', 'Escena: editar objeto');
+      });
+      const applyTransform = () => {
+        const x = parseFloat(body.querySelector('#blankObjX')?.value);
+        const y = parseFloat(body.querySelector('#blankObjY')?.value);
+        const rotation = parseFloat(body.querySelector('#blankObjRot')?.value);
+        const patch = {};
+        if (Number.isFinite(x)) patch.x = x;
+        if (Number.isFinite(y)) patch.y = y;
+        if (Number.isFinite(rotation)) patch.rotation = rotation;
+        if (!Object.keys(patch).length) return;
+        if (!game.updateSceneSprite(selected.id, patch)) return;
+        this._blankTreeEdited('', 'Escena: editar objeto');
+      };
+      for (const input of ['#blankObjX', '#blankObjY', '#blankObjRot']) {
+        body.querySelector(input)?.addEventListener('change', applyTransform);
+      }
+      body.querySelector('#blankObjControl')?.addEventListener('click', () => {
+        if (!game.setControlledSprite(selected.id)) {
+          this.onToast('El objeto debe estar visible para controlarlo al probar.');
+          return;
+        }
+        this._blankTreeEdited('Objeto controlado al probar.', 'Escena: objeto controlado');
+      });
+      body.querySelector('#blankObjVisible')?.addEventListener('click', () => {
+        if (!game.setSceneObjectVisible(selected.id, !selected.visible)) return;
+        this._blankTreeEdited(selected.visible ? `«${selected.name}» oculto.` : `«${selected.name}» visible.`, 'Escena: visibilidad');
+      });
+      body.querySelector('#blankObjAddChild')?.addEventListener('click', () => {
+        const frame = this.blankFrameChoice || frames[0] || '';
+        if (!frame) { this.onToast('Importa primero una hoja PNG.'); return; }
+        const child = game.addSceneChild(selected.id, frame, {});
+        if (!child) { this.onToast('No se pudo añadir el objeto hijo.'); return; }
+        this.blankSelectedObject = child.id;
+        this._blankTreeEdited(`Objeto «${child.name}» añadido como hijo de «${selected.name}».`, 'Escena: añadir hijo');
+      });
+      body.querySelector('#blankPrefabApply')?.addEventListener('click', () => {
+        const res = game.applyPrefabOverrides(selected.id);
+        if (!res) {
+          this.onToast(game.lastPrefabError || 'No se pudieron aplicar los cambios.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited('Cambios locales aplicados a la plantilla.', 'Escena: aplicar cambios de prefab');
+      });
+      body.querySelector('#blankPrefabRevert')?.addEventListener('click', () => {
+        const res = game.revertPrefabOverrides(selected.id);
+        if (!res) {
+          this.onToast(game.lastPrefabError || 'No se pudieron revertir los cambios.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited('Cambios locales revertidos a la plantilla.', 'Escena: revertir cambios de prefab');
+      });
+      const applyComponentPatch = (patch, label) => {
+        if (!game.updateSceneSprite(selected.id, patch)) {
+          this.onToast('No se pudo actualizar el componente del objeto.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited('', label);
+      };
+      const bindComponentNumber = (inputId, section, field, label) => {
+        const input = body.querySelector(inputId);
+        input?.addEventListener('change', () => {
+          const value = parseFloat(input.value);
+          if (!Number.isFinite(value)) { this.refreshBlankScene(); return; }
+          applyComponentPatch({ [section]: { [field]: value } }, label);
+        });
+      };
+      const charModeInput = body.querySelector('#blankCharMode');
+      charModeInput?.addEventListener('change', () => {
+        applyComponentPatch({ character: { mode: charModeInput.value } }, 'Escena: movimiento');
+      });
+      bindComponentNumber('#blankCharSpeed', 'character', 'speed', 'Escena: movimiento');
+      bindComponentNumber('#blankCharGravity', 'character', 'gravity', 'Escena: movimiento');
+      bindComponentNumber('#blankCharJump', 'character', 'jump', 'Escena: movimiento');
+      const colEnabledInput = body.querySelector('#blankColEnabled');
+      colEnabledInput?.addEventListener('change', () => {
+        applyComponentPatch({ collider: { enabled: colEnabledInput.checked } }, 'Escena: colisión');
+      });
+      const colSolidInput = body.querySelector('#blankColSolid');
+      colSolidInput?.addEventListener('change', () => {
+        applyComponentPatch({ collider: { solid: colSolidInput.checked } }, 'Escena: colisión');
+      });
+      bindComponentNumber('#blankColWidth', 'collider', 'width', 'Escena: colisión');
+      bindComponentNumber('#blankColHeight', 'collider', 'height', 'Escena: colisión');
+      const camFollowInput = body.querySelector('#blankCamFollow');
+      camFollowInput?.addEventListener('change', () => {
+        applyComponentPatch({ cameraFollow: { enabled: camFollowInput.checked } }, 'Escena: cámara');
+      });
+      bindComponentNumber('#blankCamSmooth', 'cameraFollow', 'smooth', 'Escena: cámara');
+      bindComponentNumber('#blankCamOffsetX', 'cameraFollow', 'offsetX', 'Escena: cámara');
+      bindComponentNumber('#blankCamOffsetY', 'cameraFollow', 'offsetY', 'Escena: cámara');
+    }
+
+    for (const btn of body.querySelectorAll('[data-blank-action-key]')) {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.blankActionKey;
+        const input = this.engine?.input;
+        if (!input || typeof input.captureKey !== 'function') {
+          this.onToast('La captura de teclado no está disponible.');
+          return;
+        }
+        const label = PROJECT_ACTION_LABELS[action] || action;
+        btn.textContent = 'Pulsa una tecla…';
+        input.captureKey((code) => {
+          if (this.engine?.input) this.engine.input.blockGameInput = true;
+          if (!code) { this.refreshBlankScene(); return; }
+          const next = typeof game.updateActionBinding === 'function'
+            ? game.updateActionBinding(action, { keys: [code] })
+            : null;
+          if (!next) {
+            this.onToast('No se pudo actualizar la acción.');
+            this.refreshBlankScene();
+            return;
+          }
+          this._blankTreeEdited(`Tecla de ${label} actualizada.`, 'Escena: acción de teclado');
+        });
+      });
+    }
+    for (const select of body.querySelectorAll('[data-blank-action-pad]')) {
+      select.addEventListener('change', () => {
+        const action = select.dataset.blankActionPad;
+        const buttons = select.value === '' ? [] : [Number(select.value)];
+        const label = PROJECT_ACTION_LABELS[action] || action;
+        const next = typeof game.updateActionBinding === 'function'
+          ? game.updateActionBinding(action, { buttons })
+          : null;
+        if (!next) { this.refreshBlankScene(); return; }
+        this._blankTreeEdited(`Mando de ${label} actualizado.`, 'Escena: acción de mando');
+      });
+    }
+    for (const select of body.querySelectorAll('[data-blank-action-touch]')) {
+      select.addEventListener('change', () => {
+        const action = select.dataset.blankActionTouch;
+        const label = PROJECT_ACTION_LABELS[action] || action;
+        const next = typeof game.updateActionBinding === 'function'
+          ? game.updateActionBinding(action, { touch: select.value })
+          : null;
+        if (!next) { this.refreshBlankScene(); return; }
+        this._blankTreeEdited(`Control táctil de ${label} actualizado.`, 'Escena: acción táctil');
+      });
     }
   }
 
@@ -618,6 +1466,99 @@ export class Studio {
     if (this.openState && this.rightTab === 'inspector') {
       const body = this._q('#studioRightBody');
       if (body) this._renderInspector(body);
+    }
+  }
+
+  _onGraphEdited(label, key) {
+    try { this.game?.setRuleGraph?.(this.graph.getState()); } catch (err) { /* reglas fuera del juego */ }
+    this._recordHistory(label || 'Reglas: cambiar grafo', 'reglas', key || '');
+    this.onLive?.();
+  }
+
+  _ruleValidationContext() {
+    if (!this.isBlankProject() || typeof this.game?.getScene !== 'function') return {};
+    let state = null;
+    try { state = this.game.getScene(); } catch (err) { return {}; }
+    if (!state || !Array.isArray(state.scenes)) return {};
+    const active = state.scenes.find((s) => s.id === state.activeSceneId) || state.scenes[0] || null;
+    const objects = [];
+    for (const scene of state.scenes) {
+      for (const obj of scene.objects || []) {
+        objects.push({ id: obj.id, name: obj.name, sceneId: scene.id, sceneName: scene.name, visible: obj.visible !== false });
+      }
+    }
+    return {
+      sceneId: active?.id || '',
+      sceneObjects: active ? active.objects.map((o) => ({ id: o.id, name: o.name, visible: o.visible !== false })) : [],
+      allObjects: objects,
+      objects,
+      scenes: state.scenes.map((s) => ({ id: s.id, name: s.name })),
+      prefabs: (state.prefabs || []).map((p) => ({ id: p.id, name: p.name })),
+      controlledId: active?.controlledId || '',
+    };
+  }
+
+  _ruleFieldsHtml(node) {
+    const cfg = normalizeRuleConfig(node.kind, node.config);
+    const field = (label, control) => `<div class="field-row studio-rule-field"><label>${esc(label)}</label>${control}</div>`;
+    const numInput = (key, label, step = '0.1') => field(label, `<input type="number" step="${step}" data-rule-field="${key}" value="${esc(cfg[key])}" data-focusable>`);
+    const textInput = (key, label, placeholder = '') => field(label, `<input type="text" maxlength="30" data-rule-field="${key}" value="${esc(cfg[key])}" placeholder="${esc(placeholder)}" data-focusable>`);
+    const selectInput = (key, label, options, placeholder = '') => {
+      const list = [];
+      if (placeholder) list.push({ value: '', label: placeholder });
+      for (const opt of options) list.push(opt);
+      if (cfg[key] && !list.some((o) => o.value === cfg[key])) list.push({ value: cfg[key], label: `${cfg[key]} (actual)` });
+      return field(label, `<select data-rule-field="${key}" data-focusable>${list.map((o) => `<option value="${esc(o.value)}"${o.value === cfg[key] ? ' selected' : ''}>${esc(o.label)}</option>`).join('')}</select>`);
+    };
+    const ctx = this._ruleValidationContext();
+    const objects = ctx.objects || [];
+    const objectOptions = objects.map((o) => ({ value: o.id, label: `${o.name || o.id} · ${o.id}${o.sceneName ? ` (${o.sceneName})` : ''}` }));
+    const prefabs = ctx.prefabs || [];
+    const scenes = ctx.scenes || [];
+    switch (node.kind) {
+      case 'event_start':
+        return '<p class="muted">Se ejecuta una vez al comenzar la escena o la prueba.</p>';
+      case 'event_input':
+        return selectInput('action', 'Acción', PROJECT_ACTIONS.map((a) => ({ value: a, label: PROJECT_ACTION_LABELS[a] || a })));
+      case 'event_contact':
+        return `${selectInput('target', 'Objeto objetivo', objectOptions, 'Elige un objeto')}
+          ${objects.length ? '<p class="muted">Se activa al tocar ese objeto con el objeto controlado.</p>' : '<p class="muted">Crea antes un objeto en Escena para elegir el objetivo.</p>'}`;
+      case 'event_timer':
+        return `${numInput('seconds', 'Segundos', '0.1')}
+          <label class="studio-rule-check"><input type="checkbox" data-rule-field="repeat"${cfg.repeat ? ' checked' : ''} data-focusable> Repetir cada vez</label>`;
+      case 'condition_variable':
+        return `${textInput('variable', 'Variable', 'puntos')}
+          ${selectInput('op', 'Comparación', RULE_OPERATORS.map((op) => ({ value: op, label: `${op} (${RULE_OPERATOR_LABELS[op] || op})` })))}
+          ${numInput('value', 'Valor', '1')}`;
+      case 'action_move':
+        return `${selectInput('target', 'Objeto', [{ value: '@controlled', label: 'Objeto controlado' }, ...objectOptions])}
+          ${numInput('dx', 'Desplazamiento X')}
+          ${numInput('dy', 'Desplazamiento Y')}`;
+      case 'action_score':
+        return `${textInput('variable', 'Variable', 'puntos')}
+          ${numInput('amount', 'Cantidad', '1')}`;
+      case 'action_spawn_prefab':
+        return `${selectInput('prefab', 'Prefab', prefabs.map((p) => ({ value: p.id, label: `${p.name || p.id} · ${p.id}` })), 'Elige un prefab')}
+          ${numInput('dx', 'Desfase X desde el controlado')}
+          ${numInput('dy', 'Desfase Y desde el controlado')}
+          ${prefabs.length ? '' : '<p class="muted">Crea antes un prefab en Escena → Prefabs.</p>'}`;
+      case 'action_change_scene':
+        return `${selectInput('scene', 'Escena de destino', scenes.map((s) => ({ value: s.id, label: `${s.name || s.id} · ${s.id}` })), 'Elige una escena')}`;
+      default:
+        return '';
+    }
+  }
+
+  _bindRuleControls(body, node) {
+    for (const el of body.querySelectorAll('[data-rule-field]')) {
+      el.addEventListener('change', () => {
+        const key = el.dataset.ruleField;
+        const value = el.type === 'checkbox' ? !!el.checked : (el.type === 'number' ? Number(el.value) : el.value);
+        const updated = this.graph?.updateRuleConfig?.(node.id, { [key]: value });
+        if (!updated) return;
+        this.onLive?.();
+        if (this.openState && this.rightTab === 'inspector') this._renderInspector(body);
+      });
     }
   }
 
@@ -686,12 +1627,16 @@ export class Studio {
       name: this.projectName,
       map: this._cloneJson(() => this._captureHistoryMap()),
       data: this._cloneJson(() => this.game.data),
+      actions: this._cloneJson(() => (typeof this.game?.getActionBindings === 'function' ? this.game.getActionBindings() : null)),
+      resources: this._cloneJson(() => (this.resourceLibrary ? this.resourceLibrary.toJSON() : null)),
+      blankScene: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getScene === 'function' ? this.game.getScene() : null)),
       ui: this.editor ? {
         layout: this.editor.uiLayoutText,
         hudTargets: [...(this.editor.hudTargets || [])],
         theme: this.ui?.theme || null,
       } : null,
       shaderGraph: this._cloneJson(() => this.shaderGraph?.getState?.()),
+      graph: this._cloneJson(() => this.graph?.getState?.()),
       atlasImports: this._cloneJson(() => this.editor?.getAtlasImports?.() || []),
       gallery: this._cloneJson(() => this.gallery?.toJSON?.()),
     };
@@ -813,6 +1758,21 @@ export class Studio {
     if (!snapshot || typeof snapshot !== 'object') return;
     if (snapshot.map) this._applyHistoryMap(snapshot.map);
     if (snapshot.data) this._applyHistoryData(snapshot.data);
+    if (snapshot.actions && typeof this.game?.setActionBindings === 'function') {
+      try { this.game.setActionBindings(snapshot.actions); }
+      catch (err) { this.log(`No se pudieron restaurar las acciones: ${err.message}`, 'err'); }
+    }
+    if (snapshot.resources && typeof snapshot.resources === 'object') {
+      this.resourceLibrary = new ResourceLibrary(snapshot.resources);
+      if (this.openState && this.rightTab === 'resources') {
+        const body = this._q('#studioRightBody');
+        if (body) this._renderResources(body);
+      }
+    }
+    if (snapshot.blankScene && this.isBlankProject() && typeof this.game?.applyScene === 'function') {
+      try { this.game.applyScene(snapshot.blankScene); }
+      catch (err) { this.log(`No se pudo restaurar la escena 2D: ${err.message}`, 'err'); }
+    }
     if (snapshot.ui && this.editor) {
       const ui = snapshot.ui;
       if (typeof ui.layout === 'string') this.editor.uiLayoutText = ui.layout;
@@ -827,6 +1787,14 @@ export class Studio {
     if (snapshot.shaderGraph) {
       try { this.shaderGraph?.setState(snapshot.shaderGraph); }
       catch (err) { this.log(`No se pudo restaurar el Shader Graph: ${err.message}`, 'err'); }
+    }
+    if (snapshot.graph) {
+      try {
+        this.graph?.setState(snapshot.graph);
+        this.game?.setRuleGraph?.(this.graph?.getState ? this.graph.getState() : snapshot.graph);
+      } catch (err) {
+        this.log(`No se pudo restaurar el grafo de reglas: ${err.message}`, 'err');
+      }
     }
     if (Array.isArray(snapshot.atlasImports) && this.editor?.applyAtlasImports) {
       this.editor.applyAtlasImports(snapshot.atlasImports, { silent: true }).catch((err) => {
@@ -866,6 +1834,7 @@ export class Studio {
   }
 
   undo() {
+    if (this.testSession?.active) this.stopTest();
     const done = this.history?.undo();
     if (!done) { this.onToast('Nada que deshacer.'); return false; }
     this.log(`Deshecho: ${done.label} (${done.domain}).`, 'warn');
@@ -876,6 +1845,7 @@ export class Studio {
   }
 
   redo() {
+    if (this.testSession?.active) this.stopTest();
     const done = this.history?.redo();
     if (!done) { this.onToast('Nada que rehacer.'); return false; }
     this.log(`Rehecho: ${done.label} (${done.domain}).`, 'ok');
@@ -1127,6 +2097,7 @@ export class Studio {
     body.querySelector('#verRedo')?.addEventListener('click', () => this.redo());
     for (const b of body.querySelectorAll('[data-hist]')) {
       b.addEventListener('click', () => {
+        if (this.testSession?.active) this.stopTest();
         const done = this.history?.jump(Number(b.dataset.hist));
         if (!done) return;
         const verb = done.undone ? 'Deshecho' : 'Rehecho';
@@ -1179,6 +2150,11 @@ export class Studio {
   onLive() {
     if (!this.engine || !this.game) return;
     this._fitViewport();
+    const ruleState = typeof this.game.getRuleState === 'function' ? this.game.getRuleState() : null;
+    const hasRules = [...this.graph.nodes.values()].some((n) => isRuleNodeKind(n.kind));
+    const ruleValidation = hasRules && this.graph?.validateRules ? this.graph.validateRules() : null;
+    if (ruleState?.active && this.graph?.setActiveNodes) this.graph.setActiveNodes(ruleState.activeNodeIds || []);
+    else if (this.graph?.setActiveNodes) this.graph.setActiveNodes([]);
     this.graph.updateLive({
       engine: this.engine, game: this.game, audio: this.audio,
       aiEnabled: this.ai.enabled, errorCount: this.diagnostics?.count() || 0,
@@ -1191,10 +2167,14 @@ export class Studio {
     if (eb) { eb.textContent = `${errs} ${errs === 1 ? 'error' : 'errores'}`; eb.className = `pill${errs ? ' bad' : ''}`; }
     const ab = this._q('#studioAiBadge');
     if (ab) { ab.textContent = this.ai.enabled ? 'IA activa' : 'IA pausada'; ab.className = `pill${this.ai.enabled ? ' good' : ''}`; }
-    set('studioGraphInfo', `${this.graph.nodes.size} nodos · ${this.graph.edges.length} conexiones`);
+    const ruleIssues = ruleValidation?.issues?.length || 0;
+    set('studioGraphInfo', `${this.graph.nodes.size} nodos · ${this.graph.edges.length} conexiones${ruleIssues ? ` · ${ruleIssues} regla${ruleIssues === 1 ? '' : 's'} por corregir` : ''}${ruleState?.active ? ` · ${ruleState.activeNodeIds?.length || 0} activos` : ''}`);
     if (this.isBlankProject()) {
-      const sprites = this.game.scene?.sprites?.length || 0;
-      set('studioViewportInfo', `escena 2D · ${sprites} sprite${sprites === 1 ? '' : 's'} · ${Math.round(this.engine.fps || 60)} FPS · ${this.engine.renderer?.drawCalls || 0} draw calls`);
+      const sprites = this.game.testing && this.game.testSandbox
+        ? (this.game.testSandbox.scene?.sprites?.length || 0)
+        : (this.game.scene?.sprites?.length || 0);
+      const label = this.game.testing ? 'prueba 2D' : 'escena 2D';
+      set('studioViewportInfo', `${label} · ${sprites} sprite${sprites === 1 ? '' : 's'} · ${Math.round(this.engine.fps || 60)} FPS · ${this.engine.renderer?.drawCalls || 0} draw calls`);
     } else {
       set('studioViewportInfo', `${Math.round(this.engine.fps || 60)} FPS · ${this.engine.renderer?.drawCalls || 0} draw calls · ${this.engine.stream?.stats.loaded || 0} chunks`);
     }
@@ -1203,6 +2183,7 @@ export class Studio {
       const live = this._q('#studioInspectorLive');
       if (live) live.textContent = this._nodeLiveText(this.graph.selectedNode());
     }
+    this._refreshTestBar();
   }
 
   onDiagnosticsChange() {
@@ -1229,17 +2210,30 @@ export class Studio {
     }
     const edges = this.graph.edges.filter((e) => e.a === node.id || e.b === node.id).length;
     const stats = this._nodeLiveText(node);
+    const meta = isRuleNodeKind(node.kind) ? ruleNodeMeta(node.kind) : null;
+    const ruleValidation = this.graph.validation || (this.graph.validateRules ? this.graph.validateRules() : null);
+    const ruleIssues = ruleValidation?.issues || [];
     body.innerHTML = `
       <div class="studio-insp-head">
-        <span class="studio-node-dot" style="background:${node.kind === 'custom' ? '#b8e5cf' : 'var(--forest)'}"></span>
-        <div><strong>${node.title}</strong><small>${node.kind} · nodo ${node.id}</small></div>
+        <span class="studio-node-dot" style="background:${meta?.color || (node.kind === 'custom' ? '#b8e5cf' : 'var(--forest)')}"></span>
+        <div><strong>${esc(node.title)}</strong><small>${esc(meta ? `${meta.label} · ${node.kind}` : node.kind)} · nodo ${esc(node.id)}</small></div>
       </div>
       <div class="studio-insp-section">
         <h3>En vivo</h3>
-        <p id="studioInspectorLive" class="studio-live-value">${stats}</p>
+        <p id="studioInspectorLive" class="studio-live-value">${esc(stats)}</p>
         <div class="stat-line"><span>Conexiones</span><b>${edges}</b></div>
         <div class="stat-line"><span>Posición en grafo</span><b>${Math.round(node.x)}, ${Math.round(node.y)}</b></div>
       </div>
+      ${ruleIssues.length ? `<div class="studio-insp-section" id="studioRuleValidation">
+        <h3>Reglas · ${ruleIssues.length} aviso${ruleIssues.length === 1 ? '' : 's'}</h3>
+        <ul class="studio-rule-issues">${ruleIssues.slice(0, 8).map((it) => `<li${it.nodeId === node.id ? ' class="current"' : ''}>${esc(it.message)}</li>`).join('')}</ul>
+      </div>` : ''}
+      ${meta ? `<div class="studio-insp-section" id="studioRuleConfig">
+        <h3>${esc(meta.category === 'event' ? 'Evento' : meta.category === 'condition' ? 'Condición' : 'Acción')} · ${esc(meta.label)}</h3>
+        <p class="muted">${esc(meta.description)}</p>
+        ${this._ruleFieldsHtml(node)}
+        <p class="muted">${esc(ruleNodeSummary(node))}</p>
+      </div>` : ''}
       <div class="studio-insp-section">
         <h3>Acciones del nodo</h3>
         <div class="tool-row" id="studioNodeActions"></div>
@@ -1251,6 +2245,7 @@ export class Studio {
       </div>
       <p class="muted">Los valores se actualizan en tiempo real. El grafo está vinculado al motor, al juego y al copiloto IA.</p>
     `;
+    if (meta) this._bindRuleControls(body, node);
     const actions = body.querySelector('#studioNodeActions');
     const add = (label, fn) => {
       const b = document.createElement('button');
@@ -1313,10 +2308,13 @@ export class Studio {
     body.querySelector('#studioNodeRename')?.addEventListener('click', () => {
       const input = body.querySelector('#studioNodeTitle');
       const title = (input?.value || '').trim() || node.title;
-      node.title = title;
-      this.graph.refresh();
+      const renamed = this.graph.renameNode ? this.graph.renameNode(node.id, title) : node;
+      if (!this.graph.renameNode) {
+        node.title = title;
+        this.graph.refresh();
+      }
       this.graph.select(node.id);
-      this.onToast(`Nodo renombrado: ${title}`);
+      this.onToast(`Nodo renombrado: ${renamed?.title || title}`);
       this.onLive();
     });
   }
@@ -1798,12 +2796,791 @@ export class Studio {
     el.scrollTop = el.scrollHeight;
   }
 
+  // ---------- Recursos del proyecto: carpetas, referencias y archivos ----------
+  _ensureResources() {
+    if (!this.resourceLibrary) this.resourceLibrary = new ResourceLibrary();
+    return this.resourceLibrary;
+  }
+
+  _refreshResourcesPanel() {
+    if (this.openState && this.rightTab === 'resources') {
+      const body = this._q('#studioRightBody');
+      if (body) this._renderResources(body);
+    }
+  }
+
+  _currentEngineCodeValue() {
+    if (typeof this.engineCode?.getCode === 'function') {
+      try { return String(this.engineCode.getCode() || ''); } catch (err) { return ''; }
+    }
+    return typeof this.game?.engineCode === 'string' ? this.game.engineCode : '';
+  }
+
+  _currentCustomModValue() {
+    try {
+      if (typeof localStorage !== 'undefined') return String(localStorage.getItem('probon.mod.custom') || '');
+    } catch (err) { /* sin almacenamiento */ }
+    return '';
+  }
+
+  _setCustomModCode(code) {
+    const text = typeof code === 'string' ? code : '';
+    try {
+      if (typeof localStorage !== 'undefined') {
+        if (text) localStorage.setItem('probon.mod.custom', text);
+        else localStorage.removeItem('probon.mod.custom');
+      }
+    } catch (err) { /* ignorar */ }
+    if (!this.mods) return;
+    if (text) {
+      if (typeof this.mods.get === 'function' && this.mods.get('custom')) this.mods.reload?.('custom', text);
+      else this.mods.addCustom?.(text, 'Mod personalizado');
+    } else if (typeof this.mods.get === 'function' && this.mods.get('custom')) {
+      this.mods.removeMod?.('custom');
+    }
+  }
+
+  _loadProjectResources(project) {
+    const lib = new ResourceLibrary(project?.resources || null);
+    const hasImages = lib.items.some((item) => item.type === 'image');
+    if (!hasImages && Array.isArray(project?.atlasImports)) {
+      for (const rec of project.atlasImports) {
+        if (!rec || typeof rec !== 'object') continue;
+        if (typeof rec.imageDataURL === 'string' && typeof rec.jsonText === 'string') lib.upsertImageFromAtlas(rec);
+      }
+    }
+    if (project?.sdfFonts && Array.isArray(project.sdfFonts.fonts)) {
+      for (const def of project.sdfFonts.fonts) if (def && typeof def === 'object') lib.upsertFont(def);
+    }
+    if (typeof project?.engineCode === 'string') lib.syncScript('engine', project.engineCode, 'Código del motor');
+    const projectMode = normalizeProjectMode(project?.mode ?? this.game?.mode);
+    if (typeof project?.customMod === 'string' && (project.customMod || projectMode !== PROJECT_MODE_BLANK)) {
+      lib.syncScript('custom', project.customMod, 'Mod personalizado');
+    }
+    this.resourceLibrary = lib;
+    this.resourceFolderId = 'all';
+    this.resourceSearch = '';
+    this.resourceTypeFilter = 'all';
+    this.resourceSelectedId = '';
+    this.resourceDeleteId = '';
+    this.resourceReplacementId = '';
+    return lib;
+  }
+
+  _atlasImportsForProject(project, lib) {
+    const imageItems = lib ? lib.items.filter((item) => item.type === 'image') : [];
+    if (project && project.resources && imageItems.length) return lib.toAtlasImports();
+    return Array.isArray(project?.atlasImports) ? project.atlasImports : [];
+  }
+
+  _syncResourcesFromRuntime(lib = this._ensureResources()) {
+    if (!lib) return lib;
+    const editor = this.editor;
+    const records = Array.isArray(editor?.atlasImports)
+      ? editor.atlasImports
+      : (typeof editor?.getAtlasImports === 'function' ? editor.getAtlasImports() : []);
+    for (const rec of Array.isArray(records) ? records : []) {
+      if (!rec || typeof rec !== 'object') continue;
+      if (typeof rec.imageDataURL !== 'string' || typeof rec.jsonText !== 'string') continue;
+      const item = lib.upsertImageFromAtlas(rec);
+      if (item && rec.resourceId !== item.id) {
+        try { rec.resourceId = item.id; } catch (err) { /* registro de solo lectura */ }
+      }
+    }
+    if (this.ui && typeof this.ui.getFontsState === 'function') {
+      const state = this.ui.getFontsState();
+      for (const def of Array.isArray(state?.fonts) ? state.fonts : []) {
+        if (def && typeof def === 'object') lib.upsertFont(def);
+      }
+    }
+    const hasEngineCode = typeof this.engineCode?.getCode === 'function' || typeof this.game?.engineCode === 'string';
+    if (hasEngineCode) lib.syncScript('engine', this._currentEngineCodeValue(), 'Código del motor');
+    if (!this.isBlankProject()) lib.syncScript('custom', this._currentCustomModValue(), 'Mod personalizado');
+    return lib;
+  }
+
+  _resourceContext() {
+    const scene = this.isBlankProject() && typeof this.game?.getScene === 'function' ? this.game.getScene() : null;
+    return {
+      scene,
+      uiLayoutText: this.editor?.uiLayoutText || '',
+      uiDefaultFont: this.ui?.sdfDefault || '',
+    };
+  }
+
+  resourceUsages(id) {
+    const lib = this.resourceLibrary;
+    if (!lib) return [];
+    return collectResourceUsages(lib, id, this._resourceContext());
+  }
+
+  _applySceneResourceChange(mutator) {
+    if (!this.isBlankProject() || typeof this.game?.getScene !== 'function' || typeof this.game?.applyScene !== 'function') return 0;
+    const scene = this.game.getScene();
+    let changed = 0;
+    try { changed = mutator(scene) || 0; } catch (err) { return 0; }
+    if (!changed) return 0;
+    this.game.applyScene(scene);
+    this.game._hudDirty = true;
+    if (this.openState && this.rightTab === 'escena') this.refreshBlankScene?.();
+    return changed;
+  }
+
+  _touchedResources(label = '') {
+    if (label) this._recordHistory(label, 'recursos');
+    this.onLive?.();
+    this._refreshResourcesPanel();
+  }
+
+  addResourceFolder(name, parentId = '') {
+    const lib = this._ensureResources();
+    const folder = lib.addFolder(name, parentId);
+    if (!folder) {
+      this.onToast?.('No se pudo crear la carpeta: se alcanzó el límite o está vacía.');
+      return null;
+    }
+    this._touchedResources(`Recursos: crear carpeta «${folder.name}»`);
+    return folder;
+  }
+
+  renameResourceFolder(id, name) {
+    const lib = this._ensureResources();
+    if (!lib.renameFolder(id, name)) return false;
+    this._touchedResources('Recursos: renombrar carpeta');
+    return true;
+  }
+
+  moveResourceFolder(id, parentId = '') {
+    const lib = this._ensureResources();
+    if (!lib.moveFolder(id, parentId)) {
+      this.onToast?.('No se puede mover la carpeta dentro de sí misma.');
+      return false;
+    }
+    this._touchedResources('Recursos: mover carpeta');
+    return true;
+  }
+
+  deleteResourceFolder(id) {
+    const lib = this._ensureResources();
+    if (!lib.deleteFolder(id)) return false;
+    if (this.resourceFolderId === id) this.resourceFolderId = 'all';
+    this._touchedResources('Recursos: borrar carpeta');
+    return true;
+  }
+
+  addResource(raw) {
+    const lib = this._ensureResources();
+    const item = lib.addItem(raw);
+    if (!item) {
+      this.onToast?.('No se pudo añadir el recurso.');
+      return null;
+    }
+    this.resourceSelectedId = item.id;
+    if (item.type === 'font') this._ensureUiFont(item);
+    if (item.type === 'script') this._syncScriptResourceRuntime(item);
+    if (item.type === 'image' && item.dataUrl && item.jsonText) this._registerImageResourceInEditor(item);
+    this._touchedResources(`Recursos: añadir ${RESOURCE_TYPE_LABELS[item.type]} «${item.name}»`);
+    return item;
+  }
+
+  renameResource(id, name) {
+    const lib = this._ensureResources();
+    const old = lib.getItem(id);
+    if (!old) return null;
+    const oldName = old.name;
+    const item = lib.renameItem(id, name);
+    if (!item) return null;
+    if (item.name !== oldName && item.type !== 'image') {
+      this._applySceneResourceChange((scene) => renameObjectResourceRefs(scene, item, oldName, item.name));
+    }
+    this._touchedResources(`Recursos: renombrar «${item.name}»`);
+    return item;
+  }
+
+  moveResource(id, folderId = '') {
+    const lib = this._ensureResources();
+    const item = lib.moveItem(id, folderId);
+    if (!item) return null;
+    this._touchedResources(`Recursos: mover «${item.name}»`);
+    return item;
+  }
+
+  updateResourceCode(id, code) {
+    const lib = this._ensureResources();
+    const item = lib.getItem(id);
+    if (!item || item.type !== 'script') return null;
+    const updated = lib.updateItem(id, { code: String(code ?? '') });
+    if (!updated) return null;
+    this._syncScriptResourceRuntime(updated);
+    this._touchedResources(`Recursos: editar script «${updated.name}»`);
+    return updated;
+  }
+
+  _syncScriptResourceRuntime(item) {
+    if (!item || item.type !== 'script') return;
+    if (item.scriptId === 'engine') {
+      this.engineCode?.setCode?.(item.code);
+      if (this.game && typeof this.game === 'object') this.game.engineCode = item.code;
+    } else if (item.scriptId === 'custom') {
+      this._setCustomModCode(item.code);
+    }
+  }
+
+  _ensureUiFont(item) {
+    if (!item || item.type !== 'font' || !this.ui || !item.fontId || !item.fontData) return false;
+    try {
+      const list = typeof this.ui.listSDFFonts === 'function' ? this.ui.listSDFFonts() : [];
+      if (Array.isArray(list) && list.some((f) => f.id === item.fontId)) return false;
+      const font = SDFFont.fromJSON(item.fontData);
+      font.id = item.fontId;
+      this.ui.registerSDFFont?.(item.fontId, font, { auto: false });
+      return true;
+    } catch (err) {
+      this.log(`Fuente «${item.name}»: ${err.message}`, 'err');
+      return false;
+    }
+  }
+
+  _removeUiFont(fontId, preferredDefault = '') {
+    const ui = this.ui;
+    if (!ui || !fontId) return;
+    const hasFont = typeof ui.sdfFonts?.has === 'function' && ui.sdfFonts.has(fontId);
+    if (!hasFont) return;
+    const wasDefault = ui.sdfDefault === fontId;
+    ui.removeSDFFont?.(fontId);
+    const wantDefault = preferredDefault && typeof ui.sdfFonts?.has === 'function' && ui.sdfFonts.has(preferredDefault)
+      ? preferredDefault
+      : '';
+    if ((wasDefault || (wantDefault && ui.sdfDefault !== wantDefault)) && wantDefault) {
+      ui.setDefaultSDFFont?.(wantDefault);
+    }
+  }
+
+  _removeEditorAtlasResource(item) {
+    const editor = this.editor;
+    if (!editor || !Array.isArray(editor.atlasImports) || !item) return;
+    const before = editor.atlasImports.length;
+    editor.atlasImports = editor.atlasImports.filter((rec) => {
+      if (!rec || typeof rec !== 'object') return true;
+      if (rec.resourceId === item.id) return false;
+      if (!rec.resourceId && item.atlasName && rec.name === item.atlasName) return false;
+      return true;
+    });
+    if (editor.atlasImports.length !== before) editor._refreshImportAtlasUi?.();
+  }
+
+  _registerImageResourceInEditor(item) {
+    const editor = this.editor;
+    if (!editor || !item || item.type !== 'image' || !item.dataUrl || !item.jsonText) return;
+    if (typeof editor._registerAtlasRecord === 'function' && typeof editor._rememberAtlasImport === 'function' && typeof Image !== 'undefined') {
+      const rec = {
+        resourceId: item.id,
+        name: item.atlasName || item.name,
+        kind: item.kind || 'aseprite',
+        jsonName: item.jsonName || '',
+        jsonText: item.jsonText,
+        imageDataURL: item.dataUrl,
+        frameNames: item.frameNames.slice(),
+      };
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const res = editor._registerAtlasRecord(rec, img);
+          if (Array.isArray(res?.names)) rec.frameNames = res.names;
+          editor._rememberAtlasImport(rec);
+          editor._refreshImportAtlasUi?.();
+          this._refreshResourcesPanel?.();
+        } catch (err) {
+          this.log(`No se pudo registrar la imagen «${item.name}»: ${err.message}`, 'err');
+        }
+      };
+      img.onerror = () => this.log(`No se pudo decodificar la imagen «${item.name}».`, 'err');
+      img.src = item.dataUrl;
+      return;
+    }
+    if (typeof editor.applyAtlasImports === 'function' && this.resourceLibrary) {
+      try {
+        const res = editor.applyAtlasImports(this.resourceLibrary.toAtlasImports());
+        if (res && typeof res.catch === 'function') res.catch((err) => this.log(`Atlas de recursos: ${err.message}`, 'err'));
+      } catch (err) { this.log(`Atlas de recursos: ${err.message}`, 'err'); }
+    }
+  }
+
+  deleteResource(id, replacementId = '') {
+    const lib = this._ensureResources();
+    const old = lib.getItem(id);
+    if (!old) return false;
+    let replacement = null;
+    if (replacementId) {
+      replacement = lib.getItem(replacementId);
+      if (!replacement || replacement.id === id || replacement.type !== old.type) {
+        this.onToast?.('Elige otro recurso del mismo tipo para sustituirlo.');
+        return false;
+      }
+    }
+    const label = old.name;
+    const oldForReplace = JSON.parse(JSON.stringify(old));
+    if (old.type === 'script' && replacement && (old.scriptId === 'engine' || old.scriptId === 'custom')) {
+      const updated = lib.updateItem(replacement.id, { scriptId: old.scriptId });
+      if (updated) replacement = updated;
+    }
+    const newForReplace = replacement ? JSON.parse(JSON.stringify(replacement)) : null;
+    this._applySceneResourceChange((scene) => replaceSceneResourceReferences(scene, oldForReplace, newForReplace));
+    if (old.type === 'font') {
+      if (replacement) this._ensureUiFont(replacement);
+      const newFontId = replacement ? (replacement.fontId || '') : '';
+      if (this.editor) {
+        const nextLayout = replaceFontInUiLayout(this.editor.uiLayoutText || '', old.fontId, newFontId);
+        if (nextLayout !== this.editor.uiLayoutText) {
+          this.editor.uiLayoutText = nextLayout;
+          this.editor.refreshUiTab?.();
+          this.editor.applyUiHud?.();
+        }
+      }
+      this._removeUiFont(old.fontId, newFontId);
+    }
+    if (old.type === 'script') {
+      if (old.scriptId === 'engine') {
+        const code = replacement ? replacement.code : '';
+        this.engineCode?.setCode?.(code);
+        if (this.game && typeof this.game === 'object') this.game.engineCode = code;
+      } else if (old.scriptId === 'custom') {
+        const code = replacement ? replacement.code : '';
+        this._setCustomModCode(code);
+      }
+    }
+    if (old.type === 'image') this._removeEditorAtlasResource(old);
+    lib.removeItem(id);
+    if (this.resourceSelectedId === id) this.resourceSelectedId = replacement ? replacement.id : '';
+    if (this.resourceDeleteId === id) {
+      this.resourceDeleteId = '';
+      this.resourceReplacementId = '';
+    }
+    this._touchedResources(`Recursos: borrar «${label}»${replacement ? ` y sustituir por «${replacement.name}»` : ''}`);
+    this.onToast?.(replacement ? `Recurso «${label}» sustituido por «${replacement.name}».` : `Recurso «${label}» borrado.`);
+    return true;
+  }
+
+  _resourceThumbHtml(item) {
+    if (item.type === 'image' && item.dataUrl) return `<img class="resource-thumb-img" src="${esc(item.dataUrl)}" alt="" loading="lazy">`;
+    if (item.type === 'image') return `<span class="resource-thumb-ico">${icon('image')}</span>`;
+    if (item.type === 'sound') return `<span class="resource-thumb-ico">${icon('mic')}</span>`;
+    if (item.type === 'font') return `<span class="resource-thumb-font">Aa</span>`;
+    return `<span class="resource-thumb-ico">${icon('code')}</span>`;
+  }
+
+  _resourceSummary(item) {
+    if (item.type === 'image') {
+      const frames = item.frameNames?.length || 0;
+      const size = item.width && item.height ? ` · ${item.width}×${item.height}` : '';
+      return `${frames} frame${frames === 1 ? '' : 's'}${size}`;
+    }
+    if (item.type === 'sound') {
+      const sizeText = item.size ? ` · ${Math.max(1, Math.round(item.size / 1024))} KB` : '';
+      return `Audio${sizeText}`;
+    }
+    if (item.type === 'font') return `${item.glyphs || 0} glifos${item.fontId ? ` · ${item.fontId}` : ''}`;
+    const lines = String(item.code || '').split('\n').length;
+    return `${lines} línea${lines === 1 ? '' : 's'}${item.scriptId ? ` · ${item.scriptId}` : ''}`;
+  }
+
+  _readResourceFileDataUrl(file) {
+    return new Promise((resolve, reject) => {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+        reader.readAsDataURL(file);
+      } catch (err) { reject(err); }
+    });
+  }
+
+  _readResourceFileText(file) {
+    if (file && typeof file.text === 'function') return file.text();
+    return new Promise((resolve, reject) => {
+      try {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+        reader.readAsText(file);
+      } catch (err) { reject(err); }
+    });
+  }
+
+  _measureResourceImage(dataUrl) {
+    return new Promise((resolve, reject) => {
+      if (typeof Image === 'undefined') { reject(new Error('No hay decodificador de imágenes.')); return; }
+      const img = new Image();
+      img.onload = () => resolve({ width: img.naturalWidth || img.width || 0, height: img.naturalHeight || img.height || 0, image: img });
+      img.onerror = () => reject(new Error('La imagen no se pudo decodificar.'));
+      img.src = dataUrl;
+    });
+  }
+
+  _uniqueResourceFramePrefix(fileName, lib) {
+    let base = String(fileName || 'imagen').replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_+|_+$/g, '');
+    if (!base) base = 'imagen';
+    if (!/^[a-zA-Z]/.test(base)) base = `img_${base}`;
+    const used = new Set();
+    for (const item of lib?.items || []) {
+      for (const frame of item.frameNames || []) used.add(frame);
+    }
+    let prefix = base;
+    let n = 2;
+    while ([...used].some((f) => f === `${prefix}_01` || f.startsWith(`${prefix}_`))) {
+      prefix = `${base}_${n}`;
+      n++;
+    }
+    return prefix.slice(0, 40);
+  }
+
+  _resourceCurrentFolderId() {
+    return this.resourceFolderId !== 'all' && this.resourceFolderId !== '' && this.resourceLibrary?.getFolder(this.resourceFolderId)
+      ? this.resourceFolderId
+      : '';
+  }
+
+  _renderResources(body) {
+    if (!body) return;
+    const lib = this._ensureResources();
+    this._syncResourcesFromRuntime(lib);
+    if (this.resourceSelectedId && !lib.getItem(this.resourceSelectedId)) this.resourceSelectedId = '';
+    if (this.resourceDeleteId && !lib.getItem(this.resourceDeleteId)) {
+      this.resourceDeleteId = '';
+      this.resourceReplacementId = '';
+    }
+    if (this.resourceFolderId !== 'all' && this.resourceFolderId !== '' && !lib.getFolder(this.resourceFolderId)) this.resourceFolderId = 'all';
+    if (!RESOURCE_TYPES.includes(this.resourceTypeFilter) && this.resourceTypeFilter !== 'all') this.resourceTypeFilter = 'all';
+    const folders = lib.folders.slice().sort((a, b) => a.name.localeCompare(b.name));
+    const folderName = (id) => (id ? (lib.getFolder(id)?.name || '—') : 'Raíz');
+    const folderCount = (id) => lib.items.filter((item) => (id === 'all' ? true : item.folderId === id)).length;
+    const items = lib.listItems({ search: this.resourceSearch, type: this.resourceTypeFilter, folderId: this.resourceFolderId });
+    const selected = this.resourceSelectedId ? lib.getItem(this.resourceSelectedId) : null;
+    const deleting = this.resourceDeleteId ? lib.getItem(this.resourceDeleteId) : null;
+    const usages = deleting ? collectResourceUsages(lib, deleting.id, this._resourceContext()) : [];
+    const replacements = deleting ? lib.items.filter((item) => item.id !== deleting.id && item.type === deleting.type) : [];
+
+    const folderChips = [
+      `<button type="button" class="resource-folder-chip${this.resourceFolderId === 'all' ? ' active' : ''}" data-resource-folder="all" data-focusable>Todos (${lib.items.length})</button>`,
+      `<button type="button" class="resource-folder-chip${this.resourceFolderId === '' ? ' active' : ''}" data-resource-folder="" data-focusable>Raíz (${folderCount('')})</button>`,
+      ...folders.map((folder) => `<button type="button" class="resource-folder-chip${this.resourceFolderId === folder.id ? ' active' : ''}" data-resource-folder="${esc(folder.id)}" data-focusable>${esc(folder.name)} (${folderCount(folder.id)})</button>`),
+    ].join('');
+
+    const folderRows = folders.map((folder) => {
+      const parentOptions = [
+        `<option value=""${!folder.parentId ? ' selected' : ''}>Sin carpeta (raíz)</option>`,
+        ...folders.filter((other) => other.id !== folder.id).map((other) => `<option value="${esc(other.id)}"${folder.parentId === other.id ? ' selected' : ''}>${esc(other.name)}</option>`),
+      ].join('');
+      return `<div class="resource-folder-row" data-resource-folder-row="${esc(folder.id)}">
+        <input type="text" maxlength="40" value="${esc(folder.name)}" data-resource-folder-rename="${esc(folder.id)}" data-focusable aria-label="Nombre de carpeta">
+        <select data-resource-folder-parent="${esc(folder.id)}" data-focusable aria-label="Carpeta padre de ${esc(folder.name)}">${parentOptions}</select>
+        <button type="button" class="btn ghost small" data-resource-folder-delete="${esc(folder.id)}" data-focusable>Quitar</button>
+      </div>`;
+    }).join('');
+
+    const itemRows = items.map((item) => `<button type="button" class="resource-card${this.resourceSelectedId === item.id ? ' selected' : ''}" data-resource-item="${esc(item.id)}" data-focusable aria-pressed="${this.resourceSelectedId === item.id ? 'true' : 'false'}">
+      <span class="resource-thumb" data-resource-thumb="${esc(item.id)}">${this._resourceThumbHtml(item)}</span>
+      <span class="resource-card-copy">
+        <strong>${esc(item.name)}</strong>
+        <small>${esc(RESOURCE_TYPE_LABELS[item.type] || item.type)} · ${esc(this._resourceSummary(item))}</small>
+        <small>${esc(item.folderId ? folderName(item.folderId) : 'Raíz')} · ${esc(item.id)}</small>
+      </span>
+    </button>`).join('');
+
+    let detailHtml = '<p class="muted">Selecciona un recurso para ver sus datos, moverlo o renombrarlo.</p>';
+    if (selected) {
+      const folderOptions = [
+        `<option value=""${!selected.folderId ? ' selected' : ''}>Raíz</option>`,
+        ...folders.map((folder) => `<option value="${esc(folder.id)}"${selected.folderId === folder.id ? ' selected' : ''}>${esc(folder.name)}</option>`),
+      ].join('');
+      let extra = '';
+      if (selected.type === 'image') {
+        extra = `${selected.dataUrl ? `<img class="resource-detail-img" src="${esc(selected.dataUrl)}" alt="">` : ''}
+          <p class="muted">${esc(this._resourceSummary(selected))}${selected.frameNames.length ? ` · ${esc(selected.frameNames.slice(0, 6).join(', '))}${selected.frameNames.length > 6 ? '…' : ''}` : ''}</p>`;
+      } else if (selected.type === 'sound') {
+        extra = `${selected.dataUrl ? `<audio controls preload="none" src="${esc(selected.dataUrl)}"></audio>` : ''}
+          <p class="muted">${esc(this._resourceSummary(selected))}${selected.mime ? ` · ${esc(selected.mime)}` : ''}</p>`;
+      } else if (selected.type === 'font') {
+        extra = `<p class="muted">${esc(this._resourceSummary(selected))}${selected.atlasWidth ? ` · atlas ${selected.atlasWidth}×${selected.atlasHeight}` : ''}</p>`;
+      } else if (selected.type === 'script') {
+        extra = `<div class="field-row"><label for="resourceScriptCode">Código</label></div>
+          <textarea id="resourceScriptCode" class="code-editor" rows="6" spellcheck="false" data-focusable>${esc(selected.code || '')}</textarea>
+          <p class="muted">${esc(this._resourceSummary(selected))}${selected.fileName ? ` · ${esc(selected.fileName)}` : ''}</p>`;
+      }
+      detailHtml = `<div class="resource-detail" id="resourceDetail" data-resource-detail="${esc(selected.id)}">
+        <h3>Recurso seleccionado</h3>
+        <div class="field-row"><label for="resourceItemName">Nombre</label><input id="resourceItemName" type="text" maxlength="60" value="${esc(selected.name)}" data-focusable></div>
+        <div class="field-row"><label for="resourceItemFolder">Carpeta</label><select id="resourceItemFolder" data-focusable>${folderOptions}</select></div>
+        ${extra}
+        <div class="tool-row"><button type="button" class="btn ghost small" id="resourceDelete" data-focusable>${icon('trash')}<span>Borrar recurso</span></button></div>
+      </div>`;
+    }
+
+    let deleteHtml = '';
+    if (deleting) {
+      const replacementOptions = [
+        `<option value=""${!this.resourceReplacementId ? ' selected' : ''}>Sin sustituir</option>`,
+        ...replacements.map((item) => `<option value="${esc(item.id)}"${this.resourceReplacementId === item.id ? ' selected' : ''}>${esc(item.name)} (${esc(item.id)})</option>`),
+      ].join('');
+      deleteHtml = `<div class="resource-delete-dialog" id="resourceDeleteDialog">
+        <h3>Borrar «${esc(deleting.name)}»</h3>
+        <p class="muted">Objetos y referencias que usan este recurso:</p>
+        ${usages.length ? `<ul class="resource-usage-list">${usages.map((u) => `<li>${esc(u.label)}</li>`).join('')}</ul>` : '<p class="muted">Ningún objeto usa este recurso.</p>'}
+        <div class="field-row"><label for="resourceReplacement">Sustituir por</label><select id="resourceReplacement" data-focusable ${replacements.length ? '' : 'disabled'}>${replacementOptions}</select></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="resourceConfirmDelete" data-focusable>${this.resourceReplacementId ? 'Sustituir y borrar' : 'Borrar'}</button>
+          <button type="button" class="btn ghost small" id="resourceCancelDelete" data-focusable>Cancelar</button>
+        </div>
+      </div>`;
+    }
+
+    const atlasStats = this.engine?.atlas?.stats?.();
+    let atlasUsage = '';
+    if (atlasStats) {
+      const pages = Number(atlasStats.occupiedPages ?? atlasStats.pages ?? 0) || 0;
+      const memoryMB = Number(atlasStats.memoryMB ?? ((atlasStats.memoryBytes || 0) / (1024 * 1024))) || 0;
+      atlasUsage = ` · atlas: ${pages} página${pages === 1 ? '' : 's'} ocupada${pages === 1 ? '' : 's'} · ${memoryMB.toFixed(1)} MB de memoria`;
+    }
+
+    body.innerHTML = `
+      <div class="studio-panel-head">
+        <div><strong>RECURSOS DEL PROYECTO</strong><small>carpetas · búsqueda · referencias y sustituciones${esc(atlasUsage)}</small></div>
+        <span class="badge">${lib.items.length} recurso${lib.items.length === 1 ? '' : 's'}</span>
+      </div>
+      <div class="studio-insp-section blank-scene-section">
+        <div class="field-row"><label for="resourceSearch">Buscar</label><input id="resourceSearch" type="search" value="${esc(this.resourceSearch)}" placeholder="nombre, id, frame…" data-focusable></div>
+        <div class="field-row"><label for="resourceTypeFilter">Tipo</label><select id="resourceTypeFilter" data-focusable>
+          <option value="all"${this.resourceTypeFilter === 'all' ? ' selected' : ''}>Todos</option>
+          ${RESOURCE_TYPES.map((type) => `<option value="${type}"${this.resourceTypeFilter === type ? ' selected' : ''}>${esc(RESOURCE_TYPE_LABELS[type])}</option>`).join('')}
+        </select></div>
+        <div class="field-row"><label for="resourceFolderName">Nueva carpeta</label><input id="resourceFolderName" type="text" maxlength="40" placeholder="Nombre de la carpeta" data-focusable></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="resourceAddFolder" data-focusable>Crear carpeta</button>
+          <button type="button" class="btn ghost small" id="resourceAddScript" data-focusable>Nuevo script</button>
+          <button type="button" class="btn ghost small" id="resourceImportImage" data-focusable>Importar imagen</button>
+          <button type="button" class="btn ghost small" id="resourceImportSound" data-focusable>Importar sonido</button>
+          <button type="button" class="btn ghost small" id="resourceImportFont" data-focusable>Importar fuente</button>
+          <button type="button" class="btn ghost small" id="resourceImportScript" data-focusable>Importar script</button>
+        </div>
+        <input type="file" id="resourceImageFile" accept="image/*" hidden>
+        <input type="file" id="resourceSoundFile" accept="audio/*" hidden>
+        <input type="file" id="resourceFontFile" accept=".json,application/json" hidden>
+        <input type="file" id="resourceScriptFile" accept=".js,.txt,text/plain" hidden>
+      </div>
+      <div class="studio-insp-section blank-scene-section">
+        <h3>Carpetas</h3>
+        <div class="resource-folder-chips">${folderChips}</div>
+        ${folders.length ? `<div class="resource-folder-list">${folderRows}</div>` : '<p class="muted">Sin carpetas todavía.</p>'}
+      </div>
+      <div class="studio-insp-section blank-scene-section">
+        <h3>Recursos (${items.length})</h3>
+        <div class="resource-list" id="resourceList">${itemRows || '<p class="muted">No hay recursos que coincidan.</p>'}</div>
+      </div>
+      <div class="studio-insp-section blank-scene-section">${detailHtml}${deleteHtml}</div>
+    `;
+
+    const searchInput = body.querySelector('#resourceSearch');
+    searchInput?.addEventListener('input', () => {
+      const pos = searchInput.selectionStart;
+      this.resourceSearch = searchInput.value;
+      this._renderResources(body);
+      const next = body.querySelector('#resourceSearch');
+      if (next) {
+        next.focus();
+        try { next.setSelectionRange(pos, pos); } catch (err) { /* sin selección */ }
+      }
+    });
+    const typeSelect = body.querySelector('#resourceTypeFilter');
+    typeSelect?.addEventListener('change', () => {
+      this.resourceTypeFilter = typeSelect.value;
+      this._renderResources(body);
+    });
+    body.querySelector('#resourceAddFolder')?.addEventListener('click', () => {
+      const nameInput = body.querySelector('#resourceFolderName');
+      const folder = this.addResourceFolder(nameInput?.value || '', this._resourceCurrentFolderId());
+      if (!folder) this._renderResources(body);
+    });
+    for (const chip of body.querySelectorAll('[data-resource-folder]')) {
+      chip.addEventListener('click', () => {
+        this.resourceFolderId = chip.dataset.resourceFolder ?? 'all';
+        this._renderResources(body);
+      });
+    }
+    for (const input of body.querySelectorAll('[data-resource-folder-rename]')) {
+      input.addEventListener('change', () => {
+        if (!this.renameResourceFolder(input.dataset.resourceFolderRename, input.value)) this._renderResources(body);
+      });
+    }
+    for (const select of body.querySelectorAll('[data-resource-folder-parent]')) {
+      select.addEventListener('change', () => {
+        if (!this.moveResourceFolder(select.dataset.resourceFolderParent, select.value)) this._renderResources(body);
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-resource-folder-delete]')) {
+      btn.addEventListener('click', () => { this.deleteResourceFolder(btn.dataset.resourceFolderDelete); });
+    }
+    body.querySelector('#resourceAddScript')?.addEventListener('click', () => {
+      const count = lib.items.filter((item) => item.type === 'script').length + 1;
+      this.addResource({ type: 'script', name: `Script ${count}`, folderId: this._resourceCurrentFolderId(), scriptId: '', code: '// Script del proyecto\n', fileName: '' });
+    });
+    const imageFile = body.querySelector('#resourceImageFile');
+    const soundFile = body.querySelector('#resourceSoundFile');
+    const fontFile = body.querySelector('#resourceFontFile');
+    const scriptFile = body.querySelector('#resourceScriptFile');
+    body.querySelector('#resourceImportImage')?.addEventListener('click', () => imageFile?.click());
+    body.querySelector('#resourceImportSound')?.addEventListener('click', () => soundFile?.click());
+    body.querySelector('#resourceImportFont')?.addEventListener('click', () => fontFile?.click());
+    body.querySelector('#resourceImportScript')?.addEventListener('click', () => scriptFile?.click());
+    imageFile?.addEventListener('change', async () => {
+      const file = imageFile.files && imageFile.files[0];
+      imageFile.value = '';
+      if (!file) return;
+      try {
+        const dataUrl = await this._readResourceFileDataUrl(file);
+        const measured = await this._measureResourceImage(dataUrl);
+        if (!(measured.width > 0) || !(measured.height > 0)) throw new Error('La imagen no tiene dimensiones válidas.');
+        const prefix = this._uniqueResourceFramePrefix(file.name, lib);
+        const grid = gridAtlas({ naturalWidth: measured.width, naturalHeight: measured.height }, { prefix, columns: 1, rows: 1, margin: 0, spacing: 0 });
+        const jsonText = JSON.stringify(grid);
+        const frameNames = grid.frames.map((entry) => entry.filename);
+        this.addResource({
+          type: 'image',
+          name: cleanResourceName(String(file.name || 'imagen').replace(/\.[^.]+$/, ''), 'Imagen'),
+          folderId: this._resourceCurrentFolderId(),
+          kind: 'grid',
+          dataUrl,
+          jsonText,
+          jsonName: `${prefix}.json`,
+          atlasName: `grid:${prefix}`,
+          width: measured.width,
+          height: measured.height,
+          frameNames,
+        });
+      } catch (err) {
+        this.onToast?.(`No se pudo importar la imagen: ${err.message}`);
+      }
+    });
+    soundFile?.addEventListener('change', async () => {
+      const file = soundFile.files && soundFile.files[0];
+      soundFile.value = '';
+      if (!file) return;
+      try {
+        const dataUrl = await this._readResourceFileDataUrl(file);
+        this.addResource({
+          type: 'sound',
+          name: cleanResourceName(String(file.name || 'sonido').replace(/\.[^.]+$/, ''), 'Sonido'),
+          folderId: this._resourceCurrentFolderId(),
+          dataUrl,
+          mime: file.type || '',
+          fileName: file.name || '',
+          size: file.size || 0,
+          duration: 0,
+        });
+      } catch (err) {
+        this.onToast?.(`No se pudo importar el sonido: ${err.message}`);
+      }
+    });
+    fontFile?.addEventListener('change', async () => {
+      const file = fontFile.files && fontFile.files[0];
+      fontFile.value = '';
+      if (!file) return;
+      try {
+        const text = await this._readResourceFileText(file);
+        const parsed = JSON.parse(text);
+        const font = SDFFont.fromJSON(parsed);
+        const def = font.toJSON();
+        def.id = font.id;
+        def.name = font.name || font.id;
+        if (this.ui?.registerSDFFont) this.ui.registerSDFFont(font.id, font, { auto: false });
+        const had = lib.findFontByFontId(font.id);
+        const item = lib.upsertFont(def);
+        if (item) {
+          if (item.folderId === '' && this._resourceCurrentFolderId()) item.folderId = this._resourceCurrentFolderId();
+          this.resourceSelectedId = item.id;
+          this._touchedResources(had ? `Recursos: actualizar fuente «${item.name}»` : `Recursos: añadir Fuente «${item.name}»`);
+          this.onToast?.(`Fuente «${item.name}» importada como recurso.`);
+        }
+      } catch (err) {
+        this.onToast?.(`No se pudo importar la fuente: ${err.message}`);
+      }
+    });
+    scriptFile?.addEventListener('change', async () => {
+      const file = scriptFile.files && scriptFile.files[0];
+      scriptFile.value = '';
+      if (!file) return;
+      try {
+        const code = await this._readResourceFileText(file);
+        this.addResource({
+          type: 'script',
+          name: cleanResourceName(String(file.name || 'script'), 'Script'),
+          folderId: this._resourceCurrentFolderId(),
+          scriptId: '',
+          code,
+          fileName: file.name || '',
+        });
+      } catch (err) {
+        this.onToast?.(`No se pudo importar el script: ${err.message}`);
+      }
+    });
+    for (const card of body.querySelectorAll('[data-resource-item]')) {
+      card.addEventListener('click', () => {
+        this.resourceSelectedId = card.dataset.resourceItem;
+        this.resourceDeleteId = '';
+        this.resourceReplacementId = '';
+        this.audio?.ui('click');
+        this._renderResources(body);
+      });
+    }
+    if (selected) {
+      const nameInput = body.querySelector('#resourceItemName');
+      nameInput?.addEventListener('change', () => {
+        if (!this.renameResource(selected.id, nameInput.value)) this._renderResources(body);
+      });
+      const folderSelect = body.querySelector('#resourceItemFolder');
+      folderSelect?.addEventListener('change', () => {
+        if (!this.moveResource(selected.id, folderSelect.value)) this._renderResources(body);
+      });
+      const codeArea = body.querySelector('#resourceScriptCode');
+      codeArea?.addEventListener('change', () => {
+        if (!this.updateResourceCode(selected.id, codeArea.value)) this._renderResources(body);
+      });
+      body.querySelector('#resourceDelete')?.addEventListener('click', () => {
+        this.resourceDeleteId = selected.id;
+        this.resourceReplacementId = '';
+        this._renderResources(body);
+      });
+    }
+    if (deleting) {
+      const replacementSelect = body.querySelector('#resourceReplacement');
+      replacementSelect?.addEventListener('change', () => {
+        this.resourceReplacementId = replacementSelect.value;
+        this._renderResources(body);
+      });
+      body.querySelector('#resourceCancelDelete')?.addEventListener('click', () => {
+        this.resourceDeleteId = '';
+        this.resourceReplacementId = '';
+        this._renderResources(body);
+      });
+      body.querySelector('#resourceConfirmDelete')?.addEventListener('click', () => {
+        if (!this.deleteResource(deleting.id, this.resourceReplacementId || '')) this._renderResources(body);
+      });
+    }
+  }
+
   buildProject() {
     let data = null;
     try { data = JSON.parse(JSON.stringify(this.game.data)); } catch (err) { data = null; }
     let customMod = '';
     try { customMod = localStorage.getItem('probon.mod.custom') || ''; } catch (err) { customMod = ''; }
     const mode = normalizeProjectMode(this.game?.mode);
+    let resourcesJson = defaultResourceLibrary();
+    let atlasImports = this.editor?.getAtlasImports?.() || [];
+    if (this.resourceLibrary) {
+      this._syncResourcesFromRuntime(this.resourceLibrary);
+      resourcesJson = this.resourceLibrary.toJSON();
+      const imageItems = this.resourceLibrary.items.filter((item) => item.type === 'image');
+      if (imageItems.length) atlasImports = this.resourceLibrary.toAtlasImports();
+    }
     const project = {
       name: this.projectName || 'Probon',
       mode,
@@ -1818,10 +3595,12 @@ export class Studio {
       shaderGraph: this.shaderGraph?.getState() || null,
       aiBridge: this.aiBridge?.getState?.() || null,
       engineCode: this.engineCode?.getCode?.() || '',
-      atlasImports: this.editor?.getAtlasImports?.() || [],
+      atlasImports,
       autotile: JSON.parse(JSON.stringify(this.game.world.autotileRules)),
       wang: JSON.parse(JSON.stringify(this.game.world.wangRules || defaultWangRules())),
       mapPhysics: this.editor?.getMapPhysicsState?.() || { version: 1, colliders: [], joints: [] },
+      actions: typeof this.game?.getActionBindings === 'function' ? this.game.getActionBindings() : defaultProjectActions(),
+      resources: resourcesJson,
     };
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
@@ -1888,9 +3667,23 @@ export class Studio {
     this.applyProject(project);
   }
 
+  _resetAtlasPagesForProjectChange() {
+    const atlas = this.engine?.atlas;
+    if (!atlas || typeof atlas.resetExternalPages !== 'function') return false;
+    let result = null;
+    try { result = atlas.resetExternalPages(); } catch (err) { return false; }
+    const changed = !!(result && (result.removedFrames || result.removedPages));
+    if (changed && typeof this.engine?.renderer?.refreshAtlas === 'function') {
+      this.engine.renderer.refreshAtlas();
+    }
+    return changed;
+  }
+
   applyProject(project, options = {}) {
     if (!project || typeof project !== 'object') return;
+    if (this.testSession?.active) this.stopTest();
     try {
+      const resourceLib = this._loadProjectResources(project);
       const currentMode = normalizeProjectMode(this.game?.mode);
       const entryMode = this.library?.get?.(this.projectId)?.mode;
       const projectMode = normalizeProjectMode(project.mode ?? entryMode ?? currentMode);
@@ -1924,6 +3717,9 @@ export class Studio {
             source: 'proyecto', hint: 'El atlas SDF o sus métricas del .probon están incompletos; regenera la fuente desde Editor → UI.',
           });
         }
+      }
+      for (const item of resourceLib.items) {
+        if (item.type === 'font') this._ensureUiFont(item);
       }
       if (this.editor) {
         // Un layout vacío o ausente vuelve al panel 9-slice de fábrica.
@@ -1959,6 +3755,10 @@ export class Studio {
       }
       this.game.world.wangRules = project.wang ? normalizeWangRules(project.wang) : defaultWangRules();
       this.editor?.refreshWangPanel?.();
+      if (project.actions && typeof project.actions === 'object' && typeof this.game?.setActionBindings === 'function') {
+        try { this.game.setActionBindings(project.actions); }
+        catch (err) { this.log(`No se pudieron aplicar las acciones del proyecto: ${err.message}`, 'err'); }
+      }
       if (blank && typeof this.game.applyScene === 'function') {
         const scene = project.blankScene || project.scene;
         this.game.applyScene(scene || defaultBlankScene());
@@ -1971,10 +3771,13 @@ export class Studio {
       } else {
         this.graph.setState(createDefaultGraph());
       }
+      this.game?.setRuleGraph?.(this.graph.getState());
       // Sin shader guardado el proyecto vuelve a la plantilla de fábrica.
       this.shaderGraph?.setState(project.shaderGraph || null);
+      this._resetAtlasPagesForProjectChange();
       if (this.editor?.applyAtlasImports) {
-        this.editor.applyAtlasImports(project.atlasImports || []).catch((err) => {
+        const atlasList = this._atlasImportsForProject(project, resourceLib);
+        this.editor.applyAtlasImports(atlasList).catch((err) => {
           this.log(`No se pudieron restaurar los atlas externos: ${err.message}`, 'err');
           this.diagnostics?.capture(err, { source: 'proyecto', hint: 'Reimporta el PNG + JSON desde Editor → Importar.' });
         });
@@ -1982,6 +3785,16 @@ export class Studio {
       if (project.aiBridge) this.aiBridge?.applyState?.(project.aiBridge);
       if (typeof project.engineCode === 'string') {
         this.engineCode?.setCode(project.engineCode);
+      } else {
+        const engineScript = resourceLib.findScriptByScriptId('engine');
+        if (engineScript?.code) {
+          this.engineCode?.setCode(engineScript.code);
+          if (this.game && typeof this.game === 'object') this.game.engineCode = engineScript.code;
+        }
+      }
+      if (!project.customMod) {
+        const customScript = resourceLib.findScriptByScriptId('custom');
+        if (customScript?.code && this.mods) this._setCustomModCode(customScript.code);
       }
       this.game._hudDirty = true;
       if (!options.silent) {

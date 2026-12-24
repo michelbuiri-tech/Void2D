@@ -8,7 +8,7 @@ import { wangFrameForGrid } from '../core/wang.js';
 
 export const TILE_PX = 32;
 const MAX_QUADS = 24000;
-const STRIDE = 19;
+const STRIDE = 20;
 const MAX_LIGHTS = 8;
 const DEFAULT_COLOR = [1, 1, 1, 1];
 const DEFAULT_FX = [0, 0, 0, 0];
@@ -24,6 +24,7 @@ layout(location=3) in vec4 aColor;
 layout(location=4) in vec4 aFx;
 layout(location=5) in vec2 aWorld;
 layout(location=6) in vec3 aMeta;
+layout(location=7) in float aPage;
 uniform vec2 uResolution;
 uniform float uTime;
 out vec2 vUv;
@@ -31,6 +32,7 @@ out vec4 vColor;
 out vec4 vFx;
 out vec2 vWorld;
 out vec3 vMeta;
+flat out float vPage;
 void main() {
   vec2 local = aLocal;
   if (aFx.w != 0.0) {
@@ -50,13 +52,14 @@ void main() {
   vFx = aFx;
   vWorld = aWorld;
   vMeta = aMeta;
+  vPage = aPage;
 }`;
 
 const WORLD_FRAG = `#version 300 es
 precision highp float;
 precision highp int;
-uniform sampler2D uAtlas;
-uniform sampler2D uNormalMap;
+uniform highp sampler2DArray uAtlas;
+uniform highp sampler2DArray uNormalMap;
 uniform sampler2D uLightShadow;
 uniform vec3 uAmbient;
 uniform vec3 uSunColor;
@@ -69,12 +72,13 @@ in vec4 vColor;
 in vec4 vFx;
 in vec2 vWorld;
 in vec3 vMeta;
+flat in float vPage;
 out vec4 outColor;
 float hash21(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
 }
 void main() {
-  vec4 tex = texture(uAtlas, vUv);
+  vec4 tex = texture(uAtlas, vec3(vUv, vPage));
   if (tex.a < 0.01) discard;
   if (vFx.y > 0.0) {
     vec2 cell = floor(vWorld * 0.065);
@@ -85,7 +89,7 @@ void main() {
   float alpha = tex.a * vColor.a;
   vec3 color = albedo;
   if (vMeta.x < 0.5) {
-    vec3 nm = texture(uNormalMap, vUv).rgb * 2.0 - 1.0;
+    vec3 nm = texture(uNormalMap, vec3(vUv, vPage)).rgb * 2.0 - 1.0;
     vec3 n = normalize(vec3(nm.x, nm.y, max(nm.z, 0.25)));
     float sunDot = max(dot(n.xy, uSunDir), 0.0) * 0.78 + 0.22 * max(n.z, 0.0);
     vec3 light = uAmbient + uSunColor * sunDot;
@@ -353,11 +357,15 @@ export class Renderer {
     gl.vertexAttribPointer(5, 2, gl.FLOAT, false, byteStride, 56);
     gl.enableVertexAttribArray(6);
     gl.vertexAttribPointer(6, 3, gl.FLOAT, false, byteStride, 64);
+    gl.enableVertexAttribArray(7);
+    gl.vertexAttribPointer(7, 1, gl.FLOAT, false, byteStride, 76);
     gl.bindVertexArray(null);
 
     // texturas
-    this.atlasTex = this._imageTexture(this.atlas.canvas, gl.NEAREST, gl.CLAMP_TO_EDGE);
-    this.normalTex = this._imageTexture(this.atlas.normalCanvas, gl.LINEAR, gl.CLAMP_TO_EDGE);
+    this.atlasLayers = 0;
+    this.atlasTex = null;
+    this.normalTex = null;
+    this._uploadAtlas();
     this.lightShadowTex = this._lightShadowTexture();
     this.cloudTex = this._cloudTexture();
     this._resizeTargets(1, 1);
@@ -376,17 +384,71 @@ export class Renderer {
     return tex;
   }
 
-  // Re-sube la textura del atlas y su mapa de normales tras reimportar PNGs.
+  _atlasPageCanvases() {
+    const atlas = this.atlas;
+    if (Array.isArray(atlas.pages) && atlas.pages.length) {
+      return atlas.pages.map((page) => ({ color: page.canvas, normal: page.normalCanvas }));
+    }
+    return [{ color: atlas.canvas, normal: atlas.normalCanvas }];
+  }
+
+  _makeArrayTexture(filter) {
+    const gl = this.gl;
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    return tex;
+  }
+
+  // Sube todas las páginas del atlas como capas de un TEXTURE_2D_ARRAY para
+  // mantener un único draw call y el orden de dibujo entre páginas.
+  _uploadAtlas() {
+    const gl = this.gl;
+    if (!gl) return false;
+    const sources = this._atlasPageCanvases();
+    const layers = Math.max(1, sources.length);
+    const first = sources[0];
+    const colorW = first?.color?.width || this.atlas.width || 1024;
+    const colorH = first?.color?.height || this.atlas.height || 1024;
+    const normalW = first?.normal?.width || Math.round(colorW / 2);
+    const normalH = first?.normal?.height || Math.round(colorH / 2);
+    if (!this.atlasTex || !this.normalTex || this.atlasLayers !== layers) {
+      if (this.atlasTex) gl.deleteTexture(this.atlasTex);
+      if (this.normalTex) gl.deleteTexture(this.normalTex);
+      this.atlasTex = this._makeArrayTexture(gl.NEAREST);
+      this.normalTex = this._makeArrayTexture(gl.LINEAR);
+      this.atlasLayers = layers;
+    }
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.atlasTex);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, colorW, colorH, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    for (let i = 0; i < layers; i++) {
+      const source = sources[i]?.color;
+      if (!source) continue;
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, colorW, colorH, 1, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    }
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.normalTex);
+    gl.texImage3D(gl.TEXTURE_2D_ARRAY, 0, gl.RGBA8, normalW, normalH, layers, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    for (let i = 0; i < layers; i++) {
+      const source = sources[i]?.normal;
+      if (!source) continue;
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, normalW, normalH, 1, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    }
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    return true;
+  }
+
+  // Re-sube la textura del atlas y su mapa de normales tras reimportar PNGs o
+  // cambiar el número de páginas.
   refreshAtlas() {
     const gl = this.gl;
     if (!gl || !this.atlasTex || !this.normalTex) return false;
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.atlas.canvas);
-    gl.bindTexture(gl.TEXTURE_2D, this.normalTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.atlas.normalCanvas);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    this._uploadAtlas();
     return true;
   }
 
@@ -649,6 +711,7 @@ export class Renderer {
     const aw = this.atlas.width, ah = this.atlas.height;
     const u0 = frame.x / aw, u1 = (frame.x + frame.w) / aw;
     const v0 = frame.y / ah, v1 = (frame.y + frame.h) / ah;
+    const page = Number.isFinite(frame.page) ? frame.page : 0;
     const pWx = wx * TILE_PX, pWy = wy * TILE_PX;
     const verts = this.vertices;
     let o = this.quadCount * 4 * STRIDE;
@@ -677,6 +740,7 @@ export class Renderer {
       verts[o + 16] = m0;
       verts[o + 17] = m1;
       verts[o + 18] = m2;
+      verts[o + 19] = page;
       o += STRIDE;
     }
     this.quadCount++;
@@ -904,10 +968,10 @@ export class Renderer {
     gl.uniform2f(loc.uResolution, this.cssWidth, this.cssHeight);
     gl.uniform1f(loc.uTime, this.time);
     gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.atlasTex);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.atlasTex);
     gl.uniform1i(loc.uAtlas, 0);
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.normalTex);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.normalTex);
     gl.uniform1i(loc.uNormalMap, 1);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.lightShadowTex);

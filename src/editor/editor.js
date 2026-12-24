@@ -23,6 +23,7 @@ import { captureViewportPng, parseCaptureCommand, captureFileName, dataUrlSize, 
 import { runNetSimCommand } from '../net/client.js';
 import { loadTestResultLine, parseLoadTestCommand } from '../net/load-test.js';
 import { runLoadTest as runLoadTestHttp } from '../net/load-test-client.js';
+import { normalizeSessionStats, formatStatValue } from '../core/session-stats.js';
 import {
   AUDIO_CHANNEL_LABELS, CONSOLE_TAB_IDS, TILE_SUGGESTIONS, commandUsage,
   completeConsoleInput, consoleSuggestions, helpLines, loadConsoleHistory, parseTileName,
@@ -93,7 +94,7 @@ const PROFILE_TABS = {
   script: 'Scripting y mods por capas con ProbonScript, hot-reload y validación.',
   importar: 'Integración con Tiled, LDtk, reimportación real de PNG/atlas de Aseprite y TexturePacker, Spine y DragonBones.',
   consola: 'Consola en runtime y REPL del lenguaje de scripting.',
-  perfil: 'Perfilador por sistema, memoria y telemetría de sesión.',
+  perfil: 'Perfilador por sistema, memoria, estadísticas de sesión y récord.',
   inspector: 'Inspector de entidades ECS en tiempo real.',
 };
 
@@ -156,6 +157,11 @@ export class Editor {
     // Studio y biblioteca de proyectos para los comandos de proyecto e historial.
     this.getStudio = typeof options.getStudio === 'function' ? options.getStudio : null;
     this.getLibrary = typeof options.getLibrary === 'function' ? options.getLibrary : null;
+    // Estadísticas de sesión por proyecto y su puesta a cero desde Perfil.
+    this.getStats = typeof options.getStats === 'function' ? options.getStats : null;
+    this.onResetStats = typeof options.onResetStats === 'function' ? options.onResetStats : null;
+    this.statsResetPending = false;
+    this.statsResetTimer = null;
     // Resultados de la consola que se muestran también en el panel Multijugador.
     this.onConsoleResult = typeof options.onConsoleResult === 'function' ? options.onConsoleResult : null;
     // Ejecutor de la prueba de carga y aviso al panel Multijugador con su resultado.
@@ -740,8 +746,10 @@ export class Editor {
         }
         mask = canonicalAutotileMask(mask);
         const frameName = autotileFrameName(group, mask);
-        const frame = this.engine.atlas.frames[frameName] || this.engine.atlas.frame('missing');
-        ctx.drawImage(this.engine.atlas.canvas, frame.x, frame.y, frame.w, frame.h, x * cell, y * cell, cell, cell);
+        const atlas = this.engine.atlas;
+        const frame = atlas.frames[frameName] || atlas.frame('missing');
+        const source = typeof atlas.frameCanvas === 'function' ? atlas.frameCanvas(frame) : atlas.canvas;
+        if (source) ctx.drawImage(source, frame.x, frame.y, frame.w, frame.h, x * cell, y * cell, cell, cell);
       }
     }
     if (rule && !rule.enabled) {
@@ -822,8 +830,10 @@ export class Editor {
         const fallbackName = this.engine.atlas.frameForTile ? this.engine.atlas.frameForTile(base, 0, 0, 0) : 'missing';
         frame = this.engine.atlas.frame ? this.engine.atlas.frame(fallbackName) : null;
       }
-      if (frame && this.engine?.atlas?.canvas) {
-        ctx.drawImage(this.engine.atlas.canvas, frame.x, frame.y, frame.w, frame.h, x, y, cell, cell);
+      if (frame) {
+        const atlas = this.engine?.atlas;
+        const source = typeof atlas?.frameCanvas === 'function' ? atlas.frameCanvas(frame) : atlas?.canvas;
+        if (source) ctx.drawImage(source, frame.x, frame.y, frame.w, frame.h, x, y, cell, cell);
       }
       ctx.strokeStyle = mask === 0 ? 'rgba(143,229,191,.45)' : 'rgba(153,202,177,.22)';
       ctx.lineWidth = 1;
@@ -2050,6 +2060,30 @@ export class Editor {
     return res;
   }
 
+  _atlasUsageLabel() {
+    try {
+      const stats = this.engine?.atlas?.stats?.();
+      if (!stats) return '';
+      const pages = Number(stats.occupiedPages ?? stats.pages ?? 0) || 0;
+      const memoryMB = Number(stats.memoryMB ?? ((stats.memoryBytes || 0) / (1024 * 1024))) || 0;
+      return `${pages} página${pages === 1 ? '' : 's'} ocupada${pages === 1 ? '' : 's'} · ${memoryMB.toFixed(1)} MB de memoria`;
+    } catch (err) {
+      return '';
+    }
+  }
+
+  _resetExternalAtlasPages() {
+    const atlas = this.engine?.atlas;
+    if (!atlas || typeof atlas.resetExternalPages !== 'function') return false;
+    let result = null;
+    try { result = atlas.resetExternalPages(); } catch (err) { return false; }
+    const changed = !!(result && (result.removedFrames || result.removedPages));
+    if (changed && typeof this.engine?.renderer?.refreshAtlas === 'function') {
+      this.engine.renderer.refreshAtlas();
+    }
+    return changed;
+  }
+
   _refreshImportAtlasUi() {
     const sheets = (this.atlasImports || []).filter((rec) => rec.kind !== 'grid' || this.readyGridSheets.has(rec));
     this.getStudio?.()?.gallery?.setGridSheets(this.engine.atlas, sheets.filter((rec) => rec.kind === 'grid'),
@@ -2090,9 +2124,11 @@ export class Editor {
     }
     if (summary) {
       const total = (this.atlasImports || []).length;
-      summary.textContent = total
-        ? `${total} hoja${total === 1 ? '' : 's'} · ${names.length} frame${names.length === 1 ? '' : 's'} en el proyecto.`
-        : 'Sin atlas externos importados.';
+      const usage = this._atlasUsageLabel();
+      const base = total
+        ? `${total} hoja${total === 1 ? '' : 's'} · ${names.length} frame${names.length === 1 ? '' : 's'} en el proyecto`
+        : 'Sin atlas externos importados';
+      summary.textContent = usage ? `${base} · ${usage}.` : `${base}.`;
     }
   }
 
@@ -2139,6 +2175,7 @@ export class Editor {
       ...r,
       frameNames: Array.isArray(r.frameNames) ? r.frameNames.slice() : [],
     }));
+    this._resetExternalAtlasPages();
     this._refreshImportAtlasUi();
     if (!this.atlasImports.length) return Promise.resolve({ ok: 0, failed: 0 });
     let ok = 0, failed = 0;
@@ -3812,6 +3849,11 @@ export class Editor {
 
   // ---------- Perfil ----------
   _buildProfileTab() {
+    if (this.statsResetTimer) {
+      clearTimeout(this.statsResetTimer);
+      this.statsResetTimer = null;
+    }
+    this.statsResetPending = false;
     this.bodyEl.innerHTML = `
       <div class="editor-section">
         <h3>Perfilador del motor</h3>
@@ -3823,6 +3865,14 @@ export class Editor {
         </div>
       </div>
       <div class="editor-section">
+        <h3>Estadísticas del proyecto</h3>
+        <div id="sessionStats" class="log-list" style="max-height:190px"></div>
+        <p class="muted">Se guardan por proyecto. Cada partida nueva empieza desde cero sin borrar el récord.</p>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="statsReset" data-focusable aria-label="Poner las estadísticas a cero">Poner a cero</button>
+        </div>
+      </div>
+      <div class="editor-section">
         <h3>Telemetría de sesión</h3>
         <div id="telemetry" class="log-list" style="max-height:150px"></div>
       </div>
@@ -3830,6 +3880,37 @@ export class Editor {
     this.bodyEl.querySelector('#profRefresh')?.addEventListener('click', () => this.renderProfile());
     this.bodyEl.querySelector('#profStress')?.addEventListener('click', () => { this.runSpriteStress(10000); this.renderProfile(); });
     this.bodyEl.querySelector('#profClear')?.addEventListener('click', () => { this.clearStress(); this.renderProfile(); });
+    const resetBtn = this.bodyEl.querySelector('#statsReset');
+    resetBtn?.addEventListener('click', () => {
+      if (!this.statsResetPending) {
+        this.statsResetPending = true;
+        resetBtn.textContent = '¿Seguro? Pulsa otra vez';
+        resetBtn.classList.add('confirm');
+        resetBtn.setAttribute('aria-label', 'Confirmar: poner las estadísticas a cero');
+        if (this.statsResetTimer) clearTimeout(this.statsResetTimer);
+        this.statsResetTimer = setTimeout(() => {
+          this.statsResetPending = false;
+          this.statsResetTimer = null;
+          if (resetBtn.isConnected) {
+            resetBtn.textContent = 'Poner a cero';
+            resetBtn.classList.remove('confirm');
+            resetBtn.setAttribute('aria-label', 'Poner las estadísticas a cero');
+          }
+        }, 5000);
+        return;
+      }
+      if (this.statsResetTimer) {
+        clearTimeout(this.statsResetTimer);
+        this.statsResetTimer = null;
+      }
+      this.statsResetPending = false;
+      resetBtn.textContent = 'Poner a cero';
+      resetBtn.classList.remove('confirm');
+      resetBtn.setAttribute('aria-label', 'Poner las estadísticas a cero');
+      if (this.onResetStats) this.onResetStats();
+      this.renderProfile();
+      this.onToast('Estadísticas puestas a cero.');
+    });
     this.renderProfile();
   }
 
@@ -3856,6 +3937,31 @@ export class Editor {
         d.textContent = line;
         d.className = line.startsWith('FPS') ? 'ok' : '';
         rep.appendChild(d);
+      }
+    }
+    const statsBox = this.bodyEl?.querySelector('#sessionStats');
+    if (statsBox) {
+      let snapshot = null;
+      try { snapshot = this.getStats ? this.getStats() : null; } catch (err) { snapshot = null; }
+      const session = normalizeSessionStats(snapshot && snapshot.session);
+      const record = normalizeSessionStats(snapshot && snapshot.record);
+      statsBox.innerHTML = '';
+      const rows = [
+        ['daysSurvived', 'Días sobrevividos'],
+        ['enemiesDefeated', 'Enemigos derrotados'],
+        ['itemsCrafted', 'Objetos fabricados'],
+        ['resourcesCollected', 'Recursos recolectados'],
+        ['timePlayed', 'Tiempo jugado'],
+      ];
+      for (const [key, label] of rows) {
+        const row = document.createElement('div');
+        row.className = 'stat-line';
+        const name = document.createElement('span');
+        name.textContent = label;
+        const value = document.createElement('b');
+        value.textContent = `${formatStatValue(key, session[key])} · récord ${formatStatValue(key, record[key])}`;
+        row.append(name, value);
+        statsBox.appendChild(row);
       }
     }
     const tel = this.bodyEl?.querySelector('#telemetry');

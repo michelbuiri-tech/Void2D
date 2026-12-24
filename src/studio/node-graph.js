@@ -1,6 +1,11 @@
 // Grafo de nodos de Probon Studio, al estilo Godot/Unity: escena y sistemas
 // conectados, con valores en vivo y edición visual del flujo del juego.
 import { localDelta } from '../ui/orientation.js';
+import {
+  RULE_NODE_TYPES, RULE_NODE_KIND_LIST, RULE_CATEGORIES,
+  isRuleNodeKind, isRuleLikeKind, ruleNodeMeta, defaultRuleConfig,
+  normalizeRuleConfig, normalizeRuleGraphState, validateRuleGraph, ruleNodeSummary,
+} from '../core/visual-rules.js';
 const DEFAULT_NODES = [
   ['world', 'Mundo', 'world', 18, 230],
   ['player', 'Jugador', 'player', 18, 80],
@@ -36,6 +41,7 @@ export function createDefaultGraph() {
   return {
     nodes: DEFAULT_NODES.map(([id, title, kind, x, y]) => ({ id, title, kind, x, y })),
     edges: DEFAULT_EDGES.map(([a, b]) => ({ a, b })),
+    variables: {},
   };
 }
 
@@ -43,8 +49,11 @@ export class NodeGraph {
   constructor(options = {}) {
     this.onSelect = options.onSelect || (() => {});
     this.onToast = options.onToast || (() => {});
+    this.onChange = options.onChange || (() => {});
+    this.getRuleContext = options.getRuleContext || null;
     this.nodes = new Map();
     this.edges = [];
+    this.variables = {};
     this.selected = null;
     this.connectMode = false;
     this.pendingConnect = null;
@@ -55,22 +64,27 @@ export class NodeGraph {
     this.nodeEls = new Map();
     this.innerW = 440;
     this.innerH = 530;
+    this.activeNodes = new Set();
+    this.validation = { ok: true, valid: true, issues: [], invalidEdgeKeys: [], invalidNodeIds: [] };
     this.state = createDefaultGraph();
     this._loadState(this.state);
   }
 
   _loadState(state) {
+    const normalized = normalizeRuleGraphState(state);
     this.nodes.clear();
     this.edges = [];
-    for (const n of state?.nodes || []) {
+    this.variables = { ...normalized.variables };
+    for (const n of normalized.nodes) {
       const node = {
         id: n.id, title: n.title || n.id, kind: n.kind || 'custom',
         x: Number.isFinite(n.x) ? n.x : 20, y: Number.isFinite(n.y) ? n.y : 20,
       };
+      if (n.config && typeof n.config === 'object') node.config = { ...n.config };
       this.nodes.set(node.id, node);
     }
-    for (const e of state?.edges || []) {
-      if (this.nodes.has(e.a) && this.nodes.has(e.b)) this.edges.push({ a: e.a, b: e.b });
+    for (const e of normalized.edges) {
+      this.edges.push({ a: e.a, b: e.b });
     }
     if (this.edges.length === 0 && this.nodes.size > 0) {
       // permite un grafo vacío si así se guardó
@@ -80,8 +94,15 @@ export class NodeGraph {
 
   getState() {
     return {
-      nodes: [...this.nodes.values()].map((n) => ({ id: n.id, title: n.title, kind: n.kind, x: n.x, y: n.y })),
+      nodes: [...this.nodes.values()].map((n) => {
+        const out = { id: n.id, title: n.title, kind: n.kind, x: n.x, y: n.y };
+        if (n.config && typeof n.config === 'object') {
+          try { out.config = JSON.parse(JSON.stringify(n.config)); } catch (err) { out.config = { ...n.config }; }
+        }
+        return out;
+      }),
       edges: this.edges.map((e) => ({ a: e.a, b: e.b })),
+      variables: { ...this.variables },
     };
   }
 
@@ -93,17 +114,107 @@ export class NodeGraph {
     this._notifySelect();
   }
 
+  _ruleContext() {
+    try {
+      if (typeof this.getRuleContext === 'function') return this.getRuleContext();
+      return this.getRuleContext || undefined;
+    } catch (err) {
+      return undefined;
+    }
+  }
+
+  validateRules(context) {
+    const ctx = context === undefined ? this._ruleContext() : context;
+    this.validation = validateRuleGraph(this.getState(), ctx);
+    this._applyValidationDom();
+    return this.validation;
+  }
+
+  _updateRuleStatus() {
+    const el = this.host?.querySelector('#graphRuleStatus');
+    if (!el) return;
+    const ruleNodes = [...this.nodes.values()].filter((n) => isRuleNodeKind(n.kind) || isRuleLikeKind(n.kind));
+    if (!ruleNodes.length) {
+      el.textContent = 'Sin reglas visuales';
+      el.className = 'studio-graph-status';
+      el.title = '';
+      return;
+    }
+    const issues = this.validation?.issues || [];
+    if (!issues.length) {
+      el.textContent = `${ruleNodes.length} nodo${ruleNodes.length === 1 ? '' : 's'} de regla · conexiones válidas`;
+      el.className = 'studio-graph-status ok';
+      el.title = '';
+      return;
+    }
+    el.textContent = `${issues.length} conexión${issues.length === 1 ? '' : 'es'} o regla${issues.length === 1 ? '' : 's'} inválida${issues.length === 1 ? '' : 's'} antes de probar`;
+    el.className = 'studio-graph-status invalid';
+    el.title = issues.slice(0, 6).map((i) => i.message).join(' · ');
+  }
+
+  _applyValidationDom() {
+    const invalidNodes = new Set(this.validation?.invalidNodeIds || []);
+    for (const [id, rec] of this.nodeEls) {
+      rec.el.classList.toggle('invalid', invalidNodes.has(id));
+      rec.el.classList.toggle('active', this.activeNodes.has(id));
+    }
+    if (this.svg) {
+      const invalidEdges = new Set(this.validation?.invalidEdgeKeys || []);
+      for (const line of this.svg.querySelectorAll('line[data-edge-key]')) {
+        const key = line.getAttribute('data-edge-key') || '';
+        const parts = key.split('->');
+        const active = parts.length === 2 && this.activeNodes.has(parts[0]) && this.activeNodes.has(parts[1]);
+        const invalid = invalidEdges.has(key);
+        line.classList.toggle('invalid', invalid);
+        line.classList.toggle('active', active && !invalid);
+        if (invalid) line.setAttribute('stroke', 'rgba(255,123,123,.85)');
+        else if (active) line.setAttribute('stroke', 'rgba(143,229,191,.85)');
+        else line.setAttribute('stroke', 'rgba(125,214,177,.35)');
+        line.setAttribute('stroke-width', invalid ? '1.5' : active ? '2' : '1.3');
+      }
+    }
+    this._updateRuleStatus();
+  }
+
+  setActiveNodes(ids) {
+    const list = ids && typeof ids[Symbol.iterator] === 'function' ? [...ids] : [];
+    const next = new Set(list);
+    let changed = next.size !== this.activeNodes.size;
+    if (!changed) {
+      for (const id of next) if (!this.activeNodes.has(id)) { changed = true; break; }
+    }
+    if (!changed) return;
+    this.activeNodes = next;
+    this._applyValidationDom();
+  }
+
+  _emitChange(label, key) {
+    if (typeof this.onChange === 'function') {
+      try { this.onChange(label, key); } catch (err) { /* un fallo del historial no bloquea el grafo */ }
+    }
+  }
+
   mount(host, options = {}) {
     if (!host) return;
     this.onSelect = options.onSelect || this.onSelect;
+    if (typeof options.onChange === 'function') this.onChange = options.onChange;
+    if (options.getRuleContext) this.getRuleContext = options.getRuleContext;
     this.host = host;
+    const kindOptions = [
+      '<option value="custom">Nodo libre</option>',
+      ...['event', 'condition', 'action'].map((category) => `<optgroup label="${RULE_CATEGORIES[category]}">${RULE_NODE_KIND_LIST
+        .filter((kind) => RULE_NODE_TYPES[kind].category === category)
+        .map((kind) => `<option value="${kind}">${RULE_NODE_TYPES[kind].label}</option>`).join('')}</optgroup>`),
+    ].join('');
     host.innerHTML = `
       <div class="studio-graph-tools">
-        <button type="button" class="btn ghost small" id="graphAdd" data-focusable>+ Nodo</button>
+        <select id="graphAddKind" class="studio-graph-add" aria-label="Tipo de nodo" data-focusable>${kindOptions}</select>
+        <button type="button" class="btn ghost small" id="graphAdd" data-focusable>+ Añadir</button>
         <button type="button" class="btn ghost small" id="graphConnect" data-focusable>Conectar</button>
         <button type="button" class="btn ghost small" id="graphDelete" data-focusable>Eliminar</button>
         <button type="button" class="btn ghost small" id="graphLayout" data-focusable>Auto</button>
       </div>
+      <div class="studio-graph-status" id="graphRuleStatus" role="status">Sin reglas visuales</div>
       <div class="studio-graph" id="studioGraph">
         <div class="studio-graph-inner" id="studioGraphInner"></div>
       </div>
@@ -114,9 +225,11 @@ export class NodeGraph {
       this.inner.style.height = `${this.innerH}px`;
     }
     host.querySelector('#graphAdd')?.addEventListener('click', () => {
-      const title = `Nodo ${this.nodes.size + 1}`;
-      this.addNode(title, 'custom');
-      this.onToast(`Nodo añadido: ${title}`);
+      const kind = host.querySelector('#graphAddKind')?.value || 'custom';
+      const meta = ruleNodeMeta(kind);
+      const title = meta ? meta.title : `Nodo ${this.nodes.size + 1}`;
+      this.addNode(title, kind);
+      this.onToast(meta ? `Regla añadida: ${this.nodes.get(this.selected)?.title || title}` : `Nodo añadido: ${title}`);
     });
     host.querySelector('#graphConnect')?.addEventListener('click', () => {
       this.connectMode = !this.connectMode;
@@ -167,6 +280,7 @@ export class NodeGraph {
   }
 
   refresh() {
+    this.validation = validateRuleGraph(this.getState(), this._ruleContext());
     if (!this.inner) {
       if (this.host) {
         this.inner = this.host.querySelector('#studioGraphInner');
@@ -175,7 +289,10 @@ export class NodeGraph {
           this.inner.style.height = `${this.innerH}px`;
         }
       }
-      if (!this.inner) return;
+      if (!this.inner) {
+        this._updateRuleStatus();
+        return;
+      }
     }
     this.inner.innerHTML = '';
     this.nodeEls.clear();
@@ -189,22 +306,25 @@ export class NodeGraph {
     svg.style.pointerEvents = 'none';
     this.svg = svg;
     this.inner.appendChild(svg);
+    const invalidNodes = new Set(this.validation.invalidNodeIds || []);
     for (const node of this.nodes.values()) {
       const el = document.createElement('div');
-      el.className = `studio-node${node.id === this.selected ? ' selected' : ''}`;
+      const meta = ruleNodeMeta(node.kind);
+      el.className = `studio-node${node.id === this.selected ? ' selected' : ''}${invalidNodes.has(node.id) ? ' invalid' : ''}${this.activeNodes.has(node.id) ? ' active' : ''}${meta ? ' rule-node' : ''}`;
       el.dataset.node = node.id;
+      if (meta) el.dataset.ruleKind = node.kind;
       el.tabIndex = 0;
       el.style.left = `${node.x}px`;
       el.style.top = `${node.y}px`;
       const dot = document.createElement('span');
       dot.className = 'studio-node-dot';
-      dot.style.background = NODE_COLORS[node.kind] || NODE_COLORS.custom;
+      dot.style.background = meta?.color || NODE_COLORS[node.kind] || NODE_COLORS.custom;
       const title = document.createElement('span');
       title.className = 'studio-node-title';
       title.textContent = node.title;
       const stats = document.createElement('span');
       stats.className = 'studio-node-stats';
-      stats.textContent = '…';
+      stats.textContent = isRuleNodeKind(node.kind) ? ruleNodeSummary(node) : '…';
       el.append(dot, title, stats);
       el.addEventListener('pointerdown', (e) => this._nodeDown(e, node));
       this.inner.appendChild(el);
@@ -212,6 +332,7 @@ export class NodeGraph {
     }
     this.refreshEdges();
     this._refreshTools();
+    this._updateRuleStatus();
   }
 
   refreshEdges() {
@@ -219,16 +340,22 @@ export class NodeGraph {
     const svg = this.svg;
     while (svg.firstChild) svg.removeChild(svg.firstChild);
     const ns = 'http://www.w3.org/2000/svg';
+    const invalidEdges = new Set(this.validation?.invalidEdgeKeys || []);
     for (const edge of this.edges) {
       const a = this.nodes.get(edge.a), b = this.nodes.get(edge.b);
       if (!a || !b) continue;
+      const key = `${edge.a}->${edge.b}`;
+      const invalid = invalidEdges.has(key);
+      const active = this.activeNodes.has(edge.a) && this.activeNodes.has(edge.b);
       const line = document.createElementNS(ns, 'line');
+      line.setAttribute('data-edge-key', key);
+      line.setAttribute('class', `studio-edge${invalid ? ' invalid' : ''}${active && !invalid ? ' active' : ''}`);
       line.setAttribute('x1', String(a.x + 59));
       line.setAttribute('y1', String(a.y + 23));
       line.setAttribute('x2', String(b.x + 59));
       line.setAttribute('y2', String(b.y + 23));
-      line.setAttribute('stroke', 'rgba(125,214,177,.35)');
-      line.setAttribute('stroke-width', '1.3');
+      line.setAttribute('stroke', invalid ? 'rgba(255,123,123,.85)' : active ? 'rgba(143,229,191,.85)' : 'rgba(125,214,177,.35)');
+      line.setAttribute('stroke-width', invalid ? '1.5' : active ? '2' : '1.3');
       svg.appendChild(line);
     }
     if (this.pendingConnect && this.nodes.has(this.pendingConnect)) {
@@ -317,18 +444,58 @@ export class NodeGraph {
     this.onSelect(this.selectedNode());
   }
 
-  addNode(title, kind = 'custom', id = null) {
-    const nid = id || `node_${Date.now().toString(36)}_${this.nodes.size + 1}`;
+  _uniqueNodeTitle(title) {
+    const base = String(title || 'Nuevo nodo').trim() || 'Nuevo nodo';
+    const used = new Set([...this.nodes.values()].map((n) => String(n.title || '').toLowerCase()));
+    if (!used.has(base.toLowerCase())) return base;
+    let n = 2;
+    while (used.has(`${base} ${n}`.toLowerCase())) n++;
+    return `${base} ${n}`;
+  }
+
+  addNode(title, kind = 'custom', id = null, config = null) {
+    const nodeKind = typeof kind === 'string' && kind.trim() ? kind.trim() : 'custom';
+    let nid = id || `node_${Date.now().toString(36)}_${this.nodes.size + 1}`;
+    while (!id && this.nodes.has(nid)) nid = `${nid}_${this.nodes.size + 1}`;
     const cols = 3;
     const index = this.nodes.size;
+    const meta = ruleNodeMeta(nodeKind);
     const node = {
-      id: nid, title: String(title || 'Nuevo nodo'), kind: kind || 'custom',
+      id: nid, title: this._uniqueNodeTitle(title || meta?.title || 'Nuevo nodo'), kind: nodeKind,
       x: 14 + (index % cols) * 142, y: 20 + Math.floor(index / cols) * 58,
     };
+    if (isRuleNodeKind(nodeKind)) {
+      node.config = normalizeRuleConfig(nodeKind, config || defaultRuleConfig(nodeKind));
+    }
     this.nodes.set(nid, node);
     this.selected = nid;
     this.refresh();
     this._notifySelect();
+    this._emitChange(meta ? `Reglas: añadir ${meta.label}` : 'Grafo: añadir nodo', meta ? `rules:add:${nodeKind}` : 'graph:add');
+    return node;
+  }
+
+  updateRuleConfig(id, patch = {}) {
+    const node = this.nodes.get(id);
+    if (!node || !isRuleNodeKind(node.kind)) return null;
+    const current = node.config && typeof node.config === 'object' ? node.config : defaultRuleConfig(node.kind);
+    const next = normalizeRuleConfig(node.kind, { ...current, ...(patch && typeof patch === 'object' ? patch : {}) });
+    node.config = next;
+    this.refresh();
+    this._emitChange(`Reglas: configurar «${node.title}»`, `rules:config:${node.id}`);
+    return node;
+  }
+
+  renameNode(id, title) {
+    const node = this.nodes.get(id);
+    if (!node) return null;
+    const clean = String(title || '').trim().slice(0, 60);
+    if (!clean) return node;
+    if (node.title !== clean) {
+      node.title = this._uniqueNodeTitle(clean);
+      this.refresh();
+      this._emitChange(`Reglas: renombrar «${node.title}»`, `rules:rename:${node.id}`);
+    }
     return node;
   }
 
@@ -341,6 +508,7 @@ export class NodeGraph {
     this.pendingConnect = null;
     this.refresh();
     this._notifySelect();
+    this._emitChange('Reglas: eliminar nodo', `rules:delete:${title}`);
     this.onToast(`Nodo eliminado: ${title}`);
   }
 
@@ -348,6 +516,8 @@ export class NodeGraph {
     if (!this.nodes.has(a) || !this.nodes.has(b) || a === b) return false;
     if (this.edges.some((e) => (e.a === a && e.b === b) || (e.a === b && e.b === a))) return false;
     this.edges.push({ a, b });
+    this.refresh();
+    this._emitChange('Reglas: conectar nodos', 'rules:connect');
     return true;
   }
 
@@ -385,6 +555,12 @@ export class NodeGraph {
         if (n && n.kind === kind) rec.stats.textContent = text;
       }
     };
+    for (const [id, rec] of this.nodeEls) {
+      const n = this.nodes.get(id);
+      if (!n) continue;
+      if (isRuleNodeKind(n.kind)) rec.stats.textContent = ruleNodeSummary(n);
+      else if (n.kind === 'custom') rec.stats.textContent = 'nodo libre';
+    }
     if (engine && game) {
       const st = game.ecs?.stats?.() || { alive: 0 };
       const chunks = engine.stream?.stats?.loaded || 0;
@@ -407,11 +583,7 @@ export class NodeGraph {
       set('save', `mundo + proyecto · ${game.saveManager?.lastSaveAt ? new Date(game.saveManager.lastSaveAt).toLocaleTimeString('es-ES', { hour12: false }) : 'sin guardar'}`);
       set('optimizer', `${engine.renderer.quality} · p95 ${(engine.profiler?.report?.().frameP95 || 0).toFixed(1)} ms`);
       set('errors', `${errorCount} incidencias`);
-      for (const [id, rec] of this.nodeEls) {
-        const n = this.nodes.get(id);
-        if (!n) continue;
-        if (n.kind === 'custom') rec.stats.textContent = 'nodo libre';
-      }
     }
+    this._updateRuleStatus();
   }
 }

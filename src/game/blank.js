@@ -1,16 +1,45 @@
-// Proyecto 2D vacío: escena inicial con fondo, cámara y sprites importados.
-// No crea SampleGame, ni su mundo procedural, ni HUD, misiones o mods.
-import { FP } from '../core/fixed.js';
+// Proyecto 2D vacío: escenas con objetos jerárquicos, sprites importados,
+// cámara y guardado. No crea SampleGame, ni su mundo procedural, ni HUD,
+// misiones o mods.
+import { FP, TURNS } from '../core/fixed.js';
 import { SaveManager } from '../core/save.js';
 import { createData } from './data.js';
 import { PROJECT_KEY } from '../studio/project-store.js';
 import { PROJECT_MODE_BLANK } from '../studio/project-mode.js';
+import {
+  SCENE_BACKGROUND_DEFAULT, SCENE_CAMERA_ZOOM_MIN, SCENE_CAMERA_ZOOM_MAX,
+  SCENE_OBJECT_LIMIT,
+  defaultSceneDefinition, defaultSceneState, normalizeSceneLibrary,
+  resolveSceneRenderObjects, findSceneByRef, findObjectById,
+  objectSubtreeIds, siblingsOf, uniqueNameInList, normalizeAngleDegrees, cleanSceneName,
+  prefabRootPart, findPrefabByRef, findPrefabCycle,
+} from '../core/scene-tree.js';
+import {
+  normalizeCharacter, normalizeCollider, normalizeCameraFollow,
+  DEFAULT_CHARACTER, DEFAULT_COLLIDER, DEFAULT_CAMERA_FOLLOW,
+} from '../core/character.js';
+import {
+  PROJECT_ACTIONS, defaultProjectActions, normalizeActionBindings,
+} from '../core/actions.js';
+import {
+  normalizeRuleGraphState, validateRuleGraph, VisualRuleRuntime, isRuleLikeKind,
+} from '../core/visual-rules.js';
 
 export const BLANK_MOVE_SPEED = 4.5;
-export const BLANK_SPRITE_LIMIT = 256;
-export const BLANK_CAMERA_ZOOM_MIN = 0.5;
-export const BLANK_CAMERA_ZOOM_MAX = 4;
-export const BLANK_BACKGROUND_DEFAULT = '#0b2033';
+export const BLANK_SPRITE_LIMIT = SCENE_OBJECT_LIMIT;
+export const BLANK_CAMERA_ZOOM_MIN = SCENE_CAMERA_ZOOM_MIN;
+export const BLANK_CAMERA_ZOOM_MAX = SCENE_CAMERA_ZOOM_MAX;
+export const BLANK_BACKGROUND_DEFAULT = SCENE_BACKGROUND_DEFAULT;
+const SANDBOX_EVENT_LIMIT = 32;
+const RESOURCE_REF_FIELDS = ['image', 'imageResourceId', 'imageId', 'sound', 'soundId', 'audio', 'audioId', 'clip', 'font', 'fontId', 'script', 'scriptId'];
+
+function copyResourceFields(source, target) {
+  if (!source || !target) return target;
+  for (const field of RESOURCE_REF_FIELDS) {
+    if (typeof source[field] === 'string' && source[field]) target[field] = source[field];
+  }
+  return target;
+}
 
 function finite(v, fallback) {
   const n = Number(v);
@@ -41,60 +70,64 @@ function linearColor(hex) {
   return [Math.pow(r, 2.2), Math.pow(g, 2.2), Math.pow(b, 2.2)];
 }
 
-export function defaultBlankScene() {
-  return {
-    version: 1,
-    name: 'Escena 1',
-    background: BLANK_BACKGROUND_DEFAULT,
-    camera: { x: 0, y: 0, zoom: 1.5 },
-    sprites: [],
-    controlledId: '',
-  };
+function rotationToTurn(degrees) {
+  const deg = Number(degrees) || 0;
+  return ((Math.round((deg / 360) * TURNS) % TURNS) + TURNS) % TURNS;
 }
 
-// Normaliza la escena que llega del .probon, de la partida o del editor:
-// conserva el modo, el fondo, la cámara y los sprites con posiciones finitas.
-export function normalizeBlankScene(raw) {
-  const base = defaultBlankScene();
-  if (!raw || typeof raw !== 'object') return base;
-  const cam = raw.camera && typeof raw.camera === 'object' ? raw.camera : {};
-  const out = {
-    version: 1,
-    name: cleanText(raw.name, 40) || base.name,
-    background: cleanColor(raw.background),
-    camera: {
-      x: round3(cam.x, 0),
-      y: round3(cam.y, 0),
-      zoom: Math.max(BLANK_CAMERA_ZOOM_MIN, Math.min(BLANK_CAMERA_ZOOM_MAX, round3(cam.zoom, 1.5))),
-    },
-    sprites: [],
-    controlledId: '',
-  };
-  const seen = new Set();
-  const list = Array.isArray(raw.sprites) ? raw.sprites.slice(0, BLANK_SPRITE_LIMIT) : [];
-  for (const src of list) {
-    if (!src || typeof src !== 'object') continue;
-    const frame = cleanText(src.frame, 120);
-    if (!frame) continue;
-    let id = cleanText(src.id, 60).replace(/[^a-zA-Z0-9_-]/g, '') || `sprite_${out.sprites.length + 1}`;
-    if (seen.has(id)) {
-      let n = out.sprites.length + 1;
-      let next = `sprite_${n}`;
-      while (seen.has(next)) { n++; next = `sprite_${n}`; }
-      id = next;
+// Resolución de colisiones AABB por eje para el personaje controlado.
+function resolveAxisX(px, py, dx, halfW, halfH, solids) {
+  let nx = px + dx;
+  for (let pass = 0; pass < 4; pass++) {
+    let hit = false;
+    for (const s of solids) {
+      if (Math.abs(nx - s.x) < halfW + s.halfW && Math.abs(py - s.y) < halfH + s.halfH) {
+        if (dx > 0) nx = Math.min(nx, s.x - (halfW + s.halfW));
+        else nx = Math.max(nx, s.x + (halfW + s.halfW));
+        hit = true;
+      }
     }
-    seen.add(id);
-    out.sprites.push({
-      id,
-      name: cleanText(src.name, 40) || `Sprite ${out.sprites.length + 1}`,
-      frame,
-      x: round3(src.x, 0),
-      y: round3(src.y, 0),
-    });
+    if (!hit) break;
   }
-  if (out.sprites.some((s) => s.id === raw.controlledId)) out.controlledId = String(raw.controlledId);
-  else out.controlledId = out.sprites[0]?.id || '';
-  return out;
+  return nx;
+}
+
+function resolveAxisY(px, py, dy, halfW, halfH, solids) {
+  let ny = py + dy;
+  let hitDown = false;
+  let hitUp = false;
+  if (dy === 0) return { y: ny, hitDown, hitUp };
+  for (let pass = 0; pass < 4; pass++) {
+    let hit = false;
+    for (const s of solids) {
+      if (Math.abs(px - s.x) < halfW + s.halfW && Math.abs(ny - s.y) < halfH + s.halfH) {
+        if (dy > 0) { ny = Math.min(ny, s.y - (halfH + s.halfH)); hitDown = true; }
+        else { ny = Math.max(ny, s.y + (halfH + s.halfH)); hitUp = true; }
+        hit = true;
+      }
+    }
+    if (!hit) break;
+  }
+  return { y: ny, hitDown, hitUp };
+}
+
+function standingOnSolid(px, py, halfW, halfH, solids) {
+  for (const s of solids) {
+    if (Math.abs(px - s.x) >= halfW + s.halfW) continue;
+    const foot = py + halfH;
+    if (foot >= s.y - s.halfH - 0.001 && foot <= s.y - s.halfH + 0.03) return true;
+  }
+  return false;
+}
+
+export function defaultBlankScene() {
+  return defaultSceneState();
+}
+
+// Acepta una escena antigua plana (name/background/camera/sprites) o el estado
+// nuevo con varias escenas y objetos jerárquicos.
+export function normalizeBlankScene(raw) {
+  return normalizeSceneLibrary(raw);
 }
 
 export class BlankGame {
@@ -107,6 +140,7 @@ export class BlankGame {
     this.itemIds = [];
     for (const id of Object.keys(this.data.items)) this._registerItemId(id);
     this.projectKey = options.projectKey || PROJECT_KEY;
+    this.actionBindings = defaultProjectActions();
     this.saveManager = new SaveManager(options.saveKey || 'probon.blank.save');
     this.inventory = {};
     // Colecciones mínimas para que las herramientas compartidas de Studio y
@@ -127,6 +161,8 @@ export class BlankGame {
     this.weather = { kind: 'clear', timer: 50 };
     this.day = 1;
     this.cameraZoom = 1.5;
+    this.playSeconds = 0;
+    this.hadSave = false;
     this.studioMode = false;
     this.testing = false;
     this.ready = false;
@@ -137,7 +173,11 @@ export class BlankGame {
     this.atlas = null;
     this.stream = null;
     this.scene = defaultBlankScene();
+    this.ruleGraph = normalizeRuleGraphState({ nodes: [], edges: [], variables: {} });
     this.onSceneChange = null;
+    this.testReturnSceneId = '';
+    this.testSandbox = null;
+    this.lastPrefabError = '';
     this._entities = new Map();
     this._entityBySprite = new Map();
     this._testPos = new Map();
@@ -160,7 +200,9 @@ export class BlankGame {
     this.stream = engine.stream;
     if (engine.renderer && typeof engine.renderer.setOccluderCheck === 'function') engine.renderer.setOccluderCheck(null);
     engine.addSystem('escena2d', (e, dt) => this._fixedStep(dt));
+    engine.input?.setActionBindings?.(this.actionBindings);
     const saved = this.saveManager.load();
+    this.hadSave = !!saved;
     if (saved && saved.scene) {
       try { this.scene = normalizeBlankScene(saved.scene); } catch (err) { this.scene = defaultBlankScene(); }
     }
@@ -175,12 +217,97 @@ export class BlankGame {
     if (keys.projectKey) this.projectKey = String(keys.projectKey);
   }
 
+  // Acciones del proyecto: teclado, mando y controles táctiles.
+  getActionBindings() {
+    return normalizeActionBindings(this.actionBindings);
+  }
+
+  setActionBindings(raw) {
+    this.actionBindings = normalizeActionBindings(raw);
+    this.engine?.input?.setActionBindings?.(this.actionBindings);
+    return this.getActionBindings();
+  }
+
+  updateActionBinding(action, patch = {}) {
+    if (!PROJECT_ACTIONS.includes(action)) return null;
+    const current = this.getActionBindings();
+    const merge = patch && typeof patch === 'object' ? patch : {};
+    return this.setActionBindings({
+      ...current,
+      [action]: { ...current[action], ...merge },
+    });
+  }
+
+  // Reglas visuales del grafo de Studio: se ejecutan sobre la copia temporal
+  // de la prueba, nunca sobre la escena guardada.
+  setRuleGraph(raw) {
+    this.ruleGraph = normalizeRuleGraphState(raw || { nodes: [], edges: [], variables: {} });
+    return this.getRuleGraph();
+  }
+
+  getRuleGraph() {
+    return normalizeRuleGraphState(this.ruleGraph);
+  }
+
+  _ruleValidationContext(state = this.scene) {
+    const loaded = normalizeBlankScene(state);
+    const active = this._activeScene(loaded);
+    const objects = [];
+    for (const scene of loaded.scenes || []) {
+      for (const obj of scene.objects || []) {
+        objects.push({ id: obj.id, name: obj.name, sceneId: scene.id, visible: obj.visible !== false });
+      }
+    }
+    return {
+      sceneId: active?.id || '',
+      sceneObjects: active ? active.objects.map((o) => ({ id: o.id, name: o.name, visible: o.visible !== false })) : [],
+      allObjects: objects,
+      objects,
+      scenes: (loaded.scenes || []).map((s) => ({ id: s.id, name: s.name })),
+      prefabs: (loaded.prefabs || []).map((p) => ({ id: p.id, name: p.name })),
+      controlledId: active?.controlledId || '',
+    };
+  }
+
+  getRuleState() {
+    const runtime = this.testSandbox?.rules || null;
+    const graph = runtime ? runtime.graphState : normalizeRuleGraphState(this.ruleGraph);
+    const hasRules = (graph.nodes || []).some((node) => isRuleLikeKind(node?.kind));
+    const validation = hasRules
+      ? validateRuleGraph(graph, this._ruleValidationContext(this.scene))
+      : { ok: true, valid: true, issues: [], invalidEdgeKeys: [], invalidNodeIds: [] };
+    if (!runtime) {
+      return {
+        active: false, running: false, variables: {}, activeNodeIds: [],
+        issues: validation.issues, valid: validation.valid,
+        transitions: 0, sceneId: this._activeScene(this.scene)?.id || '',
+        trace: [], error: '',
+      };
+    }
+    return {
+      active: true, running: true,
+      variables: runtime.getVariables(),
+      activeNodeIds: runtime.getActiveNodeIds(),
+      issues: validation.issues, valid: validation.valid,
+      transitions: runtime.sceneTransitions,
+      sceneId: runtime.sceneId,
+      trace: runtime.trace.slice(-40),
+      error: this.testSandbox?.ruleError || '',
+    };
+  }
+
+  _sceneState() {
+    return this.testSandbox ? this.testSandbox.scene : this.scene;
+  }
+
   _applyBackground() {
-    this._bgRgb = linearColor(this.scene.background);
+    this._bgRgb = linearColor(this._sceneState().background);
   }
 
   _resetCamera() {
-    const s = this.scene.camera;
+    const s = this.testSandbox && this.testSandbox.camera
+      ? this.testSandbox.camera
+      : this._sceneState().camera;
     if (this.engine && this.engine.camera) {
       const cam = this.engine.camera;
       cam.x = s.x;
@@ -193,18 +320,20 @@ export class BlankGame {
   }
 
   controlledSprite() {
-    const scene = this.scene;
+    const scene = this._sceneState();
     if (!scene || !Array.isArray(scene.sprites) || !scene.sprites.length) return null;
     return scene.sprites.find((s) => s.id === scene.controlledId) || scene.sprites[0] || null;
   }
 
-  // Refleja los sprites de la escena en el ECS del motor: usa el atlas en vivo
-  // (también al reimportar PNG) y muestra la posición de prueba mientras se juega.
+  // Refleja los objetos visibles de la escena activa en el ECS del motor: usa
+  // el atlas en vivo (también al reimportar PNG) y muestra la posición de
+  // prueba mientras se juega. Al cambiar de escena destruye las entidades que
+  // ya no están y crea las nuevas sin duplicarlas.
   _syncEntities() {
     if (!this.ecs || !this.engine || !this.atlas) return;
     const ecs = this.ecs;
     const live = new Set();
-    for (const rec of this.scene.sprites) {
+    for (const rec of this._sceneState().sprites) {
       live.add(rec.id);
       let ent = this._entities.get(rec.id);
       if (ent && !ecs.alive[ent]) {
@@ -215,9 +344,10 @@ export class BlankGame {
       const pos = this.testing && this._testPos.has(rec.id) ? this._testPos.get(rec.id) : rec;
       const tx = Math.round(finite(pos.x, 0) * FP);
       const ty = Math.round(finite(pos.y, 0) * FP);
+      const turn = rotationToTurn(rec.rotation);
       if (!ent) {
         ent = this.engine.spawnSprite({
-          x: finite(pos.x, 0), y: finite(pos.y, 0), frame: rec.frame,
+          x: finite(pos.x, 0), y: finite(pos.y, 0), frame: rec.frame, rot: turn,
           layer: 1, unlit: 1, shadow: 0, outline: 0,
         });
         if (!ent) continue;
@@ -227,6 +357,7 @@ export class BlankGame {
       }
       const t = ecs.component('transform');
       if (t.x[ent] !== tx || t.y[ent] !== ty) ecs.set(ent, 'transform', { x: tx, y: ty });
+      if (t.rot && t.rot[ent] !== turn) ecs.set(ent, 'transform', { rot: turn });
       const sp = ecs.component('sprite');
       const fid = this.atlas.frameId(rec.frame);
       if (sp.frame[ent] !== fid) ecs.set(ent, 'sprite', { frame: fid });
@@ -242,39 +373,24 @@ export class BlankGame {
   }
 
   // Movimiento a 60 Hz fijos del sprite controlado: teclado, mando y táctil
-  // pasan por Input.moveVector(), igual que en el resto del motor.
+  // pasan por Input.moveVector(), igual que en el resto del motor. La prueba
+  // corre sobre la copia temporal, con su propio tiempo y su propia entrada.
   _fixedStep(dt) {
-    if (!this.testing || !this.engine || this.engine.paused) return;
-    const ctrl = this.controlledSprite();
-    if (!ctrl) return;
-    const input = this.engine.input;
-    if (!input || typeof input.moveVector !== 'function') return;
-    const mv = input.moveVector();
-    if (!mv || (!mv.x && !mv.y)) return;
-    const cur = this._testPos.get(ctrl.id) || { x: ctrl.x, y: ctrl.y };
-    let dx = mv.x, dy = mv.y;
-    const len = Math.hypot(dx, dy);
-    if (len > 1) { dx /= len; dy /= len; }
-    this._testPos.set(ctrl.id, {
-      x: round3(cur.x + dx * BLANK_MOVE_SPEED * dt),
-      y: round3(cur.y + dy * BLANK_MOVE_SPEED * dt),
-    });
+    if (!this.testSandbox || !this.engine || this.engine.paused) return;
+    if (this.testSandbox.paused) return;
+    this.stepTestSandbox(dt);
   }
 
   frame(engine, dt) {
     if (!this.ready) return;
     this._syncEntities();
     const cam = engine.camera;
-    const sceneCam = this.scene.camera;
+    const sceneCam = this._sceneState().camera;
     if (this.testing) {
-      const ctrl = this.controlledSprite();
-      const pos = ctrl ? (this._testPos.get(ctrl.id) || ctrl) : null;
-      if (pos && Number.isFinite(pos.x) && Number.isFinite(pos.y)) {
-        const k = Math.min(1, Math.max(0, dt * 9));
-        cam.x += (pos.x - cam.x) * k;
-        cam.y += (pos.y - cam.y) * k;
-      }
-      cam.zoom = sceneCam.zoom;
+      const testCam = this.testSandbox?.camera || sceneCam;
+      cam.x = testCam.x;
+      cam.y = testCam.y;
+      cam.zoom = testCam.zoom;
     } else {
       cam.x = sceneCam.x;
       cam.y = sceneCam.y;
@@ -289,15 +405,174 @@ export class BlankGame {
     engine.renderer.endFrame();
   }
 
-  // ---------- Escena editable ----------
-  getScene() {
-    return normalizeBlankScene(JSON.parse(JSON.stringify(this.scene)));
+  // ---------- Escenas y objetos jerárquicos ----------
+  _activeScene(state = this._sceneState()) {
+    const scenes = Array.isArray(state?.scenes) ? state.scenes : [];
+    return scenes.find((s) => s.id === state.activeSceneId)
+      || scenes.find((s) => s.id === state.initialSceneId)
+      || scenes[0] || null;
   }
 
-  applyScene(raw, options = {}) {
+  _draftState() {
+    return normalizeBlankScene(this.scene);
+  }
+
+  _usedObjectIds(state) {
+    const used = new Set();
+    for (const scene of state.scenes || []) for (const obj of scene.objects || []) used.add(obj.id);
+    return used;
+  }
+
+  _nextObjectIdIn(used) {
+    let n = 1;
+    while (used.has(`sprite_${n}`)) n++;
+    const id = `sprite_${n}`;
+    used.add(id);
+    return id;
+  }
+
+  _nextSceneIdIn(state) {
+    const used = new Set((state.scenes || []).map((s) => s.id));
+    let n = 1;
+    while (used.has(`scene_${n}`)) n++;
+    return `scene_${n}`;
+  }
+
+  _nextPrefabIdIn(state) {
+    const used = new Set((state.prefabs || []).map((p) => p.id));
+    let n = 1;
+    while (used.has(`prefab_${n}`)) n++;
+    return `prefab_${n}`;
+  }
+
+  _nextInstanceIdIn(state) {
+    const used = new Set();
+    for (const scene of state.scenes || []) {
+      for (const obj of scene.objects || []) {
+        if (obj.prefabInstanceId) used.add(obj.prefabInstanceId);
+      }
+    }
+    let n = 1;
+    while (used.has(`inst_${n}`)) n++;
+    return `inst_${n}`;
+  }
+
+  _prefabById(state, ref) {
+    return findPrefabByRef(state, ref);
+  }
+
+  _prefabInstanceCount(state, prefabId) {
+    const ids = new Set();
+    for (const scene of state.scenes || []) {
+      for (const obj of scene.objects || []) {
+        if (obj.prefabId === prefabId && obj.prefabInstanceId) ids.add(obj.prefabInstanceId);
+      }
+    }
+    return ids.size;
+  }
+
+  _prefabParentCycle(objects) {
+    const byId = new Map((objects || []).map((o) => [o.id, o]));
+    for (const obj of objects || []) {
+      const seen = new Set([obj.id]);
+      let parentId = obj.parentId;
+      while (parentId) {
+        if (seen.has(parentId)) return true;
+        seen.add(parentId);
+        parentId = byId.get(parentId)?.parentId || '';
+      }
+    }
+    return false;
+  }
+
+  listPrefabs() {
+    return (this.scene.prefabs || []).map((prefab) => ({
+      id: prefab.id,
+      name: prefab.name,
+      parts: prefab.objects.length,
+      dependencies: [...(prefab.dependencies || [])],
+      instances: this._prefabInstanceCount(this.scene, prefab.id),
+    }));
+  }
+
+  prefabCycle() {
+    return findPrefabCycle(this.scene.prefabs || []);
+  }
+
+  _templateFromBranch(scene, objectId) {
+    const rootObj = findObjectById(scene, objectId);
+    if (!rootObj) return null;
+    const branchIds = objectSubtreeIds(scene, objectId);
+    const branch = scene.objects.filter((o) => branchIds.has(o.id));
+    if (!branch.length) return null;
+    const partMap = new Map();
+    branch.forEach((obj, idx) => partMap.set(obj.id, idx === 0 ? 'root' : `part_${idx + 1}`));
+    const dependencies = new Set();
+    const objects = branch.map((obj, idx) => {
+      if (obj.prefabId) dependencies.add(obj.prefabId);
+      const isRoot = obj.id === objectId;
+      const part = {
+        id: partMap.get(obj.id),
+        name: obj.name,
+        frame: obj.frame,
+        parentId: isRoot ? '' : (partMap.get(obj.parentId) || 'root'),
+        visible: obj.visible !== false,
+        order: isRoot ? 0 : obj.order,
+        x: isRoot ? 0 : obj.x,
+        y: isRoot ? 0 : obj.y,
+        rotation: isRoot ? 0 : obj.rotation,
+        character: { ...normalizeCharacter(obj.character, DEFAULT_CHARACTER) },
+        collider: { ...normalizeCollider(obj.collider, DEFAULT_COLLIDER) },
+        cameraFollow: { ...normalizeCameraFollow(obj.cameraFollow, DEFAULT_CAMERA_FOLLOW) },
+      };
+      return copyResourceFields(obj, part);
+    });
+    return { objects, dependencies: [...dependencies] };
+  }
+
+  _newSpriteId() {
+    return this._nextObjectIdIn(this._usedObjectIds(this.scene));
+  }
+
+  _spawnOffset(index) {
+    const spots = [[0, 0], [0.9, 0], [0, 0.9], [0.9, 0.9], [-0.9, 0], [0, -0.9], [-0.9, 0.9], [-0.9, -0.9]];
+    const spot = spots[index % spots.length];
+    const ring = Math.floor(index / spots.length) * 0.4 + 1;
+    return [spot[0] * ring, spot[1] * ring];
+  }
+
+  _syncTestPositions() {
+    const state = this._sceneState();
+    const positions = this.testSandbox ? this.testSandbox.positions : this._testPos;
+    const live = new Set((state.sprites || []).map((s) => s.id));
+    for (const id of [...positions.keys()]) {
+      if (!live.has(id)) positions.delete(id);
+    }
+    for (const rec of state.sprites || []) {
+      if (!positions.has(rec.id)) positions.set(rec.id, { x: rec.x, y: rec.y });
+    }
+  }
+
+  _commitScene(state, options = {}) {
+    this.scene = normalizeBlankScene(state);
+    if (this.testing) this._syncTestPositions();
+    this._applyBackground();
+    if (options.resetCamera) this._resetCamera();
+    this._syncEntities();
+    this._notifyScene();
+    return this.getScene();
+  }
+
+  getScene() {
+    return normalizeBlankScene(this.scene);
+  }
+
+  applyScene(raw) {
+    this.testSandbox = null;
     this.scene = normalizeBlankScene(raw);
     this.testing = false;
-    this._testPos.clear();
+    this.testReturnSceneId = '';
+    this._testPos = new Map();
     this._applyBackground();
     this._resetCamera();
     this._syncEntities();
@@ -310,103 +585,1280 @@ export class BlankGame {
     try { this.onSceneChange(); } catch (err) { /* una vista rota no cambia la escena */ }
   }
 
-  _newSpriteId() {
-    const used = new Set(this.scene.sprites.map((s) => s.id));
-    let n = this.scene.sprites.length + 1;
-    let id = `sprite_${n}`;
-    while (used.has(id)) { n++; id = `sprite_${n}`; }
-    return id;
+  getScenes() {
+    return this.scene.scenes.map((scene) => ({
+      id: scene.id,
+      name: scene.name,
+      initial: scene.id === this.scene.initialSceneId,
+      active: scene.id === this.scene.activeSceneId,
+      objects: scene.objects.length,
+      visible: resolveSceneRenderObjects(scene).length,
+    }));
   }
 
-  _spawnOffset(index) {
-    const spots = [[0, 0], [0.9, 0], [0, 0.9], [0.9, 0.9], [-0.9, 0], [0, -0.9], [-0.9, 0.9], [-0.9, -0.9]];
-    const spot = spots[index % spots.length];
-    const ring = Math.floor(index / spots.length) * 0.4 + 1;
-    return [spot[0] * ring, spot[1] * ring];
+  // Crea una escena nueva después de la activa y la deja seleccionada.
+  addScene(name = '') {
+    const draft = this._draftState();
+    const id = this._nextSceneIdIn(draft);
+    const baseName = cleanSceneName(name, `Escena ${draft.scenes.length + 1}`);
+    const sceneName = uniqueNameInList(draft.scenes.map((s) => s.name), baseName);
+    const scene = defaultSceneDefinition(id, sceneName);
+    const activeIdx = draft.scenes.findIndex((s) => s.id === draft.activeSceneId);
+    draft.scenes.splice(activeIdx >= 0 ? activeIdx + 1 : draft.scenes.length, 0, scene);
+    draft.activeSceneId = scene.id;
+    if (!this.testSandbox) {
+      this.testing = false;
+      this.testReturnSceneId = '';
+      this._testPos = new Map();
+    }
+    this._commitScene(draft, { resetCamera: true });
+    return JSON.parse(JSON.stringify(this._activeScene(this.scene)));
+  }
+
+  renameScene(ref, name) {
+    const draft = this._draftState();
+    const scene = findSceneByRef(draft, ref);
+    if (!scene) return false;
+    const clean = cleanSceneName(name, '');
+    if (!clean) return false;
+    const others = draft.scenes.filter((s) => s.id !== scene.id).map((s) => s.name);
+    scene.name = uniqueNameInList(others, clean);
+    this._commitScene(draft);
+    return true;
+  }
+
+  duplicateScene(ref) {
+    const draft = this._draftState();
+    const src = findSceneByRef(draft, ref);
+    if (!src) return null;
+    const idx = draft.scenes.indexOf(src);
+    const id = this._nextSceneIdIn(draft);
+    const name = uniqueNameInList(draft.scenes.map((s) => s.name), `Copia de ${src.name}`);
+    const scene = defaultSceneDefinition(id, name);
+    scene.background = src.background;
+    scene.camera = { ...src.camera };
+    const used = this._usedObjectIds(draft);
+    const usedInstances = new Set();
+    for (const sc of draft.scenes) for (const o of sc.objects) if (o.prefabInstanceId) usedInstances.add(o.prefabInstanceId);
+    const nextInstance = () => {
+      let n = 1;
+      while (usedInstances.has(`inst_${n}`)) n++;
+      const value = `inst_${n}`;
+      usedInstances.add(value);
+      return value;
+    };
+    const instanceMap = new Map();
+    const idMap = new Map();
+    for (const obj of src.objects) idMap.set(obj.id, this._nextObjectIdIn(used));
+    scene.objects = src.objects.map((obj) => {
+      const copy = {
+        ...obj,
+        id: idMap.get(obj.id),
+        parentId: obj.parentId && idMap.has(obj.parentId) ? idMap.get(obj.parentId) : '',
+      };
+      if (obj.prefabOverrides) copy.prefabOverrides = { ...obj.prefabOverrides };
+      if (obj.prefabInstanceId) {
+        if (!instanceMap.has(obj.prefabInstanceId)) instanceMap.set(obj.prefabInstanceId, nextInstance());
+        copy.prefabInstanceId = instanceMap.get(obj.prefabInstanceId);
+      }
+      return copy;
+    });
+    scene.controlledId = src.controlledId && idMap.has(src.controlledId)
+      ? idMap.get(src.controlledId)
+      : (scene.objects[0]?.id || '');
+    draft.scenes.splice(idx + 1, 0, scene);
+    draft.activeSceneId = scene.id;
+    if (!this.testSandbox) {
+      this.testing = false;
+      this.testReturnSceneId = '';
+      this._testPos = new Map();
+    }
+    this._commitScene(draft, { resetCamera: true });
+    return JSON.parse(JSON.stringify(this._activeScene(this.scene)));
+  }
+
+  removeScene(ref) {
+    const draft = this._draftState();
+    const scene = findSceneByRef(draft, ref);
+    if (!scene) return false;
+    if (draft.scenes.length <= 1) return false;
+    const idx = draft.scenes.indexOf(scene);
+    draft.scenes.splice(idx, 1);
+    if (draft.initialSceneId === scene.id) {
+      const fallback = draft.scenes[Math.min(idx, draft.scenes.length - 1)] || draft.scenes[0];
+      draft.initialSceneId = fallback.id;
+    }
+    let reset = false;
+    if (draft.activeSceneId === scene.id) {
+      draft.activeSceneId = draft.initialSceneId;
+      if (!this.testSandbox) {
+        this.testing = false;
+        this.testReturnSceneId = '';
+        this._testPos = new Map();
+      }
+      reset = true;
+    }
+    this._commitScene(draft, { resetCamera: reset });
+    return true;
+  }
+
+  moveScene(ref, direction) {
+    const draft = this._draftState();
+    const scene = findSceneByRef(draft, ref);
+    if (!scene) return false;
+    const idx = draft.scenes.indexOf(scene);
+    const delta = (direction === 1 || direction === 'down' || direction === 'bajar' || direction === 'abajo') ? 1 : -1;
+    const to = idx + delta;
+    if (to < 0 || to >= draft.scenes.length) return false;
+    draft.scenes.splice(idx, 1);
+    draft.scenes.splice(to, 0, scene);
+    this.scene = normalizeBlankScene(draft);
+    this._notifyScene();
+    return true;
+  }
+
+  setInitialScene(ref) {
+    const draft = this._draftState();
+    const scene = findSceneByRef(draft, ref);
+    if (!scene) return false;
+    draft.initialSceneId = scene.id;
+    this.scene = normalizeBlankScene(draft);
+    this._applyBackground();
+    this._syncEntities();
+    this._notifyScene();
+    return true;
+  }
+
+  // Cambia la escena de la copia temporal sin tocar la escena editada.
+  _changeTestSandboxScene(sandbox, ref) {
+    if (!sandbox) return false;
+    const draft = normalizeBlankScene(sandbox.scene);
+    const scene = findSceneByRef(draft, ref);
+    if (!scene) return false;
+    if (draft.activeSceneId === scene.id) return true;
+    draft.activeSceneId = scene.id;
+    sandbox.scene = normalizeBlankScene(draft);
+    sandbox.positions = this._sandboxPositions(sandbox.scene);
+    sandbox.controlledId = sandbox.scene.controlledId || '';
+    sandbox.camera = { ...sandbox.scene.camera };
+    sandbox.bodies = new Map();
+    sandbox.jumpPrev = false;
+    sandbox.transitions = Math.max(0, Math.trunc(Number(sandbox.transitions) || 0) + 1);
+    if (Array.isArray(sandbox.events) && sandbox.events.length < SANDBOX_EVENT_LIMIT) {
+      sandbox.events.push({ type: 'scene', sceneId: scene.id, time: Number(sandbox.time) || 0 });
+    }
+    this._testPos = sandbox.positions;
+    this._applyBackground();
+    this._resetCamera();
+    this._syncEntities();
+    return true;
+  }
+
+  _notifySandboxRuleScene(sandbox) {
+    if (!sandbox || !sandbox.rules) return;
+    if (!sandbox.ruleEnv) sandbox.ruleEnv = this._createRuleEnv(sandbox);
+    try {
+      sandbox.rules.enterScene(sandbox.ruleEnv);
+    } catch (err) {
+      sandbox.ruleError = err.message || String(err);
+    }
+  }
+
+  // Cambia la escena activa (también desde ProbonScript con game.changeScene).
+  // Durante una prueba cambia solo la copia temporal, nunca la escena editada.
+  changeScene(ref) {
+    if (this.testSandbox) {
+      const sandbox = this.testSandbox;
+      const before = this._activeScene(sandbox.scene)?.id || '';
+      const ok = this._changeTestSandboxScene(sandbox, ref);
+      if (!ok) return false;
+      const after = this._activeScene(sandbox.scene)?.id || '';
+      if (after !== before && sandbox.rules) this._notifySandboxRuleScene(sandbox);
+      return true;
+    }
+    const draft = this._draftState();
+    const scene = findSceneByRef(draft, ref);
+    if (!scene) return false;
+    if (draft.activeSceneId === scene.id) return true;
+    draft.activeSceneId = scene.id;
+    this.scene = normalizeBlankScene(draft);
+    this._testPos = new Map();
+    this._applyBackground();
+    this._resetCamera();
+    this._syncEntities();
+    this._notifyScene();
+    return true;
+  }
+
+  setActiveScene(ref) {
+    return this.changeScene(ref);
   }
 
   addSceneSprite(frameName, options = {}) {
     const frame = cleanText(frameName, 120);
     if (!frame) return null;
-    if (this.scene.sprites.length >= BLANK_SPRITE_LIMIT) return null;
     if (!this.atlas || !this.atlas.frames || !this.atlas.frames[frame]) return null;
-    const off = this._spawnOffset(this.scene.sprites.length);
-    const cam = this.scene.camera;
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    if (!scene || scene.objects.length >= BLANK_SPRITE_LIMIT) return null;
+    const used = this._usedObjectIds(draft);
+    const id = this._nextObjectIdIn(used);
+    let parentId = typeof options.parentId === 'string' ? options.parentId.trim() : '';
+    if (parentId && !findObjectById(scene, parentId)) parentId = '';
+    const siblings = siblingsOf(scene, parentId);
+    const cam = scene.camera || { x: 0, y: 0, zoom: 1.5 };
+    const off = this._spawnOffset(scene.objects.length);
+    const defaultX = parentId ? 0 : round3(finite(cam.x, 0) + off[0], 0);
+    const defaultY = parentId ? 0 : round3(finite(cam.y, 0) + off[1], 0);
     const rec = {
-      id: this._newSpriteId(),
-      name: cleanText(options.name, 40) || `Sprite ${this.scene.sprites.length + 1}`,
+      id,
+      name: cleanText(options.name, 40) || `Sprite ${scene.objects.length + 1}`,
       frame,
-      x: round3(options.x ?? cam.x + off[0]),
-      y: round3(options.y ?? cam.y + off[1]),
+      parentId,
+      visible: options.visible === undefined ? true : options.visible !== false && options.visible !== 0,
+      order: siblings.length ? Math.max(...siblings.map((s) => s.order)) + 1 : 0,
+      x: round3(options.x ?? defaultX, defaultX),
+      y: round3(options.y ?? defaultY, defaultY),
+      rotation: normalizeAngleDegrees(options.rotation ?? 0),
+      character: normalizeCharacter(options.character, DEFAULT_CHARACTER),
+      collider: normalizeCollider(options.collider, DEFAULT_COLLIDER),
+      cameraFollow: normalizeCameraFollow(options.cameraFollow, DEFAULT_CAMERA_FOLLOW),
     };
-    this.scene.sprites.push(rec);
-    if (!this.scene.controlledId) this.scene.controlledId = rec.id;
-    this._syncEntities();
-    this._notifyScene();
-    return { ...rec };
+    scene.objects.push(rec);
+    if (!scene.controlledId || !findObjectById(scene, scene.controlledId)) scene.controlledId = rec.id;
+    this._commitScene(draft);
+    const created = findObjectById(this._activeScene(this.scene), id);
+    return created ? { ...created } : null;
+  }
+
+  addSceneChild(parentId, frameName, options = {}) {
+    return this.addSceneSprite(frameName, { ...options, parentId });
   }
 
   updateSceneSprite(id, patch = {}) {
-    const rec = this.scene.sprites.find((s) => s.id === id);
-    if (!rec) return null;
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const obj = findObjectById(scene, id);
+    if (!obj) return null;
     if (patch.name !== undefined) {
       const name = cleanText(patch.name, 40);
-      if (name) rec.name = name;
+      if (name) obj.name = name;
     }
     if (patch.frame !== undefined) {
       const frame = cleanText(patch.frame, 120);
       if (!frame || !this.atlas || !this.atlas.frames || !this.atlas.frames[frame]) return null;
-      rec.frame = frame;
+      obj.frame = frame;
     }
-    if (patch.x !== undefined && Number.isFinite(Number(patch.x))) rec.x = round3(patch.x, rec.x);
-    if (patch.y !== undefined && Number.isFinite(Number(patch.y))) rec.y = round3(patch.y, rec.y);
-    this._syncEntities();
-    this._notifyScene();
-    return { ...rec };
+    if (patch.x !== undefined && Number.isFinite(Number(patch.x))) obj.x = round3(patch.x, obj.x);
+    if (patch.y !== undefined && Number.isFinite(Number(patch.y))) obj.y = round3(patch.y, obj.y);
+    if (patch.rotation !== undefined && Number.isFinite(Number(patch.rotation))) {
+      obj.rotation = normalizeAngleDegrees(patch.rotation);
+    }
+    if (patch.visible !== undefined) {
+      obj.visible = patch.visible !== false && patch.visible !== 0 && patch.visible !== 'false';
+    }
+    if (patch.parentId !== undefined) {
+      const nextParent = typeof patch.parentId === 'string' ? patch.parentId.trim() : '';
+      if (nextParent) {
+        if (nextParent === id || !findObjectById(scene, nextParent)) return null;
+        if (objectSubtreeIds(scene, id).has(nextParent)) return null;
+      }
+      if ((obj.parentId || '') !== nextParent) {
+        obj.parentId = nextParent;
+        obj.order = siblingsOf(scene, nextParent).reduce((max, s) => Math.max(max, s.order), -1) + 1;
+      }
+    }
+    if (patch.order !== undefined && Number.isFinite(Number(patch.order))) {
+      obj.order = Math.max(0, Math.trunc(Number(patch.order)));
+    }
+    if (patch.character && typeof patch.character === 'object') {
+      obj.character = normalizeCharacter({ ...obj.character, ...patch.character }, obj.character);
+    }
+    if (patch.collider && typeof patch.collider === 'object') {
+      obj.collider = normalizeCollider({ ...obj.collider, ...patch.collider }, obj.collider);
+    }
+    if (patch.cameraFollow && typeof patch.cameraFollow === 'object') {
+      obj.cameraFollow = normalizeCameraFollow({ ...obj.cameraFollow, ...patch.cameraFollow }, obj.cameraFollow);
+    }
+    if (obj.prefabId) {
+      const prefab = findPrefabByRef(draft, obj.prefabId);
+      const tpl = prefab?.objects.find((o) => o.id === obj.prefabPartId);
+      if (prefab && tpl) {
+        if (!obj.prefabOverrides) obj.prefabOverrides = {};
+        const ov = obj.prefabOverrides;
+        for (const prop of ['name', 'frame', 'visible', 'x', 'y', 'rotation']) {
+          if (patch[prop] === undefined) continue;
+          const a = obj[prop];
+          const b = tpl[prop];
+          const same = (typeof a === 'number' && typeof b === 'number') ? Math.abs(a - b) < 0.001 : a === b;
+          if (same) delete ov[prop]; else ov[prop] = true;
+        }
+        if (patch.parentId !== undefined) {
+          const rootTpl = prefabRootPart(prefab);
+          if (rootTpl && tpl.id === rootTpl.id) {
+            if (obj.parentId) ov.parentId = true; else delete ov.parentId;
+          } else {
+            const expectedParentPart = tpl.parentId;
+            const parentObj = expectedParentPart
+              ? scene.objects.find((o) => o.prefabId === obj.prefabId && o.prefabInstanceId === obj.prefabInstanceId && o.prefabPartId === expectedParentPart)
+              : null;
+            if ((obj.parentId || '') === (parentObj?.id || '')) delete ov.parentId; else ov.parentId = true;
+          }
+        }
+        if (patch.order !== undefined) {
+          const rootTpl = prefabRootPart(prefab);
+          if (rootTpl && tpl.id === rootTpl.id) { /* la raíz conserva su orden de escena */ }
+          else if (obj.order === tpl.order) delete ov.order; else ov.order = true;
+        }
+      }
+    }
+    this._commitScene(draft);
+    const updated = findObjectById(this._activeScene(this.scene), id);
+    return updated ? { ...updated } : null;
+  }
+
+  setSceneObjectVisible(id, visible) {
+    return this.updateSceneSprite(id, { visible }) !== null;
+  }
+
+  setSceneObjectParent(id, parentId) {
+    return this.updateSceneSprite(id, { parentId }) !== null;
+  }
+
+  setSceneObjectTransform(id, transform = {}) {
+    const patch = {};
+    if (transform.x !== undefined) patch.x = transform.x;
+    if (transform.y !== undefined) patch.y = transform.y;
+    if (transform.rotation !== undefined) patch.rotation = transform.rotation;
+    return this.updateSceneSprite(id, patch);
   }
 
   setControlledSprite(id) {
-    if (!this.scene.sprites.some((s) => s.id === id)) return false;
-    this.scene.controlledId = id;
-    this._syncEntities();
-    this._notifyScene();
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const obj = findObjectById(scene, id);
+    if (!obj || !obj.visible) return false;
+    scene.controlledId = id;
+    this._commitScene(draft);
     return true;
   }
 
   removeSceneSprite(id) {
-    const idx = this.scene.sprites.findIndex((s) => s.id === id);
-    if (idx < 0) return false;
-    this.scene.sprites.splice(idx, 1);
-    if (this.scene.controlledId === id) this.scene.controlledId = this.scene.sprites[0]?.id || '';
-    this._testPos.delete(id);
-    this._syncEntities();
-    this._notifyScene();
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const target = findObjectById(scene, id);
+    if (!target) return false;
+    const removeIds = objectSubtreeIds(scene, id);
+    if (target.prefabId && target.prefabInstanceId && target.prefabPartId) {
+      const prefab = findPrefabByRef(draft, target.prefabId);
+      const rootTpl = prefab ? prefabRootPart(prefab) : null;
+      if (rootTpl && target.prefabPartId === rootTpl.id) {
+        for (const obj of scene.objects) {
+          if (obj.prefabId === target.prefabId && obj.prefabInstanceId === target.prefabInstanceId) {
+            removeIds.add(obj.id);
+            for (const subId of objectSubtreeIds(scene, obj.id)) removeIds.add(subId);
+          }
+        }
+      }
+    }
+    scene.objects = scene.objects.filter((obj) => !removeIds.has(obj.id));
+    if (!scene.controlledId || removeIds.has(scene.controlledId) || !findObjectById(scene, scene.controlledId)) {
+      scene.controlledId = scene.objects.find((obj) => obj.visible)?.id || scene.objects[0]?.id || '';
+    }
+    for (const rid of removeIds) {
+      if (!this.testSandbox) this._testPos.delete(rid);
+    }
+    this._commitScene(draft);
     return true;
   }
 
-  // ---------- Probar y volver a editar ----------
-  startTest() {
-    if (!this.scene.sprites.length || !this.controlledSprite()) return false;
+  duplicateSceneSprite(id) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const target = findObjectById(scene, id);
+    if (!target) return null;
+    const subtree = objectSubtreeIds(scene, id);
+    if (scene.objects.length + subtree.size > BLANK_SPRITE_LIMIT) return null;
+    const used = this._usedObjectIds(draft);
+    const usedInstances = new Set();
+    for (const sc of draft.scenes) for (const o of sc.objects) if (o.prefabInstanceId) usedInstances.add(o.prefabInstanceId);
+    const nextInstance = () => {
+      let n = 1;
+      while (usedInstances.has(`inst_${n}`)) n++;
+      const value = `inst_${n}`;
+      usedInstances.add(value);
+      return value;
+    };
+    const idMap = new Map();
+    for (const obj of scene.objects) {
+      if (subtree.has(obj.id)) idMap.set(obj.id, this._nextObjectIdIn(used));
+    }
+    const prefab = target.prefabId ? findPrefabByRef(draft, target.prefabId) : null;
+    const rootTpl = prefab ? prefabRootPart(prefab) : null;
+    const isPrefabRoot = !!(prefab && rootTpl && target.prefabPartId === rootTpl.id);
+    const stripPrefab = !!target.prefabId && !isPrefabRoot;
+    const instanceMap = new Map();
+    const clones = [];
+    for (const obj of scene.objects) {
+      if (!subtree.has(obj.id)) continue;
+      const isRoot = obj.id === id;
+      const clone = {
+        ...obj,
+        id: idMap.get(obj.id),
+        name: isRoot ? uniqueNameInList(scene.objects.map((o) => o.name), `${obj.name} copia`) : obj.name,
+        parentId: isRoot ? (obj.parentId || '') : (idMap.get(obj.parentId) || obj.parentId || ''),
+        order: isRoot ? obj.order + 0.5 : obj.order,
+      };
+      if (obj.prefabOverrides) clone.prefabOverrides = { ...obj.prefabOverrides };
+      if (stripPrefab) {
+        delete clone.prefabId;
+        delete clone.prefabInstanceId;
+        delete clone.prefabPartId;
+        delete clone.prefabOverrides;
+      } else if (obj.prefabId && obj.prefabInstanceId) {
+        if (!instanceMap.has(obj.prefabInstanceId)) instanceMap.set(obj.prefabInstanceId, nextInstance());
+        clone.prefabInstanceId = instanceMap.get(obj.prefabInstanceId);
+        if (isRoot && isPrefabRoot && obj.prefabPartId === rootTpl.id && clone.name !== rootTpl.name) {
+          clone.prefabOverrides = clone.prefabOverrides || {};
+          clone.prefabOverrides.name = true;
+        }
+      }
+      clones.push(clone);
+    }
+    scene.objects.push(...clones);
+    this._commitScene(draft);
+    const created = findObjectById(this._activeScene(this.scene), idMap.get(id));
+    return created ? { ...created } : null;
+  }
+
+  moveSceneObject(id, direction) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const obj = findObjectById(scene, id);
+    if (!obj) return false;
+    const siblings = siblingsOf(scene, obj.parentId);
+    const idx = siblings.findIndex((s) => s.id === id);
+    const delta = (direction === 1 || direction === 'down' || direction === 'bajar' || direction === 'abajo') ? 1 : -1;
+    const to = idx + delta;
+    if (idx < 0 || to < 0 || to >= siblings.length) return false;
+    const other = siblings[to];
+    const tmp = obj.order;
+    obj.order = other.order;
+    other.order = tmp;
+    if (obj.prefabId) {
+      obj.prefabOverrides = obj.prefabOverrides || {};
+      obj.prefabOverrides.order = true;
+    }
+    if (other.prefabId) {
+      other.prefabOverrides = other.prefabOverrides || {};
+      other.prefabOverrides.order = true;
+    }
+    this._commitScene(draft);
+    return true;
+  }
+
+  // ---------- Prefabs ----------
+  saveSceneBranchAsPrefab(objectId, name = '') {
+    this.lastPrefabError = '';
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const rootObj = findObjectById(scene, objectId);
+    if (!rootObj) {
+      this.lastPrefabError = 'No hay ningún objeto seleccionado en la escena activa.';
+      return null;
+    }
+    const built = this._templateFromBranch(scene, objectId);
+    if (!built || !built.objects.length) {
+      this.lastPrefabError = 'La rama seleccionada está vacía.';
+      return null;
+    }
+    const prefabId = this._nextPrefabIdIn(draft);
+    const prefabName = uniqueNameInList((draft.prefabs || []).map((p) => p.name), cleanSceneName(name || rootObj.name, 'Prefab'));
+    const existingIds = new Set((draft.prefabs || []).map((p) => p.id));
+    const prefab = {
+      id: prefabId,
+      name: prefabName,
+      objects: built.objects,
+      dependencies: built.dependencies.filter((id) => existingIds.has(id) && id !== prefabId),
+    };
+    if (!Array.isArray(draft.prefabs)) draft.prefabs = [];
+    draft.prefabs.push(prefab);
+    const cycle = findPrefabCycle(draft.prefabs);
+    if (cycle && cycle.includes(prefabId)) {
+      this.lastPrefabError = `Referencia circular entre prefabs: ${cycle.join(' → ')}.`;
+      return null;
+    }
+    this._commitScene(draft);
+    const savedPrefab = (this.scene.prefabs || []).find((p) => p.id === prefabId);
+    return savedPrefab ? JSON.parse(JSON.stringify(savedPrefab)) : null;
+  }
+
+  _instantiatePrefabIntoState(draft, prefabRef, options = {}) {
+    this.lastPrefabError = '';
+    const prefab = findPrefabByRef(draft, prefabRef);
+    if (!prefab) {
+      this.lastPrefabError = 'Ese prefab no existe.';
+      return null;
+    }
+    const cycle = findPrefabCycle(draft.prefabs || []);
+    if (cycle && cycle.includes(prefab.id)) {
+      this.lastPrefabError = `La plantilla tiene una referencia circular entre prefabs: ${cycle.join(' → ')}.`;
+      return null;
+    }
+    let scene = this._activeScene(draft);
+    if (options.scene) {
+      const target = findSceneByRef(draft, options.scene);
+      if (!target) {
+        this.lastPrefabError = 'La escena de destino no existe.';
+        return null;
+      }
+      scene = target;
+    }
+    if (!scene) return null;
+    const rootPart = prefabRootPart(prefab);
+    if (!rootPart) {
+      this.lastPrefabError = 'La plantilla del prefab está vacía.';
+      return null;
+    }
+    if (scene.objects.length + prefab.objects.length > BLANK_SPRITE_LIMIT) {
+      this.lastPrefabError = 'La escena ha alcanzado el límite de objetos.';
+      return null;
+    }
+    const used = this._usedObjectIds(draft);
+    const instanceId = this._nextInstanceIdIn(draft);
+    const idMap = new Map();
+    for (const part of prefab.objects) idMap.set(part.id, this._nextObjectIdIn(used));
+    const cam = scene.camera || { x: 0, y: 0, zoom: 1.5 };
+    const off = this._spawnOffset(scene.objects.length);
+    let parentId = typeof options.parentId === 'string' ? options.parentId.trim() : '';
+    if (parentId && !findObjectById(scene, parentId)) parentId = '';
+    const defaultX = round3(finite(cam.x, 0) + off[0], 0);
+    const defaultY = round3(finite(cam.y, 0) + off[1], 0);
+    const rootX = round3(options.x ?? defaultX, defaultX);
+    const rootY = round3(options.y ?? defaultY, defaultY);
+    const hasRotation = options.rotation !== undefined && Number.isFinite(Number(options.rotation));
+    const rootRot = hasRotation ? normalizeAngleDegrees(options.rotation) : rootPart.rotation;
+    const rootOrder = siblingsOf(scene, parentId).reduce((max, s) => Math.max(max, s.order), -1) + 1;
+    const newObjects = [];
+    for (const part of prefab.objects) {
+      const isRoot = part.id === rootPart.id;
+      const overrides = {};
+      if (isRoot) {
+        overrides.x = true;
+        overrides.y = true;
+        if (hasRotation) overrides.rotation = true;
+        if (options.name) overrides.name = true;
+      }
+      newObjects.push({
+        id: idMap.get(part.id),
+        name: isRoot && options.name ? (cleanText(options.name, 40) || part.name) : part.name,
+        frame: part.frame,
+        parentId: isRoot ? parentId : (idMap.get(part.parentId) || idMap.get(rootPart.id)),
+        visible: part.visible !== false,
+        order: isRoot ? rootOrder : part.order,
+        x: isRoot ? rootX : part.x,
+        y: isRoot ? rootY : part.y,
+        rotation: isRoot ? rootRot : part.rotation,
+        character: { ...normalizeCharacter(part.character, DEFAULT_CHARACTER) },
+        collider: { ...normalizeCollider(part.collider, DEFAULT_COLLIDER) },
+        cameraFollow: { ...normalizeCameraFollow(part.cameraFollow, DEFAULT_CAMERA_FOLLOW) },
+        prefabId: prefab.id,
+        prefabInstanceId: instanceId,
+        prefabPartId: part.id,
+        prefabOverrides: overrides,
+      });
+      copyResourceFields(part, newObjects[newObjects.length - 1]);
+    }
+    scene.objects.push(...newObjects);
+    const rootNewId = idMap.get(rootPart.id);
+    if (!scene.controlledId || !findObjectById(scene, scene.controlledId)) scene.controlledId = rootNewId;
+    const created = newObjects.find((o) => o.id === rootNewId) || null;
+    return { prefab, scene, rootId: rootNewId, created: created ? { ...created } : null, objects: newObjects };
+  }
+
+  instantiatePrefab(prefabRef, options = {}) {
+    const draft = this._draftState();
+    const res = this._instantiatePrefabIntoState(draft, prefabRef, options);
+    if (!res) return null;
+    this._commitScene(draft);
+    const updatedScene = this.scene.scenes.find((s) => s.id === res.scene.id);
+    const created = findObjectById(updatedScene, res.rootId);
+    return created ? { ...created } : null;
+  }
+
+  _syncPrefabInstances(state, prefabId) {
+    const prefab = (state.prefabs || []).find((p) => p.id === prefabId);
+    if (!prefab) return false;
+    const rootTpl = prefabRootPart(prefab);
+    if (!rootTpl) return false;
+    const tplIds = new Set(prefab.objects.map((o) => o.id));
+    let changed = false;
+    for (const scene of state.scenes || []) {
+      const groups = new Map();
+      for (const obj of scene.objects || []) {
+        if (obj.prefabId !== prefabId || !obj.prefabInstanceId) continue;
+        if (!groups.has(obj.prefabInstanceId)) groups.set(obj.prefabInstanceId, new Map());
+        groups.get(obj.prefabInstanceId).set(obj.prefabPartId, obj);
+      }
+      for (const [instanceId, existing] of groups) {
+        const place = new Map();
+        for (const [partId, obj] of existing) place.set(partId, { obj, sceneId: obj.id });
+        let usedIds = null;
+        const ensureUsed = () => { if (!usedIds) usedIds = this._usedObjectIds(state); };
+        if (!place.has(rootTpl.id)) {
+          ensureUsed();
+          const newId = this._nextObjectIdIn(usedIds);
+          const order = siblingsOf(scene, '').reduce((max, s) => Math.max(max, s.order), -1) + 1;
+          const rootObj = {
+            id: newId, name: rootTpl.name, frame: rootTpl.frame, parentId: '',
+            visible: rootTpl.visible !== false, order,
+            x: rootTpl.x, y: rootTpl.y, rotation: rootTpl.rotation,
+            character: { ...normalizeCharacter(rootTpl.character, DEFAULT_CHARACTER) },
+            collider: { ...normalizeCollider(rootTpl.collider, DEFAULT_COLLIDER) },
+            cameraFollow: { ...normalizeCameraFollow(rootTpl.cameraFollow, DEFAULT_CAMERA_FOLLOW) },
+            prefabId, prefabInstanceId: instanceId, prefabPartId: rootTpl.id,
+            prefabOverrides: {},
+          };
+          copyResourceFields(rootTpl, rootObj);
+          scene.objects.push(rootObj);
+          place.set(rootTpl.id, { obj: rootObj, sceneId: newId });
+          changed = true;
+        }
+        const rootSceneId = place.get(rootTpl.id)?.sceneId || '';
+        for (const tpl of prefab.objects) {
+          const isRoot = tpl.id === rootTpl.id;
+          let entry = place.get(tpl.id);
+          if (!entry) {
+            ensureUsed();
+            const newId = this._nextObjectIdIn(usedIds);
+            let parentSceneId = rootSceneId;
+            if (!isRoot && tpl.parentId && place.has(tpl.parentId)) parentSceneId = place.get(tpl.parentId).sceneId;
+            const newObj = {
+              id: newId, name: tpl.name, frame: tpl.frame, parentId: parentSceneId,
+              visible: tpl.visible !== false, order: tpl.order,
+              x: tpl.x, y: tpl.y, rotation: tpl.rotation,
+              character: { ...normalizeCharacter(tpl.character, DEFAULT_CHARACTER) },
+              collider: { ...normalizeCollider(tpl.collider, DEFAULT_COLLIDER) },
+              cameraFollow: { ...normalizeCameraFollow(tpl.cameraFollow, DEFAULT_CAMERA_FOLLOW) },
+              prefabId, prefabInstanceId: instanceId, prefabPartId: tpl.id,
+              prefabOverrides: {},
+            };
+            copyResourceFields(tpl, newObj);
+            scene.objects.push(newObj);
+            entry = { obj: newObj, sceneId: newId };
+            place.set(tpl.id, entry);
+            changed = true;
+          } else {
+            const obj = entry.obj;
+            if (!obj.prefabOverrides) obj.prefabOverrides = {};
+            const ov = obj.prefabOverrides;
+            if (!ov.name && obj.name !== tpl.name) { obj.name = tpl.name; changed = true; }
+            if (!ov.frame && obj.frame !== tpl.frame) { obj.frame = tpl.frame; changed = true; }
+            if (!ov.visible && obj.visible !== (tpl.visible !== false)) { obj.visible = tpl.visible !== false; changed = true; }
+            if (!ov.x && obj.x !== tpl.x) { obj.x = tpl.x; changed = true; }
+            if (!ov.y && obj.y !== tpl.y) { obj.y = tpl.y; changed = true; }
+            if (!ov.rotation && obj.rotation !== tpl.rotation) { obj.rotation = tpl.rotation; changed = true; }
+            if (!isRoot && !ov.order && obj.order !== tpl.order) { obj.order = tpl.order; changed = true; }
+            if (!isRoot && !ov.parentId) {
+              const mappedParent = tpl.parentId && place.has(tpl.parentId) ? place.get(tpl.parentId).sceneId : rootSceneId;
+              if (mappedParent && obj.parentId !== mappedParent) { obj.parentId = mappedParent; changed = true; }
+            }
+            obj.prefabId = prefabId;
+            obj.prefabInstanceId = instanceId;
+            obj.prefabPartId = tpl.id;
+          }
+        }
+        const removeIds = new Set();
+        for (const [partId, entry] of place) {
+          if (!tplIds.has(partId)) removeIds.add(entry.sceneId);
+        }
+        if (removeIds.size) {
+          const byId = new Map(scene.objects.map((o) => [o.id, o]));
+          for (const obj of scene.objects) {
+            if (removeIds.has(obj.id)) continue;
+            if (removeIds.has(obj.parentId)) {
+              let target = byId.get(obj.parentId)?.parentId || '';
+              if (!target || removeIds.has(target)) target = rootSceneId || '';
+              obj.parentId = target;
+              changed = true;
+            }
+          }
+          scene.objects = scene.objects.filter((o) => !removeIds.has(o.id));
+          changed = true;
+        }
+      }
+    }
+    return changed;
+  }
+
+  updatePrefabPart(prefabRef, partId, patch = {}) {
+    this.lastPrefabError = '';
+    const draft = this._draftState();
+    const prefab = findPrefabByRef(draft, prefabRef);
+    if (!prefab) { this.lastPrefabError = 'Ese prefab no existe.'; return null; }
+    const part = prefab.objects.find((o) => o.id === partId);
+    if (!part) { this.lastPrefabError = 'Esa parte de la plantilla no existe.'; return null; }
+    if (patch.name !== undefined) {
+      const name = cleanText(patch.name, 40);
+      if (name) part.name = name;
+    }
+    if (patch.frame !== undefined) {
+      const frame = cleanText(patch.frame, 120);
+      if (!frame) return null;
+      if (this.atlas && this.atlas.frames && Object.keys(this.atlas.frames).length && !this.atlas.frames[frame]) return null;
+      part.frame = frame;
+    }
+    if (patch.visible !== undefined) part.visible = patch.visible !== false && patch.visible !== 0 && patch.visible !== 'false';
+    if (patch.x !== undefined && Number.isFinite(Number(patch.x))) part.x = round3(patch.x, part.x);
+    if (patch.y !== undefined && Number.isFinite(Number(patch.y))) part.y = round3(patch.y, part.y);
+    if (patch.rotation !== undefined && Number.isFinite(Number(patch.rotation))) part.rotation = normalizeAngleDegrees(patch.rotation);
+    if (patch.order !== undefined && Number.isFinite(Number(patch.order))) part.order = Math.max(0, Math.trunc(Number(patch.order)));
+    if (patch.parentId !== undefined) {
+      const nextParent = typeof patch.parentId === 'string' ? patch.parentId.trim() : '';
+      if (nextParent) {
+        if (nextParent === part.id || !prefab.objects.some((o) => o.id === nextParent)) {
+          this.lastPrefabError = 'El padre indicado no existe en la plantilla.';
+          return null;
+        }
+        let cur = prefab.objects.find((o) => o.id === nextParent);
+        const seen = new Set([part.id]);
+        while (cur) {
+          if (seen.has(cur.id)) { this.lastPrefabError = 'Referencia circular en la plantilla del prefab.'; return null; }
+          seen.add(cur.id);
+          cur = cur.parentId ? prefab.objects.find((o) => o.id === cur.parentId) : null;
+        }
+      }
+      part.parentId = nextParent;
+    }
+    if (this._prefabParentCycle(prefab.objects)) {
+      this.lastPrefabError = 'Referencia circular en la plantilla del prefab.';
+      return null;
+    }
+    this._syncPrefabInstances(draft, prefab.id);
+    this._commitScene(draft);
+    const updated = (this.scene.prefabs || []).find((p) => p.id === prefab.id)?.objects.find((o) => o.id === partId);
+    return updated ? { ...updated } : null;
+  }
+
+  applyPrefabOverrides(objectId) {
+    this.lastPrefabError = '';
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const obj = findObjectById(scene, objectId);
+    if (!obj || !obj.prefabId || !obj.prefabPartId) {
+      this.lastPrefabError = 'El objeto no pertenece a un prefab.';
+      return null;
+    }
+    const prefab = findPrefabByRef(draft, obj.prefabId);
+    const part = prefab?.objects.find((o) => o.id === obj.prefabPartId);
+    if (!prefab || !part) {
+      this.lastPrefabError = 'La plantilla del prefab no está disponible.';
+      return null;
+    }
+    const ov = obj.prefabOverrides || {};
+    if (!Object.keys(ov).length) {
+      this.lastPrefabError = 'El objeto no tiene cambios locales que aplicar.';
+      return null;
+    }
+    for (const prop of Object.keys(ov)) {
+      if (prop === 'parentId') {
+        const parent = obj.parentId ? findObjectById(scene, obj.parentId) : null;
+        if (parent && parent.prefabId === obj.prefabId && parent.prefabInstanceId === obj.prefabInstanceId && parent.prefabPartId) {
+          part.parentId = parent.prefabPartId;
+          delete ov.parentId;
+        }
+      } else if (prop === 'order') {
+        part.order = Math.max(0, Math.trunc(Number(obj.order) || 0));
+        delete ov.order;
+      } else if (prop === 'name') {
+        const name = cleanText(obj.name, 40);
+        if (name) { part.name = name; delete ov.name; }
+      } else if (prop === 'frame') {
+        const frame = cleanText(obj.frame, 120);
+        if (frame) { part.frame = frame; delete ov.frame; }
+      } else if (prop === 'visible') {
+        part.visible = obj.visible !== false;
+        delete ov.visible;
+      } else if (prop === 'x') {
+        part.x = round3(obj.x, part.x);
+        delete ov.x;
+      } else if (prop === 'y') {
+        part.y = round3(obj.y, part.y);
+        delete ov.y;
+      } else if (prop === 'rotation') {
+        part.rotation = normalizeAngleDegrees(obj.rotation);
+        delete ov.rotation;
+      }
+    }
+    if (this._prefabParentCycle(prefab.objects)) {
+      this.lastPrefabError = 'Aplicar los cambios crearía una referencia circular en la plantilla.';
+      return null;
+    }
+    obj.prefabOverrides = ov;
+    this._syncPrefabInstances(draft, prefab.id);
+    this._commitScene(draft);
+    const updated = findObjectById(this._activeScene(this.scene), objectId);
+    return updated ? { ...updated } : true;
+  }
+
+  revertPrefabOverrides(objectId) {
+    this.lastPrefabError = '';
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const obj = findObjectById(scene, objectId);
+    if (!obj || !obj.prefabId || !obj.prefabPartId) {
+      this.lastPrefabError = 'El objeto no pertenece a un prefab.';
+      return null;
+    }
+    const prefab = findPrefabByRef(draft, obj.prefabId);
+    const part = prefab?.objects.find((o) => o.id === obj.prefabPartId);
+    if (!prefab || !part) {
+      this.lastPrefabError = 'La plantilla del prefab no está disponible.';
+      return null;
+    }
+    const ov = obj.prefabOverrides || {};
+    if (!Object.keys(ov).length) {
+      this.lastPrefabError = 'El objeto no tiene cambios locales que revertir.';
+      return null;
+    }
+    const rootTpl = prefabRootPart(prefab);
+    const instanceParts = new Map();
+    for (const other of scene.objects) {
+      if (other.prefabId === obj.prefabId && other.prefabInstanceId === obj.prefabInstanceId && other.prefabPartId) {
+        instanceParts.set(other.prefabPartId, other);
+      }
+    }
+    for (const prop of Object.keys(ov)) {
+      if (prop === 'parentId') {
+        if (rootTpl && part.id === rootTpl.id) obj.parentId = '';
+        else {
+          const parentPart = part.parentId ? instanceParts.get(part.parentId) : null;
+          obj.parentId = parentPart ? parentPart.id : '';
+        }
+        delete ov.parentId;
+      } else if (prop === 'name') { obj.name = part.name; delete ov.name; }
+      else if (prop === 'frame') { obj.frame = part.frame; delete ov.frame; }
+      else if (prop === 'visible') { obj.visible = part.visible !== false; delete ov.visible; }
+      else if (prop === 'x') { obj.x = part.x; delete ov.x; }
+      else if (prop === 'y') { obj.y = part.y; delete ov.y; }
+      else if (prop === 'rotation') { obj.rotation = part.rotation; delete ov.rotation; }
+      else if (prop === 'order') { obj.order = part.order; delete ov.order; }
+    }
+    obj.prefabOverrides = ov;
+    this._commitScene(draft);
+    const updated = findObjectById(this._activeScene(this.scene), objectId);
+    return updated ? { ...updated } : true;
+  }
+
+  updatePrefabTemplateFromBranch(prefabRef, objectId) {
+    this.lastPrefabError = '';
+    const draft = this._draftState();
+    const prefab = findPrefabByRef(draft, prefabRef);
+    const scene = this._activeScene(draft);
+    const rootObj = findObjectById(scene, objectId);
+    if (!prefab) { this.lastPrefabError = 'Ese prefab no existe.'; return false; }
+    if (!rootObj) { this.lastPrefabError = 'No hay ningún objeto seleccionado en la escena activa.'; return false; }
+    const branchIds = objectSubtreeIds(scene, objectId);
+    const branch = scene.objects.filter((o) => branchIds.has(o.id));
+    if (branch.some((o) => o.prefabId === prefab.id)) {
+      this.lastPrefabError = 'La rama contiene una copia del mismo prefab: referencia circular.';
+      return false;
+    }
+    const built = this._templateFromBranch(scene, objectId);
+    if (!built || !built.objects.length) {
+      this.lastPrefabError = 'La rama seleccionada está vacía.';
+      return false;
+    }
+    const existingIds = new Set((draft.prefabs || []).map((p) => p.id));
+    prefab.objects = built.objects;
+    prefab.dependencies = built.dependencies.filter((id) => existingIds.has(id) && id !== prefab.id);
+    const cycle = findPrefabCycle(draft.prefabs || []);
+    if (cycle) {
+      this.lastPrefabError = `Referencia circular entre prefabs: ${cycle.join(' → ')}.`;
+      return false;
+    }
+    if (this._prefabParentCycle(prefab.objects)) {
+      this.lastPrefabError = 'Referencia circular en la plantilla del prefab.';
+      return false;
+    }
+    this._syncPrefabInstances(draft, prefab.id);
+    this._commitScene(draft);
+    return true;
+  }
+
+  // ---------- Copia temporal de prueba ----------
+  // La prueba corre sobre una copia de las escenas con posiciones, tiempo y
+  // entrada propios; la escena editada y el proyecto guardado no cambian.
+  canTest(mode = 'scene') {
+    const scene = mode === 'game'
+      ? (this.scene.scenes.find((s) => s.id === this.scene.initialSceneId) || this.scene.scenes[0] || null)
+      : this._activeScene(this.scene);
+    return !!scene && resolveSceneRenderObjects(scene).length > 0;
+  }
+
+  canStartTest() {
+    return this.canTest('game');
+  }
+
+  _sandboxPositions(sceneState) {
+    const out = new Map();
+    const active = this._activeScene(sceneState);
+    if (!active) return out;
+    for (const rec of resolveSceneRenderObjects(active)) out.set(rec.id, { x: rec.x, y: rec.y });
+    return out;
+  }
+
+  _sandboxControlled(sandbox) {
+    const scene = sandbox?.scene;
+    if (!scene || !Array.isArray(scene.sprites) || !scene.sprites.length) return null;
+    return scene.sprites.find((s) => s.id === scene.controlledId) || scene.sprites[0] || null;
+  }
+
+  _moveSandboxRuleObject(sandbox, objectId, dx, dy) {
+    if (!sandbox) return false;
+    const dxv = round3(finite(dx, 0), 0);
+    const dyv = round3(finite(dy, 0), 0);
+    if (!dxv && !dyv) return false;
+    const draft = normalizeBlankScene(sandbox.scene);
+    const scene = this._activeScene(draft);
+    if (!scene) return false;
+    const wanted = String(objectId || '');
+    const obj = findObjectById(scene, wanted)
+      || (scene.objects || []).find((o) => String(o.name || '').toLowerCase() === wanted.toLowerCase());
+    if (!obj) return false;
+    obj.x = round3(finite(obj.x, 0) + dxv, 0);
+    obj.y = round3(finite(obj.y, 0) + dyv, 0);
+    const movedIds = objectSubtreeIds(scene, obj.id);
+    const normalized = normalizeBlankScene(draft);
+    if (!sandbox.positions || typeof sandbox.positions.set !== 'function') sandbox.positions = new Map();
+    for (const id of movedIds) {
+      const pos = sandbox.positions.get(id);
+      if (pos) sandbox.positions.set(id, { x: round3(finite(pos.x, 0) + dxv, 0), y: round3(finite(pos.y, 0) + dyv, 0) });
+    }
+    for (const rec of normalized.sprites || []) {
+      if (movedIds.has(rec.id) && !sandbox.positions.has(rec.id)) {
+        sandbox.positions.set(rec.id, { x: rec.x, y: rec.y });
+      }
+    }
+    sandbox.scene = normalized;
+    sandbox.controlledId = normalized.controlledId || sandbox.controlledId || '';
+    this._testPos = sandbox.positions;
+    this._syncEntities();
+    return true;
+  }
+
+  _instantiatePrefabInSandbox(sandbox, prefabRef, options = {}) {
+    if (!sandbox) return null;
+    const draft = normalizeBlankScene(sandbox.scene);
+    const res = this._instantiatePrefabIntoState(draft, prefabRef, options);
+    if (!res) {
+      sandbox.ruleError = this.lastPrefabError || '';
+      return null;
+    }
+    const normalized = normalizeBlankScene(draft);
+    if (!sandbox.positions || typeof sandbox.positions.set !== 'function') sandbox.positions = new Map();
+    const live = new Set((normalized.sprites || []).map((s) => s.id));
+    for (const id of [...sandbox.positions.keys()]) {
+      if (!live.has(id)) sandbox.positions.delete(id);
+    }
+    for (const rec of normalized.sprites || []) {
+      if (!sandbox.positions.has(rec.id)) sandbox.positions.set(rec.id, { x: rec.x, y: rec.y });
+    }
+    sandbox.scene = normalized;
+    sandbox.controlledId = normalized.controlledId || sandbox.controlledId || '';
+    this._testPos = sandbox.positions;
+    this._syncEntities();
+    const updatedScene = normalized.scenes.find((s) => s.id === res.scene.id);
+    const created = findObjectById(updatedScene, res.rootId);
+    return created ? { ...created } : null;
+  }
+
+  _createRuleEnv(sandbox) {
+    return {
+      getSceneId: () => {
+        const scene = this._activeScene(sandbox.scene);
+        return scene ? scene.id : '';
+      },
+      getSceneObjects: () => {
+        const scene = this._activeScene(sandbox.scene);
+        return Array.isArray(scene?.objects) ? scene.objects : [];
+      },
+      getControlledId: () => {
+        const scene = this._activeScene(sandbox.scene);
+        return scene?.controlledId || sandbox.controlledId || '';
+      },
+      getPositions: () => sandbox.positions || new Map(),
+      getVisibleIds: () => new Set((sandbox.scene?.sprites || []).map((s) => s.id)),
+      getInput: () => sandbox.input || { x: 0, y: 0, jump: false },
+      getSpawnBase: () => {
+        const scene = this._activeScene(sandbox.scene);
+        const ctrl = scene?.controlledId || sandbox.controlledId || '';
+        const pos = ctrl && sandbox.positions ? sandbox.positions.get(ctrl) : null;
+        if (pos) return { x: pos.x, y: pos.y };
+        const cam = sandbox.camera || sandbox.scene?.camera || { x: 0, y: 0 };
+        return { x: finite(cam.x, 0), y: finite(cam.y, 0) };
+      },
+      moveObject: (objectId, dx, dy) => this._moveSandboxRuleObject(sandbox, objectId, dx, dy),
+      spawnPrefab: (prefabRef, options) => this._instantiatePrefabInSandbox(sandbox, prefabRef, options || {}),
+      changeScene: (ref) => this._changeTestSandboxScene(sandbox, ref),
+    };
+  }
+
+  _startSandboxRules(sandbox) {
+    if (!sandbox) return;
+    sandbox.ruleError = '';
+    sandbox.ruleEnv = this._createRuleEnv(sandbox);
+    const graph = normalizeRuleGraphState(this.ruleGraph || { nodes: [], edges: [], variables: {} });
+    sandbox.rules = new VisualRuleRuntime(graph);
+    try {
+      sandbox.rules.start(sandbox.ruleEnv);
+    } catch (err) {
+      sandbox.ruleError = err.message || String(err);
+    }
+  }
+
+  _stepSandboxRules(sandbox, dt) {
+    if (!sandbox || !sandbox.rules || !(dt > 0)) return;
+    if (!sandbox.ruleEnv) sandbox.ruleEnv = this._createRuleEnv(sandbox);
+    try {
+      sandbox.rules.step(dt, sandbox.ruleEnv);
+    } catch (err) {
+      sandbox.ruleError = err.message || String(err);
+    }
+  }
+
+  createTestSandbox(mode = 'scene') {
+    const testMode = mode === 'game' ? 'game' : 'scene';
+    const draft = normalizeBlankScene(this.scene);
+    if (testMode === 'game') {
+      const initial = draft.scenes.find((s) => s.id === draft.initialSceneId) || draft.scenes[0];
+      if (initial) draft.activeSceneId = initial.id;
+    }
+    const scene = normalizeBlankScene(draft);
+    const active = this._activeScene(scene);
+    if (!active || !resolveSceneRenderObjects(active).length) return null;
+    const positions = this._sandboxPositions(scene);
+    if (!positions.size) return null;
+    return {
+      mode: testMode,
+      scene,
+      positions,
+      controlledId: scene.controlledId || active.controlledId || '',
+      input: { x: 0, y: 0, jump: false },
+      time: 0,
+      steps: 0,
+      transitions: 0,
+      paused: false,
+      camera: { ...scene.camera },
+      bodies: new Map(),
+      jumpPrev: false,
+      originSceneId: this.scene.activeSceneId,
+      events: [],
+      rules: null,
+      ruleEnv: null,
+      ruleError: '',
+    };
+  }
+
+  attachTestSandbox(sandbox) {
+    if (!sandbox || !sandbox.scene || this.testSandbox) return false;
+    const active = this._activeScene(sandbox.scene);
+    if (!active || !resolveSceneRenderObjects(active).length) return false;
+    if (!sandbox.positions || typeof sandbox.positions.set !== 'function') {
+      sandbox.positions = this._sandboxPositions(sandbox.scene);
+    }
+    if (!sandbox.positions.size) return false;
+    if (!Array.isArray(sandbox.events)) sandbox.events = [];
+    if (!sandbox.camera || typeof sandbox.camera !== 'object') sandbox.camera = { ...sandbox.scene.camera };
+    if (!sandbox.bodies || typeof sandbox.bodies.set !== 'function') sandbox.bodies = new Map();
+    sandbox.jumpPrev = false;
+    this.testSandbox = sandbox;
     this.testing = true;
-    this._testPos.clear();
-    for (const rec of this.scene.sprites) this._testPos.set(rec.id, { x: rec.x, y: rec.y });
+    this.testReturnSceneId = this.scene.activeSceneId;
+    this._testPos = sandbox.positions;
+    sandbox.paused = false;
+    this._applyBackground();
+    this._resetCamera();
+    this._syncEntities();
+    this._startSandboxRules(sandbox);
+    return true;
+  }
+
+  detachTestSandbox(sandbox = this.testSandbox) {
+    if (!sandbox || sandbox !== this.testSandbox) return false;
+    this.testSandbox = null;
+    this.testing = false;
+    this.testReturnSceneId = '';
+    this._testPos = new Map();
+    if (sandbox.positions && typeof sandbox.positions.clear === 'function') sandbox.positions.clear();
+    if (sandbox.bodies && typeof sandbox.bodies.clear === 'function') sandbox.bodies.clear();
+    if (Array.isArray(sandbox.events)) sandbox.events.length = 0;
+    sandbox.rules = null;
+    sandbox.ruleEnv = null;
+    sandbox.ruleError = '';
+    sandbox.input = { x: 0, y: 0, jump: false };
+    sandbox.paused = false;
+    sandbox.camera = null;
+    sandbox.jumpPrev = false;
+    sandbox.controlledId = '';
+    this._applyBackground();
     this._resetCamera();
     this._syncEntities();
     return true;
+  }
+
+  _sandboxSolids(sb, active, ignoreId) {
+    const out = [];
+    const sprites = sb.scene.sprites || [];
+    for (const rec of sprites) {
+      if (rec.id === ignoreId) continue;
+      const obj = findObjectById(active, rec.id);
+      const col = obj?.collider;
+      if (!col || !col.enabled || !col.solid) continue;
+      out.push({ x: rec.x, y: rec.y, halfW: col.width / 2, halfH: col.height / 2 });
+    }
+    return out;
+  }
+
+  _updateSandboxCamera(sb, x, y, follow, step) {
+    const sceneCam = sb.scene.camera || { x: 0, y: 0, zoom: 1.5 };
+    if (!sb.camera) sb.camera = { ...sceneCam };
+    if (follow.enabled) {
+      const tx = x + follow.offsetX;
+      const ty = y + follow.offsetY;
+      const k = follow.smooth <= 0 ? 1 : 1 - Math.exp(-follow.smooth * step);
+      sb.camera.x = round3(sb.camera.x + (tx - sb.camera.x) * k, sb.camera.x);
+      sb.camera.y = round3(sb.camera.y + (ty - sb.camera.y) * k, sb.camera.y);
+      sb.camera.zoom = sceneCam.zoom;
+    } else {
+      sb.camera.x = sceneCam.x;
+      sb.camera.y = sceneCam.y;
+      sb.camera.zoom = sceneCam.zoom;
+    }
+  }
+
+  // Un paso fijo de la prueba: mueve el personaje controlado dentro de la
+  // copia temporal con su movimiento, gravedad, salto, colisión y cámara.
+  stepTestSandbox(dt, move = null) {
+    const sb = this.testSandbox;
+    if (!sb) return false;
+    const step = Math.max(0, Number(dt) || 0);
+    let vx = 0;
+    let vy = 0;
+    let jumpDown = false;
+    if (move && typeof move === 'object') {
+      vx = Number(move.x) || 0;
+      vy = Number(move.y) || 0;
+      jumpDown = !!move.jump;
+    } else if (this.engine?.input) {
+      const input = this.engine.input;
+      if (typeof input.moveVector === 'function') {
+        const mv = input.moveVector() || {};
+        vx = Number(mv.x) || 0;
+        vy = Number(mv.y) || 0;
+      }
+      if (typeof input.isDown === 'function') {
+        try { jumpDown = !!input.isDown('jump'); } catch (err) { jumpDown = false; }
+      }
+    }
+    vx = Math.max(-1, Math.min(1, vx));
+    vy = Math.max(-1, Math.min(1, vy));
+    sb.input = { x: vx, y: vy, jump: jumpDown };
+    sb.time = Math.max(0, (Number(sb.time) || 0) + step);
+    sb.steps = Math.max(0, Math.trunc(Number(sb.steps) || 0) + 1);
+    const ctrl = this._sandboxControlled(sb);
+    if (!ctrl || step <= 0) {
+      sb.jumpPrev = jumpDown;
+      if (step > 0) this._stepSandboxRules(sb, step);
+      return true;
+    }
+    const active = this._activeScene(sb.scene);
+    const obj = findObjectById(active, ctrl.id);
+    const character = normalizeCharacter(obj?.character, DEFAULT_CHARACTER);
+    const collider = normalizeCollider(obj?.collider, DEFAULT_COLLIDER);
+    const follow = normalizeCameraFollow(obj?.cameraFollow, DEFAULT_CAMERA_FOLLOW);
+    const pos = sb.positions.get(ctrl.id) || { x: ctrl.x, y: ctrl.y };
+    if (!sb.bodies || typeof sb.bodies.get !== 'function') sb.bodies = new Map();
+    let body = sb.bodies.get(ctrl.id);
+    if (!body) {
+      body = { vx: 0, vy: 0, grounded: false };
+      sb.bodies.set(ctrl.id, body);
+    }
+    const wantJump = jumpDown && !sb.jumpPrev;
+    sb.jumpPrev = jumpDown;
+    const solids = collider.enabled ? this._sandboxSolids(sb, active, ctrl.id) : [];
+    const halfW = Math.max(0.05, collider.width / 2);
+    const halfH = Math.max(0.05, collider.height / 2);
+    let nx = pos.x;
+    let ny = pos.y;
+    if (character.mode === 'platformer') {
+      if (vx !== 0) {
+        const dx = vx * character.speed * step;
+        nx = collider.enabled ? resolveAxisX(pos.x, pos.y, dx, halfW, halfH, solids) : pos.x + dx;
+      }
+      if (wantJump && body.grounded) {
+        body.vy = -Math.max(0, character.jump);
+        body.grounded = false;
+      }
+      body.vy = Math.min(60, body.vy + Math.max(0, character.gravity) * step);
+      const dy = body.vy * step;
+      if (collider.enabled) {
+        const vertical = resolveAxisY(nx, pos.y, dy, halfW, halfH, solids);
+        ny = vertical.y;
+        if (vertical.hitDown) { body.vy = 0; body.grounded = true; }
+        else if (vertical.hitUp) { body.vy = 0; body.grounded = false; }
+        else body.grounded = body.vy >= 0 ? standingOnSolid(nx, ny, halfW, halfH, solids) : false;
+      } else {
+        ny = pos.y + dy;
+        body.grounded = false;
+      }
+    } else if (character.mode === 'topdown') {
+      let dx = vx;
+      let dy = vy;
+      const len = Math.hypot(dx, dy);
+      if (len > 1) { dx /= len; dy /= len; }
+      dx *= character.speed * step;
+      dy *= character.speed * step;
+      if (collider.enabled) {
+        if (dx !== 0) nx = resolveAxisX(pos.x, pos.y, dx, halfW, halfH, solids);
+        if (dy !== 0) ny = resolveAxisY(nx, pos.y, dy, halfW, halfH, solids).y;
+      } else {
+        nx = pos.x + dx;
+        ny = pos.y + dy;
+      }
+      body.vx = 0;
+      body.vy = 0;
+      body.grounded = false;
+    }
+    sb.positions.set(ctrl.id, { x: round3(nx, 0), y: round3(ny, 0) });
+    this._updateSandboxCamera(sb, nx, ny, follow, step);
+    this._stepSandboxRules(sb, step);
+    return true;
+  }
+
+  startTest() {
+    if (this.testing || this.testSandbox) return false;
+    const sandbox = this.createTestSandbox('game');
+    if (!sandbox) return false;
+    return this.attachTestSandbox(sandbox);
   }
 
   stopTest() {
-    if (!this.testing) return false;
-    this.testing = false;
-    this._testPos.clear();
-    this._syncEntities();
-    this._resetCamera();
-    return true;
+    if (!this.testSandbox) {
+      this.testing = false;
+      this.testReturnSceneId = '';
+      return false;
+    }
+    return this.detachTestSandbox(this.testSandbox);
   }
 
   testPosition(id) {
     const pos = this._testPos.get(id);
     return pos ? { x: pos.x, y: pos.y } : null;
+  }
+
+  testScene() {
+    return this.testSandbox ? normalizeBlankScene(this.testSandbox.scene) : null;
   }
 
   // ---------- Guardado y API compatible con las herramientas ----------
@@ -472,21 +1924,31 @@ export class BlankGame {
   }
   getTelemetry() {
     return {
-      playSeconds: 0,
-      counters: { harvested: 0, crafted: 0, placed: 0, kills: 0, deaths: 0, chunksLoaded: 0 },
+      playSeconds: Math.max(0, Number(this.playSeconds) || 0),
+      counters: { harvested: 0, crafted: 0, placed: 0, kills: 0, deaths: 0, chunksLoaded: 0, daysSurvived: 0 },
     };
+  }
+
+  applyTelemetryStats(stats = {}) {
+    this.playSeconds = Math.max(0, Number(stats.timePlayed) || 0);
+    return this.getTelemetry();
+  }
+
+  resetTelemetry() {
+    this.playSeconds = 0;
+    return this.getTelemetry();
   }
 
   _entityTile(id) {
     const sid = this._entityBySprite.get(id);
     if (sid) {
-      const rec = this.scene.sprites.find((s) => s.id === sid);
+      const rec = this._sceneState().sprites.find((s) => s.id === sid);
       if (rec) {
         const pos = this.testing && this._testPos.has(sid) ? this._testPos.get(sid) : rec;
         return { tx: Math.floor(finite(pos.x, 0)), ty: Math.floor(finite(pos.y, 0)) };
       }
     }
-    const cam = this.engine?.camera || this.scene.camera;
+    const cam = this.engine?.camera || this._sceneState().camera;
     return { tx: Math.floor(cam.x), ty: Math.floor(cam.y) };
   }
 
