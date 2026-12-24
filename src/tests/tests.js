@@ -70,6 +70,9 @@ import {
 } from '../ui/trail.js';
 import { localPointer, localDelta, localOffset } from '../ui/orientation.js';
 import {
+  CAPTURE_USAGE, parseCaptureCommand, captureFileName, dataUrlSize, formatFileSize,
+} from '../ui/viewport-capture.js';
+import {
   APP_VERSION, APP_APK_URL, APP_WORKFLOW_URL,
   detectMobilePlatform, isEmbeddedAndroidApp, isStandaloneMode, isSecurePwaContext,
   appInstallState, installSteps, apkCertificateWarning, appInstallWarnings,
@@ -3903,6 +3906,96 @@ export function runTests(engine = null, game = null) {
     if (mods.runREPL('player.level;') !== 2 || mods.runREPL('player.exp;') !== 150) return 'el REPL no expone nivel y experiencia';
     if (mods.runREPL('world.getTile(0, 0);') !== 3) return 'el REPL no expone world';
     if (mods.runREPL('game.playerEnergy;') !== 80) return 'el REPL no expone game';
+    return true;
+  });
+
+  test('consola: captura del viewport en PNG con el comando capture', () => {
+    if (!CONSOLE_COMMANDS.some((c) => c.name === 'capture')) return 'falta el comando capture en el catálogo';
+    if (!searchConsoleCommands('viewport').some((c) => c.name === 'capture')) return 'la búsqueda no encuentra capture por tema';
+    if (!helpLines('captura').some((l) => l.startsWith('capture '))) return 'help no muestra capture';
+    const p1 = parseCaptureCommand(['capture']);
+    if (!p1.ok || p1.mode !== 'hud' || p1.name !== '') return 'capture sin argumentos debe capturar el mundo con el HUD';
+    const p2 = parseCaptureCommand(['capture', 'mi', 'vista', 'escenario']);
+    if (!p2.ok || p2.mode !== 'escenario' || p2.name !== 'mi vista') return 'capture no separó el nombre y la opción escenario';
+    const p3 = parseCaptureCommand(['capture', '--solo-escenario', 'foto']);
+    if (!p3.ok || p3.mode !== 'escenario' || p3.name !== 'foto') return 'capture no aceptó --solo-escenario antes del nombre';
+    const p4 = parseCaptureCommand(['capture', 'foto', 'hud']);
+    if (!p4.ok || p4.mode !== 'hud' || p4.name !== 'foto') return 'capture no aceptó la opción hud';
+    const p5 = parseCaptureCommand(['capture', '--raro']);
+    if (p5.ok || !String(p5.error || '').includes(CAPTURE_USAGE)) return 'capture no avisó de una opción desconocida con su uso';
+    if (captureFileName('  mi/ruta: captura?  ') !== 'mi-ruta-captura.png') return `captureFileName no limpió el nombre: ${captureFileName('  mi/ruta: captura?  ')}`;
+    const defName = captureFileName('', new Date('2026-01-02T03:04:05Z'));
+    if (!defName.startsWith('probon-2026-01-02-03-04-05') || !defName.endsWith('.png')) return `captureFileName no puso fecha por defecto: ${defName}`;
+    if (captureFileName('foto.png') !== 'foto.png') return 'captureFileName no conservó el .png indicado';
+    if (dataUrlSize('data:image/png;base64,' + 'A'.repeat(120)) !== 90) return 'dataUrlSize no calculó los bytes del PNG';
+    if (formatFileSize(90) !== '90 B' || !formatFileSize(2048).includes('KB') || !formatFileSize(2 * 1024 * 1024).includes('MB')) return 'formatFileSize no formatea el tamaño';
+    // Consola: sin canvas explica el uso; con canvas espera al frame y guarda el PNG.
+    const logs = [];
+    const fake = {
+      consoleLog: [], engine: {}, game: {},
+      _log(text, type) { logs.push({ text, type }); },
+      _renderConsoleLog() {},
+    };
+    const run = (line) => Editor.prototype.executeCommand.call(fake, line);
+    run('capture');
+    if (!logs.some((l) => l.type === 'err' && l.text.includes('canvas') && l.text.includes('Uso: capture'))) return 'capture no explica el uso si el canvas no está listo';
+    logs.length = 0;
+    fake.engine = { canvas: { clientWidth: 0, clientHeight: 0, width: 0, height: 0, toDataURL() { return ''; } }, frameListeners: [], addFrameListener(fn) { this.frameListeners.push(fn); } };
+    run('capture');
+    if (!logs.some((l) => l.type === 'err' && l.text.includes('Uso: capture'))) return 'capture no avisó de un canvas sin tamaño';
+    logs.length = 0;
+    const listeners = [];
+    const calls = [];
+    fake.engine = {
+      canvas: { clientWidth: 640, clientHeight: 360, width: 640, height: 360, toDataURL: () => 'data:image/png;base64,' + 'A'.repeat(120) },
+      frameListeners: listeners,
+      addFrameListener(fn) { listeners.push(fn); return this; },
+    };
+    fake.captureRunner = ({ mode, width, height }) => {
+      calls.push({ mode, width, height });
+      return { dataUrl: 'data:image/png;base64,' + 'A'.repeat(120), fallback: false };
+    };
+    run('capture mi vista');
+    if (listeners.length !== 1) return 'capture no esperó al siguiente frame del juego';
+    if (!logs.some((l) => l.type === 'ok' && l.text.includes('Capturando el mundo con el HUD') && l.text.includes('mi-vista.png'))) return 'capture no anunció la captura del mundo con HUD';
+    if (typeof document !== 'undefined') {
+      const origCreate = document.createElement;
+      let clicked = 0;
+      let downloadName = '';
+      document.createElement = function (tag) {
+        const el = origCreate.call(document, tag);
+        if (tag === 'a') el.click = () => { clicked++; downloadName = el.download; };
+        return el;
+      };
+      try {
+        listeners[0]();
+        if (listeners.length !== 0) return 'capture no quitó su listener de un solo uso';
+        if (!calls.length || calls[0].mode !== 'hud' || calls[0].width !== 640 || calls[0].height !== 360) return 'capture no pidió el modo hud al tamaño del canvas';
+        if (!clicked || downloadName !== 'mi-vista.png') return 'capture no descargó el archivo con el nombre pedido';
+        if (!logs.some((l) => l.type === 'ok' && l.text.includes('Captura guardada: mi-vista.png (90 B).'))) return 'capture no mostró el nombre y el tamaño guardados';
+      } finally {
+        document.createElement = origCreate;
+      }
+    } else {
+      listeners[0]();
+      if (!calls.length) return 'capture no llamó al capturador';
+    }
+    logs.length = 0;
+    run('capture foto escenario');
+    if (!logs.some((l) => l.type === 'ok' && l.text.includes('Capturando solo el escenario') && l.text.includes('foto.png'))) return 'capture no anunció el modo solo escenario';
+    if (listeners.length !== 1) return 'capture del escenario no esperó al frame';
+    if (typeof document !== 'undefined') {
+      const origCreate2 = document.createElement;
+      document.createElement = function (tag) {
+        const el = origCreate2.call(document, tag);
+        if (tag === 'a') el.click = () => {};
+        return el;
+      };
+      try { listeners[0](); } finally { document.createElement = origCreate2; }
+    } else {
+      listeners[0]();
+    }
+    if (!calls.length || calls[calls.length - 1].mode !== 'escenario') return 'capture no pasó la opción escenario';
     return true;
   });
 

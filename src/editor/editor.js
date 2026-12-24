@@ -19,6 +19,7 @@ import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
 import { icon } from '../ui/icons.js';
 import { localPointer, localDelta } from '../ui/orientation.js';
+import { captureViewportPng, parseCaptureCommand, captureFileName, dataUrlSize, formatFileSize } from '../ui/viewport-capture.js';
 import { runNetSimCommand } from '../net/client.js';
 import { loadTestResultLine, parseLoadTestCommand } from '../net/load-test.js';
 import { runLoadTest as runLoadTestHttp } from '../net/load-test-client.js';
@@ -162,6 +163,8 @@ export class Editor {
     this.onLoadTestResult = typeof options.onLoadTestResult === 'function' ? options.onLoadTestResult : null;
     // Ejecutor de pruebas de la consola; se puede sustituir en las pruebas.
     this.testRunner = typeof options.testRunner === 'function' ? options.testRunner : runTests;
+    // Ejecutor de la captura del viewport; se puede sustituir en las pruebas.
+    this.captureRunner = typeof options.captureRunner === 'function' ? options.captureRunner : captureViewportPng;
     this.root = document.getElementById('editorDrawer');
     this.tabsEl = document.getElementById('editorTabs');
     this.bodyEl = document.getElementById('editorBody');
@@ -2924,6 +2927,9 @@ export class Editor {
       case 'shot':
         this._consoleShot(words, ok, err);
         break;
+      case 'capture':
+        this._consoleCapture(words, ok, err);
+        break;
       case 'seed':
         ok(`Seed: ${this.engine.seed} · chunks: ${this.engine.stream.stats.loaded}`); break;
       case 'profile': {
@@ -3282,6 +3288,74 @@ export class Editor {
     };
     engine.addFrameListener(listener);
     ok(`Capturando el siguiente frame en «${file}»…`);
+  }
+
+  // Captura el viewport del juego en el siguiente frame: el mundo con el HUD
+  // (o sólo el escenario con la opción «escenario») y lo guarda como PNG.
+  _consoleCapture(words, ok, err) {
+    const usage = commandUsage('capture');
+    const parsed = parseCaptureCommand(words);
+    if (!parsed.ok) { err(parsed.error || `Uso: ${usage}`); return; }
+    const engine = this.engine;
+    const canvas = engine?.canvas || engine?.renderer?.canvas || null;
+    const width = canvas ? (Number(canvas.clientWidth) || Number(canvas.width) || 0) : 0;
+    const height = canvas ? (Number(canvas.clientHeight) || Number(canvas.height) || 0) : 0;
+    if (!canvas || typeof canvas.toDataURL !== 'function' || !engine || typeof engine.addFrameListener !== 'function' || !(width > 0 && height > 0)) {
+      err(`El canvas del juego aún no está listo. Uso: ${usage}`);
+      return;
+    }
+    const file = captureFileName(parsed.name);
+    const modeLabel = parsed.mode === 'escenario' ? 'solo el escenario' : 'el mundo con el HUD';
+    const runner = typeof this.captureRunner === 'function' ? this.captureRunner : captureViewportPng;
+    let done = false;
+    const finish = (result) => {
+      if (!result || typeof result.dataUrl !== 'string' || !result.dataUrl.startsWith('data:image/') || result.dataUrl.length < 32) {
+        err('El canvas aún no tiene imagen; prueba cuando el juego esté visible.');
+        return;
+      }
+      try {
+        if (typeof document !== 'undefined') {
+          const a = document.createElement('a');
+          a.href = result.dataUrl;
+          a.download = file;
+          a.style.display = 'none';
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        }
+      } catch (e) { err(`No se pudo descargar la captura: ${e.message}`); return; }
+      const sizeText = formatFileSize(dataUrlSize(result.dataUrl));
+      ok(`Captura guardada: ${file} (${sizeText}).`);
+      if (result.fallback && parsed.mode !== 'escenario') {
+        this._log('Aviso: el navegador no pudo componer el HUD; se guardó solo el escenario.', 'err');
+      }
+      if (typeof this.onToast === 'function') this.onToast(`Captura guardada: ${file} (${sizeText})`);
+    };
+    const fail = (e) => {
+      const message = String(e?.message || e || 'error desconocido').replace(/\.$/, '');
+      err(`No se pudo capturar el viewport: ${message}. Uso: ${usage}`);
+    };
+    const listener = () => {
+      if (done) return;
+      done = true;
+      const list = engine.frameListeners;
+      if (Array.isArray(list)) {
+        const idx = list.indexOf(listener);
+        if (idx >= 0) list.splice(idx, 1);
+      }
+      try {
+        const pending = runner({
+          canvas,
+          doc: typeof document !== 'undefined' ? document : null,
+          win: typeof window !== 'undefined' ? window : null,
+          width, height, mode: parsed.mode,
+        });
+        if (pending && typeof pending.then === 'function') pending.then(finish, fail);
+        else finish(pending);
+      } catch (e) { fail(e); }
+    };
+    engine.addFrameListener(listener);
+    ok(`Capturando ${modeLabel} en «${file}»…`);
   }
 
   // ---------- Consola: entidades ECS ----------

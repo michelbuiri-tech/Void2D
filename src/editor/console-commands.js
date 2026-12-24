@@ -69,6 +69,12 @@ export const CONSOLE_COMMANDS = [
   { name: 'redo', args: '', desc: 'Rehace el último cambio deshecho (Studio).', topics: ['historial', 'rehacer'] },
   { name: 'tab', args: '<nombre>', desc: 'Abre una pestaña del editor: mapa, datos, rig, anim, ui, particulas, fisica, script, importar, consola, perfil o inspector.', topics: ['pestaña', 'editor', 'vista'] },
   { name: 'shot', args: '[nombre]', desc: 'Guarda una captura PNG del juego en el siguiente frame (ej.: shot mi-mapa).', topics: ['captura', 'imagen', 'png'] },
+  {
+    name: 'capture',
+    args: '[nombre] [hud|escenario]',
+    desc: 'Guarda un PNG del viewport actual (el mundo con el HUD, o solo el escenario con «escenario») y muestra su nombre y tamaño.',
+    topics: ['captura', 'imagen', 'png', 'viewport', 'pantalla'],
+  },
   { name: 'give', args: '<item> [n]', desc: 'Da objetos al jugador (ej.: give wood 5).', topics: ['objetos', 'inventario', 'dar'] },
   { name: 'weather', args: '<clima>', desc: 'Cambia el clima: clear, cloudy, rain, storm, snow.', topics: ['clima', 'tiempo'] },
   { name: 'time', args: '<0..1|day|night|dawn|sunset>', desc: 'Cambia la hora del mundo.', topics: ['hora', 'tiempo', 'noche', 'día'] },
