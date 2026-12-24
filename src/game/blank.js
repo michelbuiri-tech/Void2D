@@ -174,6 +174,8 @@ export class BlankGame {
     this.stream = null;
     this.scene = defaultBlankScene();
     this.ruleGraph = normalizeRuleGraphState({ nodes: [], edges: [], variables: {} });
+    this.spriteAnimations = [];
+    this._frameAnimations = new Map();
     this.onSceneChange = null;
     this.testReturnSceneId = '';
     this.testSandbox = null;
@@ -296,6 +298,53 @@ export class BlankGame {
     };
   }
 
+  // Animaciones de hojas importadas (por ejemplo las horneadas desde RigLab):
+  // asocia cada frame de una fila a su secuencia y FPS para reproducirla en el
+  // juego como cualquier otro sprite.
+  setSpriteAnimations(list) {
+    const entries = [];
+    const frameMap = new Map();
+    for (const raw of Array.isArray(list) ? list : []) {
+      if (!raw || typeof raw !== 'object') continue;
+      const frames = (Array.isArray(raw.frames) ? raw.frames : [])
+        .map((f) => cleanText(f, 120))
+        .filter(Boolean);
+      if (!frames.length) continue;
+      const fps = Math.max(1, Math.min(60, Number(raw.fps) || 12));
+      const entry = {
+        name: cleanText(raw.name, 60) || 'Animación',
+        frames,
+        fps,
+        loop: raw.loop !== false,
+        direction: cleanText(raw.direction, 30),
+        source: cleanText(raw.source, 120),
+      };
+      entries.push(entry);
+      for (const frame of frames) {
+        if (!frameMap.has(frame)) frameMap.set(frame, entry);
+      }
+    }
+    this.spriteAnimations = entries;
+    this._frameAnimations = frameMap;
+    return entries.length;
+  }
+
+  getSpriteAnimations() {
+    return this.spriteAnimations.map((entry) => ({ ...entry, frames: entry.frames.slice() }));
+  }
+
+  _animatedFrameName(frameName, time = this.testSandbox ? Number(this.testSandbox.time) || 0 : 0) {
+    const entry = this._frameAnimations.get(frameName);
+    if (!entry || !this.testing) return frameName;
+    const count = entry.frames.length;
+    if (!count) return frameName;
+    const step = Math.floor(Math.max(0, Number(time) || 0) * entry.fps);
+    let index;
+    if (entry.loop) index = ((step % count) + count) % count;
+    else index = Math.max(0, Math.min(count - 1, step));
+    return entry.frames[index] || frameName;
+  }
+
   _sceneState() {
     return this.testSandbox ? this.testSandbox.scene : this.scene;
   }
@@ -342,12 +391,13 @@ export class BlankGame {
         ent = 0;
       }
       const pos = this.testing && this._testPos.has(rec.id) ? this._testPos.get(rec.id) : rec;
+      const frameName = this._animatedFrameName(rec.frame);
       const tx = Math.round(finite(pos.x, 0) * FP);
       const ty = Math.round(finite(pos.y, 0) * FP);
       const turn = rotationToTurn(rec.rotation);
       if (!ent) {
         ent = this.engine.spawnSprite({
-          x: finite(pos.x, 0), y: finite(pos.y, 0), frame: rec.frame, rot: turn,
+          x: finite(pos.x, 0), y: finite(pos.y, 0), frame: frameName, rot: turn,
           layer: 1, unlit: 1, shadow: 0, outline: 0,
         });
         if (!ent) continue;
@@ -359,7 +409,7 @@ export class BlankGame {
       if (t.x[ent] !== tx || t.y[ent] !== ty) ecs.set(ent, 'transform', { x: tx, y: ty });
       if (t.rot && t.rot[ent] !== turn) ecs.set(ent, 'transform', { rot: turn });
       const sp = ecs.component('sprite');
-      const fid = this.atlas.frameId(rec.frame);
+      const fid = this.atlas.frameId(frameName);
       if (sp.frame[ent] !== fid) ecs.set(ent, 'sprite', { frame: fid });
     }
     for (const [id, ent] of [...this._entities]) {

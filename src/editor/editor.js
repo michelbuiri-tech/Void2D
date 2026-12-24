@@ -185,6 +185,7 @@ export class Editor {
       onToast: (m) => this.onToast(m),
       onSubtitle: (m, s) => this.onSubtitle(m, s),
       onEvent: (name) => { this.onToast(`Evento de animación: ${name}`); this.onSubtitle(`Evento de animación: ${name}`, 1.5); },
+      onBakeSheet: (sheet) => this._applyRigSheet(sheet),
     });
     this.physicsLab = new PhysicsLab();
     this.mapPhysics = new MapPhysics({
@@ -2053,11 +2054,98 @@ export class Editor {
   _registerAtlasRecord(record, image) {
     const res = importAtlasSheet(record.kind || 'aseprite', record.jsonText, image, this.engine, this.game);
     record.frameNames = res.names;
+    if (res.meta && res.meta.animation && typeof res.meta.animation === 'object') {
+      record.animation = res.meta.animation;
+    }
     if (record.kind === 'grid') {
       record.grid = res.meta.grid;
       this.readyGridSheets.add(record);
     }
+    this._syncSpriteAnimations();
     return res;
+  }
+
+  _recordAnimation(record) {
+    if (!record || typeof record !== 'object') return null;
+    if (record.animation && typeof record.animation === 'object') return record.animation;
+    if (typeof record.jsonText !== 'string' || !record.jsonText.trim()) return null;
+    try {
+      const json = JSON.parse(record.jsonText);
+      const anim = json && json.meta && json.meta.animation;
+      return anim && typeof anim === 'object' ? anim : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  getSpriteAnimations() {
+    const out = [];
+    const seen = new Set();
+    for (const rec of this.atlasImports || []) {
+      const anim = this._recordAnimation(rec);
+      if (!anim) continue;
+      const frames = Array.isArray(rec.frameNames) ? rec.frameNames : [];
+      if (!frames.length) continue;
+      const per = Math.max(1, Math.trunc(Number(anim.framesPerDirection ?? anim.columns ?? frames.length) || frames.length));
+      const rows = Math.max(1, Math.trunc(Number(anim.rows ?? anim.directionCount ?? 1) || 1));
+      const fps = Math.max(1, Math.min(60, Number(anim.fps) || 12));
+      const dirs = Array.isArray(anim.directions) ? anim.directions.map((d) => String(d || '')) : [];
+      const baseName = String(anim.name || rec.name || 'animacion');
+      for (let row = 0; row < rows; row++) {
+        const seq = frames.slice(row * per, row * per + per);
+        if (!seq.length) continue;
+        const direction = rows > 1 ? (dirs[row] || `dir_${row + 1}`) : '';
+        const name = rows > 1 ? `${baseName}_${direction}` : baseName;
+        const key = `${name}|${seq[0]}|${seq.length}|${fps}|${anim.loop === false ? 'once' : 'loop'}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({
+          name,
+          frames: seq.slice(),
+          fps,
+          loop: anim.loop !== false,
+          direction,
+          source: String(rec.name || ''),
+        });
+      }
+    }
+    return out;
+  }
+
+  _syncSpriteAnimations() {
+    if (!this.game || typeof this.game.setSpriteAnimations !== 'function') return;
+    try { this.game.setSpriteAnimations(this.getSpriteAnimations()); } catch (err) { /* animaciones opcionales */ }
+  }
+
+  _applyRigSheet(sheet) {
+    if (!sheet || !sheet.canvas || !sheet.jsonText) return null;
+    let grid = sheet.grid || null;
+    if (!grid) {
+      try { grid = JSON.parse(sheet.jsonText)?.meta?.grid || null; } catch (err) { grid = null; }
+    }
+    if (!grid) return null;
+    const rec = {
+      name: `grid:${grid.prefix}`,
+      kind: 'grid',
+      jsonName: `${grid.prefix}.json`,
+      jsonText: sheet.jsonText,
+      imageDataURL: sheet.imageDataURL || sheet.dataUrl || sheet.canvas.toDataURL('image/png'),
+      frameNames: Array.isArray(sheet.frameNames) ? sheet.frameNames.slice() : [],
+      animation: sheet.animation ? JSON.parse(JSON.stringify(sheet.animation)) : null,
+    };
+    const res = this._registerAtlasRecord(rec, sheet.canvas);
+    this._rememberAtlasImport(rec);
+    this._refreshImportAtlasUi();
+    this.onAtlasEdit?.('Hornear rig a hoja');
+    const studio = this.getStudio?.();
+    if (studio?.resourceLibrary && typeof studio.resourceLibrary.upsertImageFromAtlas === 'function') {
+      try {
+        studio.resourceLibrary.upsertImageFromAtlas(rec);
+        studio._refreshResourcesPanel?.();
+      } catch (err) { /* se sincroniza al guardar */ }
+    }
+    this.onToast?.(`Hoja horneada e importada: ${grid.prefix} · ${res.frameCount} cuadros (${grid.columns}×${grid.rows}) a ${sheet.fps} FPS.`);
+    return rec;
   }
 
   _atlasUsageLabel() {
@@ -2085,6 +2173,7 @@ export class Editor {
   }
 
   _refreshImportAtlasUi() {
+    this._syncSpriteAnimations();
     const sheets = (this.atlasImports || []).filter((rec) => rec.kind !== 'grid' || this.readyGridSheets.has(rec));
     this.getStudio?.()?.gallery?.setGridSheets(this.engine.atlas, sheets.filter((rec) => rec.kind === 'grid'),
       (name) => this._spawnImportedSprite(name));

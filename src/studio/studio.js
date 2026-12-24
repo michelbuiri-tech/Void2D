@@ -222,6 +222,7 @@ export class Studio {
       mapPhysics: { version: 1, colliders: [], joints: [] },
       actions: defaultProjectActions(),
       resources: defaultResourceLibrary(),
+      rig: null,
       blankScene: projectMode === PROJECT_MODE_BLANK ? defaultBlankScene() : null,
     };
   }
@@ -1637,6 +1638,7 @@ export class Studio {
       } : null,
       shaderGraph: this._cloneJson(() => this.shaderGraph?.getState?.()),
       graph: this._cloneJson(() => this.graph?.getState?.()),
+      rig: this._cloneJson(() => this.editor?.rigLab?.toProjectJSON?.()),
       atlasImports: this._cloneJson(() => this.editor?.getAtlasImports?.() || []),
       gallery: this._cloneJson(() => this.gallery?.toJSON?.()),
     };
@@ -1794,6 +1796,14 @@ export class Studio {
         this.game?.setRuleGraph?.(this.graph?.getState ? this.graph.getState() : snapshot.graph);
       } catch (err) {
         this.log(`No se pudo restaurar el grafo de reglas: ${err.message}`, 'err');
+      }
+    }
+    if (Object.prototype.hasOwnProperty.call(snapshot, 'rig') && this.editor?.rigLab) {
+      try {
+        if (snapshot.rig) this.editor.rigLab.fromProjectJSON(snapshot.rig);
+        else this.editor.rigLab.resetProjectSkeleton();
+      } catch (err) {
+        this.log(`No se pudo restaurar el RigLab: ${err.message}`, 'err');
       }
     }
     if (Array.isArray(snapshot.atlasImports) && this.editor?.applyAtlasImports) {
@@ -3601,6 +3611,7 @@ export class Studio {
       mapPhysics: this.editor?.getMapPhysicsState?.() || { version: 1, colliders: [], joints: [] },
       actions: typeof this.game?.getActionBindings === 'function' ? this.game.getActionBindings() : defaultProjectActions(),
       resources: resourcesJson,
+      rig: this.editor?.rigLab?.toProjectJSON?.() || null,
     };
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
@@ -3729,6 +3740,17 @@ export class Studio {
         }
         this.editor.refreshUiTab?.();
         this.editor.applyUiHud?.();
+      }
+      if (this.editor?.rigLab) {
+        try {
+          if (project.rig) {
+            this.editor.rigLab.fromProjectJSON(project.rig);
+          } else {
+            this.editor.rigLab.resetProjectSkeleton();
+          }
+        } catch (err) {
+          this.log(`No se pudo restaurar el RigLab: ${err.message}`, 'err');
+        }
       }
       if (this.mods) {
         const customMod = typeof project.customMod === 'string' ? project.customMod : '';

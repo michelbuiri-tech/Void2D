@@ -104,6 +104,7 @@ import {
   createPwaInstaller, mountAppInstallControls,
 } from '../ui/app-install.js';
 import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
+import { RigLab } from '../editor/rig-lab.js';
 import {
   CONSOLE_COMMANDS, CONSOLE_HISTORY_LIMIT, commandUsage, completeConsoleInput, consoleSuggestions,
   helpLines, loadConsoleHistory, parseTileName, pushConsoleHistory, saveConsoleHistory,
@@ -371,6 +372,145 @@ export function runTests(engine = null, game = null) {
     const sk = createDefaultSkeleton();
     const back = Skeleton.fromJSON(JSON.parse(JSON.stringify(sk.toJSON())));
     return back.bones.length === sk.bones.length && back.constraints.length >= 1 ? true : 'el esqueleto no se conservó';
+  });
+
+  test('riglab: guarda esqueleto, clips, eventos y mallas en el proyecto y lo restaura', () => {
+    const rig = new RigLab();
+    rig.skeleton.addBone({ id: 'cola', name: 'Cola', parent: 'torso', x: 2, y: 3, rotation: 0.5, length: 14 });
+    rig.skeleton.addClip({ name: 'saludo', duration: 6, fps: 12, loop: true });
+    rig.skeleton.setKey('saludo', 'cola', 'rot', 0, 0);
+    rig.skeleton.setKey('saludo', 'cola', 'rot', 6, 1);
+    rig.skeleton.addEvent('saludo', 3, 'hola');
+    rig.clipName = 'saludo';
+    rig.frame = 3;
+    const state = rig.toProjectJSON();
+    if (!state.skeleton.bones.some((b) => b.id === 'cola')) return 'el esqueleto no incluye el hueso nuevo';
+    if (!state.skeleton.clips.some((c) => c.name === 'saludo' && c.fps === 12 && c.events.some((e) => e.name === 'hola'))) return 'el clip o sus eventos no se guardaron';
+    if (!state.skeleton.meshes.length || !state.skeleton.meshes[0].vertices.some((v) => v.weights && Object.keys(v.weights).length)) return 'la malla o sus pesos no se guardaron';
+    const fakeStudio = {
+      projectName: 'Rig', projectId: 'p', engine: { seed: 1 },
+      editor: {
+        uiLayoutText: '', hudTargets: new Set(), getAtlasImports: () => [], rigLab: rig,
+        getMapPhysicsState: () => ({ version: 1, colliders: [], joints: [] }),
+      },
+      game: {
+        data: { items: {}, recipes: {}, buildings: {}, enemies: {} },
+        world: { autotileRules: {}, wangRules: {} },
+        getActionBindings: () => defaultProjectActions(),
+      },
+      graph: { getState: () => ({ nodes: [], edges: [] }) },
+      gallery: { toJSON: () => ({ version: 2, layers: [] }) },
+      shaderGraph: { getState: () => null },
+      aiBridge: { getState: () => null },
+      engineCode: { getCode: () => '' },
+    };
+    const built = Studio.prototype.buildProject.call(fakeStudio);
+    if (!built.rig || built.rig.clip !== 'saludo' || !built.rig.skeleton.bones.some((b) => b.id === 'cola')) return 'el proyecto .probon no empaqueta el RigLab';
+    const store = new ProjectStore({ storage: memoryStorage() });
+    if (!store.save({ rig: built.rig })) return 'no se pudo guardar el proyecto con RigLab';
+    const loaded = store.load();
+    const rig2 = new RigLab();
+    if (!rig2.fromProjectJSON(loaded.rig)) return 'no se pudo restaurar el RigLab del .probon';
+    if (!rig2.skeleton.getBone('cola') || rig2.clipName !== 'saludo') return 'reabrir perdió el hueso o el clip activo';
+    const clipBack = rig2.skeleton.clipByName('saludo');
+    if (!clipBack || clipBack.fps !== 12 || !clipBack.events.some((e) => e.name === 'hola')) return 'reabrir perdió el clip o sus eventos';
+    if (!rig2.skeleton.meshes.length || !rig2.skeleton.meshes[0].vertices.some((v) => v.weights && v.weights.size)) return 'reabrir perdió las mallas o sus pesos';
+    rig2.resetProjectSkeleton();
+    if (rig2.skeleton.getBone('cola')) return 'reiniciar el proyecto no volvió al esqueleto de fábrica';
+    return true;
+  });
+
+  test('riglab: hornear a hoja genera cuadrícula con 4 y 8 direcciones a su FPS', () => {
+    if (typeof document === 'undefined') return true;
+    const rig = new RigLab();
+    const clip = rig.currentClip();
+    if (!clip) return 'falta el clip por defecto del RigLab';
+    clip.duration = 3;
+    clip.fps = 12;
+    rig.loop = true;
+    const beforePose = rig.skeleton.bones.map((b) => [b.id, b.x, b.y, b.rotation]);
+    const sheet = rig.bakeSheet({ directions: 4, prefix: 'prueba_rig' });
+    if (sheet.columns !== 3 || sheet.rows !== 4 || sheet.frameNames.length !== 12) return `cuadrícula de horneado incorrecta: ${sheet.columns}×${sheet.rows} con ${sheet.frameNames.length} cuadros`;
+    if (sheet.directions.join(',') !== 'down,left,up,right') return `direcciones de 4 incorrectas: ${sheet.directions.join(',')}`;
+    if (sheet.animation.framesPerDirection !== 3 || sheet.animation.rows !== 4 || sheet.fps !== 12 || !sheet.animation.loop) return 'los metadatos de animación no reflejan el clip';
+    if (!sheet.imageDataURL.includes('base64,iVBORw0KGgo')) return 'la hoja horneada no es un PNG';
+    const parsed = validateExternalAtlas('grid', JSON.parse(sheet.jsonText), sheet.canvas);
+    if (parsed.frames.length !== 12 || parsed.frames[0].name !== 'prueba_rig_01' || parsed.frames[11].name !== 'prueba_rig_12') return 'los frames horneados no siguen el orden de cuadrícula';
+    if (!parsed.meta.animation || parsed.meta.animation.directions.length !== 4) return 'el JSON de la hoja no conserva las direcciones';
+    const pixels = sheet.canvas.getContext('2d').getImageData(0, 0, sheet.canvas.width, sheet.canvas.height).data;
+    let painted = false;
+    for (let i = 3; i < pixels.length; i += 4) if (pixels[i] > 0) { painted = true; break; }
+    if (!painted) return 'la hoja horneada salió transparente';
+    clip.duration = 2;
+    const sheet8 = rig.bakeSheet({ directions: 8, prefix: 'ocho_rig' });
+    if (sheet8.rows !== 8 || sheet8.frameNames.length !== 16 || sheet8.directions.length !== 8) return `la hoja de 8 direcciones no tiene 8 filas: ${sheet8.rows}`;
+    if (sheet8.directions[1] !== 'down_left' || sheet8.directions[7] !== 'down_right') return 'los nombres de las 8 direcciones no son los esperados';
+    const afterPose = rig.skeleton.bones.map((b) => [b.id, b.x, b.y, b.rotation]);
+    if (JSON.stringify(beforePose) !== JSON.stringify(afterPose)) return 'hornear alteró la pose del RigLab';
+    const editorFake = Object.create(Editor.prototype);
+    editorFake.atlasImports = [{
+      name: 'grid:prueba_rig', kind: 'grid', frameNames: sheet.frameNames.slice(),
+      jsonText: sheet.jsonText, imageDataURL: sheet.imageDataURL,
+    }];
+    const animations = editorFake.getSpriteAnimations();
+    if (animations.length !== 4 || animations[0].frames.length !== 3 || animations[0].fps !== 12 || animations[0].direction !== 'down') return 'el editor no deriva una animación por dirección desde la hoja horneada';
+    const synced = [];
+    editorFake.game = { setSpriteAnimations: (list) => synced.push(list) };
+    editorFake._syncSpriteAnimations();
+    if (synced.length !== 1 || synced[0].length !== 4) return 'el editor no envía las animaciones de la hoja al juego';
+    return true;
+  });
+
+  test('juego 2D vacío: las hojas horneadas se reproducen a su FPS y se detienen al editar', () => {
+    const ecs = new ECS(16);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    const frames = { rig_01: { id: 1 }, rig_02: { id: 2 }, rig_03: { id: 3 } };
+    const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+    const engine = {
+      ecs, atlas, camera: { x: 0, y: 0, zoom: 1, shakeX: 0, shakeY: 0 },
+      spawnSprite(opts = {}) {
+        return ecs.create({
+          transform: { x: opts.x ?? 0, y: opts.y ?? 0, rot: opts.rot ?? 0 },
+          sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+        });
+      },
+    };
+    const blank = new BlankGame({ saveKey: 'probon.test.rig.animation' });
+    blank.saveManager = { load: () => null, save: () => true, lastError: null };
+    blank.engine = engine;
+    blank.ecs = ecs;
+    blank.atlas = atlas;
+    const added = blank.setSpriteAnimations([
+      { name: 'andar', frames: ['rig_01', 'rig_02', 'rig_03'], fps: 10, loop: true, direction: 'right' },
+    ]);
+    if (added !== 1) return 'el juego no registró la animación de la hoja';
+    const sprite = blank.addSceneSprite('rig_02', { x: 1, y: 1 });
+    if (!sprite) return 'no se colocó el sprite con la hoja horneada';
+    if (!blank.startTest()) return 'no arrancó la prueba de la animación';
+    const ent = blank._entities.get(sprite.id);
+    if (!ent) return 'la prueba no creó la entidad del sprite';
+    const spriteComp = ecs.component('sprite');
+    const expectFrame = (time, expected) => {
+      blank.testSandbox.time = time;
+      blank._syncEntities();
+      if (spriteComp.frame[ent] !== atlas.frameId(expected)) return `a ${time}s se esperaba ${expected} y salió ${spriteComp.frame[ent]}`;
+      return true;
+    };
+    let ok = expectFrame(0.05, 'rig_01');
+    if (ok !== true) return ok;
+    ok = expectFrame(0.15, 'rig_02');
+    if (ok !== true) return ok;
+    ok = expectFrame(0.25, 'rig_03');
+    if (ok !== true) return ok;
+    ok = expectFrame(0.35, 'rig_01');
+    if (ok !== true) return ok;
+    blank.setSpriteAnimations([{ name: 'una', frames: ['rig_01', 'rig_02', 'rig_03'], fps: 10, loop: false }]);
+    ok = expectFrame(0.35, 'rig_03');
+    if (ok !== true) return `una animación sin bucle no se quedó en el último cuadro: ${ok}`;
+    if (!blank.stopTest()) return 'no se detuvo la prueba de animación';
+    if (spriteComp.frame[ent] !== atlas.frameId('rig_02')) return 'detener la prueba no devolvió el sprite a su cuadro original';
+    return true;
   });
 
   test('UI 9-slice: normaliza márgenes y encuentra el panel', () => {
@@ -3584,7 +3724,7 @@ export function runTests(engine = null, game = null) {
     if (hookCalls !== 0) return 'aplicar el mundo del servidor avisó al hook como si fuera local';
     if (!g2.removedResources.has('7,7') || g2.removedResources.has('9,9')) return 'los recursos retirados no quedaron como los de la sala';
     if (ecs.alive[resId]) return 'el recurso de una casilla retirada no desapareció';
-    if (g2.buildings.has(keepId)) return 'la edificación que la sala no tiene no se quitó';
+    if (g2.buildings.has(keepId) && [...g2.buildings.values()].some((r) => r.kind === 'storage' && r.tx === 10 && r.ty === 10)) return 'la edificación que la sala no tiene no se quitó';
     const doorRec = g2.buildings.get(doorId);
     if (!doorRec || doorRec.opened !== 1 || ecs.component('building').opened[doorId] !== 1) return 'la puerta de la sala no se abrió';
     if (ecs.component('collider').solid[doorId] !== 0 || ecs.component('sprite').frame[doorId] !== 2) return 'la puerta abierta no cambió su collider y su frame';

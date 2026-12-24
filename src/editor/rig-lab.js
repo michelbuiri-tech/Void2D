@@ -2,6 +2,49 @@
 // Editor de huesos, pintado de pesos, IK, timeline Bézier, eventos y poses.
 import { Skeleton, createDefaultSkeleton, QUANT } from '../animation/skeleton.js';
 import { localPointer } from '../ui/orientation.js';
+import { gridAtlas } from './importers.js';
+
+export const RIG_BAKE_DIRECTIONS = Object.freeze({
+  1: [{ name: 'base', angle: 0 }],
+  4: [
+    { name: 'down', angle: 0 },
+    { name: 'left', angle: Math.PI / 2 },
+    { name: 'up', angle: Math.PI },
+    { name: 'right', angle: -Math.PI / 2 },
+  ],
+  8: [
+    { name: 'down', angle: 0 },
+    { name: 'down_left', angle: Math.PI / 4 },
+    { name: 'left', angle: Math.PI / 2 },
+    { name: 'up_left', angle: (Math.PI * 3) / 4 },
+    { name: 'up', angle: Math.PI },
+    { name: 'up_right', angle: -(Math.PI * 3) / 4 },
+    { name: 'right', angle: -Math.PI / 2 },
+    { name: 'down_right', angle: -Math.PI / 4 },
+  ],
+});
+
+export function rigBakeDirections(count) {
+  const n = Number(count);
+  return RIG_BAKE_DIRECTIONS[n === 4 || n === 8 ? n : 1];
+}
+
+function bakePrefix(text) {
+  const slug = String(text || 'rig')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 36);
+  const value = slug || 'rig';
+  return /^[a-z_]/.test(value) ? value : `rig_${value}`;
+}
+
+function rotatePoint(x, y, angle) {
+  const c = Math.cos(angle), s = Math.sin(angle);
+  return { x: x * c - y * s, y: x * s + y * c };
+}
 
 const CANVAS_W = 360;
 const CANVAS_H = 320;
@@ -107,6 +150,291 @@ export class RigLab {
     return true;
   }
 
+  // Proyecto .probon: huesos, mallas, clips, eventos y poses del RigLab.
+  toProjectJSON() {
+    let skeleton = null;
+    try { skeleton = JSON.parse(JSON.stringify(this.skeleton.toJSON())); }
+    catch (err) { skeleton = this.skeleton.toJSON(); }
+    return {
+      version: 2,
+      clip: this.clipName || '',
+      skeleton,
+    };
+  }
+
+  fromProjectJSON(data) {
+    const raw = data && typeof data === 'object' ? (data.skeleton || data) : null;
+    if (!raw || !Array.isArray(raw.bones) || !raw.bones.length) {
+      this.resetProjectSkeleton();
+      return false;
+    }
+    try {
+      const sk = Skeleton.fromJSON(JSON.parse(JSON.stringify(raw)));
+      if (!sk.bones.length) throw new Error('El esqueleto guardado no tiene huesos.');
+      this.applySkeleton(sk);
+      if (typeof data.clip === 'string' && sk.clipByName(data.clip)) this.clipName = data.clip;
+      this.frame = Math.max(0, Math.min(this.frame, this.currentClip()?.duration || 0));
+      if (this.dom) {
+        this._refreshClipSelect();
+        this._refreshAnimUi();
+      }
+      this.render();
+      return true;
+    } catch (err) {
+      this.resetProjectSkeleton();
+      return false;
+    }
+  }
+
+  resetProjectSkeleton() {
+    this.applySkeleton(createDefaultSkeleton());
+    return true;
+  }
+
+  // Hornear el clip actual cuadro a cuadro en una hoja para la importación por
+  // cuadrícula: una fila por dirección y una columna por fotograma.
+  bakeSheet(options = {}) {
+    if (typeof document === 'undefined') throw new Error('No hay lienzo para hornear la hoja.');
+    const clip = options.clip || this.currentClip();
+    if (!clip) throw new Error('No hay ningún clip para hornear.');
+    const dirs = rigBakeDirections(options.directions ?? 1);
+    const directions = dirs.length;
+    const frameCount = Math.max(1, Math.floor(Number(clip.duration) || 1));
+    const prefix = bakePrefix(options.prefix || `${this.skeleton.name || 'rig'}_${clip.name || 'clip'}`);
+    const savedBones = this.skeleton.bones.map((b) => ({ id: b.id, x: b.x, y: b.y, rotation: b.rotation, scale: b.scale }));
+    const savedClip = this.clipName;
+    const savedFrame = this.frame;
+    const savedPlaying = this.playing;
+    const savedMode = this.mode;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    try {
+      for (let f = 0; f < frameCount; f++) {
+        this.skeleton.applyClip(clip, f);
+        this.skeleton.updateFK();
+        const pts = this._bakeArtPoints(this.skeleton);
+        for (const dir of dirs) {
+          for (const p of pts) {
+            const r = rotatePoint(p.x, p.y, dir.angle);
+            if (r.x < minX) minX = r.x;
+            if (r.x > maxX) maxX = r.x;
+            if (r.y < minY) minY = r.y;
+            if (r.y > maxY) maxY = r.y;
+          }
+        }
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) {
+        minX = -32; minY = -32; maxX = 32; maxY = 32;
+      }
+      const pad = 4;
+      const cellW = Math.max(8, Math.ceil(maxX - minX) + pad * 2);
+      const cellH = Math.max(8, Math.ceil(maxY - minY) + pad * 2);
+      const sheetW = cellW * frameCount;
+      const sheetH = cellH * directions;
+      if (sheetW > 16384 || sheetH > 16384 || sheetW * sheetH > 64 * 1024 * 1024) {
+        throw new Error(`La hoja de ${sheetW}×${sheetH} es demasiado grande; acorta el clip o usa menos direcciones.`);
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = sheetW;
+      canvas.height = sheetH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('No se pudo crear el lienzo de la hoja.');
+      ctx.imageSmoothingEnabled = false;
+      ctx.clearRect(0, 0, sheetW, sheetH);
+      for (let row = 0; row < directions; row++) {
+        const angle = dirs[row].angle;
+        for (let f = 0; f < frameCount; f++) {
+          this.skeleton.applyClip(clip, f);
+          this.skeleton.updateFK();
+          const cellX = f * cellW;
+          const cellY = row * cellH;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(cellX, cellY, cellW, cellH);
+          ctx.clip();
+          ctx.translate(cellX + pad - minX, cellY + pad - minY);
+          ctx.rotate(angle);
+          this._drawBakedArt(ctx, this.skeleton);
+          ctx.restore();
+        }
+      }
+      const grid = { prefix, columns: frameCount, rows: directions, margin: 0, spacing: 0 };
+      const json = gridAtlas(canvas, grid);
+      const fps = Math.max(1, Math.min(60, Math.round(Number(clip.fps) || 12)));
+      const animation = {
+        name: clip.name || prefix,
+        clip: clip.name || '',
+        fps,
+        loop: options.loop !== undefined ? !!options.loop : (!!clip.loop || !!this.loop),
+        columns: frameCount,
+        rows: directions,
+        framesPerDirection: frameCount,
+        directionCount: directions,
+        directions: dirs.map((d) => d.name),
+        events: (clip.events || []).map((e) => ({ frame: Number(e.frame) || 0, name: String(e.name || '') })),
+        skeleton: this.skeleton.name || '',
+        source: 'rig',
+      };
+      json.meta.animation = animation;
+      const frameNames = json.frames.map((entry) => entry.filename);
+      const imageDataURL = canvas.toDataURL('image/png');
+      return {
+        canvas,
+        imageDataURL,
+        dataUrl: imageDataURL,
+        json,
+        jsonText: JSON.stringify(json),
+        grid,
+        animation,
+        frameNames,
+        width: sheetW,
+        height: sheetH,
+        frameWidth: cellW,
+        frameHeight: cellH,
+        columns: frameCount,
+        rows: directions,
+        directions: dirs.map((d) => d.name),
+        fps,
+        clipName: clip.name || '',
+        frameCount,
+      };
+    } finally {
+      for (const saved of savedBones) {
+        const bone = this.skeleton.byId.get(saved.id);
+        if (!bone) continue;
+        bone.x = saved.x; bone.y = saved.y; bone.rotation = saved.rotation; bone.scale = saved.scale;
+      }
+      this.clipName = savedClip;
+      this.frame = savedFrame;
+      this.playing = savedPlaying;
+      this.mode = savedMode;
+      this.skeleton.updateFK();
+      if (this.mode === 'ik' || this.mode === 'anim') this.skeleton.solveIK();
+      if (this.dom) {
+        this._refreshAnimUi();
+        this.render();
+      }
+    }
+  }
+
+  _bakeArtPoints(sk) {
+    const pts = [];
+    const push = (x, y) => { if (Number.isFinite(x) && Number.isFinite(y)) pts.push({ x, y }); };
+    for (const mesh of sk.meshes) {
+      const skinned = sk.skinnedMesh(mesh);
+      for (const p of skinned) push(p.x, p.y);
+    }
+    for (const slot of sk.slots) {
+      if (!slot.visible) continue;
+      const g = sk.globals.get(slot.boneId);
+      if (!g) continue;
+      const local = [];
+      if (slot.type === 'circle') {
+        const r = Math.max(0, Number(slot.radius) || 0);
+        local.push([-r, -r], [r, -r], [r, r], [-r, r]);
+      } else if (slot.type === 'sword') {
+        const len = slot.attachment === 'daga' ? slot.length * 0.55 : slot.length;
+        local.push([-9, -6], [len + 2, -6], [len + 2, 6], [-9, 6]);
+      } else {
+        const w = Math.max(0, Number(slot.width) || 0) / 2;
+        const h = Math.max(0, Number(slot.height) || 0) / 2;
+        local.push([-w, -h], [w, -h], [w, h], [-w, h]);
+      }
+      const scale = Number(g.scale) || 1;
+      const cos = Math.cos(g.rot), sin = Math.sin(g.rot);
+      for (const [lx, ly] of local) {
+        const sx = (lx + (Number(slot.offsetX) || 0)) * scale;
+        const sy = (ly + (Number(slot.offsetY) || 0)) * scale;
+        push(g.x + sx * cos - sy * sin, g.y + sx * sin + sy * cos);
+      }
+    }
+    if (!pts.length) {
+      for (const bone of sk.bones) {
+        if (bone.hidden) continue;
+        const g = sk.globals.get(bone.id);
+        if (g) push(g.x, g.y);
+        const tip = sk.boneTip(bone.id);
+        push(tip.x, tip.y);
+      }
+    }
+    return pts;
+  }
+
+  _drawBakedArt(ctx, sk) {
+    for (const mesh of sk.meshes) {
+      const skinned = sk.skinnedMesh(mesh);
+      const hull = convexHull(skinned);
+      if (hull.length < 3) continue;
+      ctx.beginPath();
+      ctx.moveTo(hull[0].x, hull[0].y);
+      for (let i = 1; i < hull.length; i++) ctx.lineTo(hull[i].x, hull[i].y);
+      ctx.closePath();
+      ctx.fillStyle = mesh.color || '#7bd3ab';
+      ctx.globalAlpha = 0.82;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.35)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    for (const slot of sk.slots) {
+      if (!slot.visible) continue;
+      const g = sk.globals.get(slot.boneId);
+      if (!g) continue;
+      ctx.save();
+      ctx.translate(g.x, g.y);
+      ctx.rotate(g.rot);
+      ctx.scale(g.scale, g.scale);
+      ctx.translate(slot.offsetX, slot.offsetY);
+      if (slot.type === 'rect') {
+        ctx.fillStyle = slot.color;
+        ctx.fillRect(-slot.width / 2, -slot.height / 2, slot.width, slot.height);
+        ctx.fillStyle = 'rgba(0,0,0,0.16)';
+        ctx.fillRect(-slot.width / 2, slot.height / 2 - 3, slot.width, 3);
+      } else if (slot.type === 'circle') {
+        ctx.beginPath();
+        ctx.arc(0, 0, slot.radius, 0, Math.PI * 2);
+        ctx.fillStyle = slot.color;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.34)';
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        if (slot.id.includes('head_slot')) {
+          ctx.fillStyle = '#2d1f19';
+          ctx.fillRect(-2, 2, 4, 2);
+        }
+      } else if (slot.type === 'sword') {
+        const len = slot.attachment === 'daga' ? slot.length * 0.55 : slot.length;
+        ctx.fillStyle = '#d8e0de';
+        ctx.fillRect(-3, -2.5, len, 5);
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(len - 5, -2.5, 4, 2);
+        ctx.fillStyle = slot.color;
+        ctx.fillRect(-4, -6, 3, 12);
+        ctx.fillStyle = '#6d4c31';
+        ctx.fillRect(-9, -2, 6, 4);
+      }
+      ctx.restore();
+    }
+  }
+
+  bakeCurrentClip() {
+    const directions = Number(this.dom?.bakeDirs?.value) || 1;
+    try {
+      const sheet = this.bakeSheet({ directions });
+      if (typeof this.options.onBakeSheet === 'function') this.options.onBakeSheet(sheet);
+      else if (this.dom?.json) this.dom.json.value = sheet.jsonText;
+      if (this.dom?.bakeInfo) {
+        this.dom.bakeInfo.textContent = `${sheet.width}×${sheet.height} · ${sheet.columns}×${sheet.rows} cuadros · ${sheet.fps} FPS`;
+      }
+      this._toast(`Hoja horneada: ${sheet.frameNames.length} cuadros (${sheet.columns} columnas × ${sheet.rows} filas) a ${sheet.fps} FPS.`);
+      this.render();
+      return sheet;
+    } catch (err) {
+      this._toast(`No se pudo hornear la hoja: ${err.message}`);
+      return null;
+    }
+  }
+
   mount(container, initialMode = null) {
     if (!container) return;
     this.active = true;
@@ -173,6 +501,15 @@ export class RigLab {
             <button type="button" class="btn ghost small" id="rigSavePose" data-focusable>Guardar pose</button>
             <div id="rigPoseList" class="tool-row"></div>
           </div>
+          <div class="field-row"><label>Direcciones al hornear</label><select id="rigBakeDirs" aria-label="Direcciones al hornear">
+            <option value="1">1 · sin dirección</option>
+            <option value="4">4 direcciones</option>
+            <option value="8">8 direcciones</option>
+          </select></div>
+          <div class="tool-row">
+            <button type="button" class="btn accent small" id="rigBake" data-focusable>Hornear a hoja</button>
+            <span class="muted" id="rigBakeInfo">Cuadros del clip en una hoja PNG para cuadrícula</span>
+          </div>
           <div class="muted">Curvas Bézier cúbicas (Hermite/Catmull-Rom) por canal de hueso. Los eventos se disparan al reproducir.</div>
         </div>
         <details class="editor-section">
@@ -203,6 +540,7 @@ export class RigLab {
       play: q('#rigPlay'), loop: q('#rigLoop'), onion: q('#rigOnion'),
       poseList: q('#rigPoseList'), json: q('#rigJSON'), timing: q('#rigTiming'),
       hint: q('#rigStageHint'), eventName: q('#rigEventName'), poseName: q('#rigPoseName'),
+      bakeDirs: q('#rigBakeDirs'), bakeInfo: q('#rigBakeInfo'),
     };
     const bind = (sel, ev, fn) => { const el = q(sel); if (el) el.addEventListener(ev, fn); };
     for (const b of this.dom.modes) b.addEventListener('click', () => this.setMode(b.dataset.rigmode));
@@ -228,6 +566,7 @@ export class RigLab {
     bind('#rigDelKey', 'click', () => this.deleteKeyframe());
     bind('#rigAddEvent', 'click', () => this.addEventAtFrame());
     bind('#rigSavePose', 'click', () => this.savePose());
+    bind('#rigBake', 'click', () => this.bakeCurrentClip());
     bind('#rigExport', 'click', () => { if (this.dom.json) this.dom.json.value = this.exportJSON(); this._toast('Esqueleto exportado a JSON.'); });
     bind('#rigImport', 'click', () => this.parseAndApply('json'));
     bind('#rigSpine', 'click', () => this.parseAndApply('spine'));
