@@ -4,6 +4,11 @@
 import { chromium } from 'playwright';
 
 const baseUrl = process.env.BASE_URL || 'http://127.0.0.1:8080/';
+const annotate = (message) => {
+  // Los ::error:: de GitHub Actions crean anotaciones visibles aunque no se
+  // puedan leer los logs completos desde la app.
+  try { console.log(`::error::${String(message).replace(/\r?\n/g, ' ').slice(0, 900)}`); } catch (err) { /* ignorar */ }
+};
 const browser = await chromium.launch({ args: ['--no-sandbox', '--disable-dev-shm-usage'] });
 const page = await browser.newPage({ viewport: { width: 414, height: 896 } });
 const pageErrors = [];
@@ -28,7 +33,10 @@ try {
   for (const r of report) {
     if (r.ok && !r.skipped) console.log(`OK · ${r.name}`);
     else if (r.skipped) console.log(`OMITIDA · ${r.name}`);
-    else console.log(`FALLO · ${r.name} · ${r.message}`);
+    else {
+      console.log(`FALLO · ${r.name} · ${r.message}`);
+      if (annotate) annotate(`Prueba fallida: ${r.name} · ${r.message}`);
+    }
   }
   console.log(`\n${report.length - failed.length - skipped.length}/${report.length} correctas en Chromium · ${skipped.length} omitidas · ${failed.length} fallos.`);
   if (skipped.length) console.log(`Aviso: ${skipped.length} prueba(s) se omitieron también en el navegador.`);
@@ -41,6 +49,7 @@ try {
     console.log(lobbyOk ? 'OK · /api/lobby del servidor' : 'FALLO · /api/lobby del servidor');
   } catch (err) {
     console.log(`FALLO · /api/lobby del servidor: ${err.message || err}`);
+    annotate(`/api/lobby: ${err.message || err}`);
   }
   let lanOk = false;
   try {
@@ -50,6 +59,7 @@ try {
     console.log(lanOk ? `OK · /api/lan/scan del servidor (${data.servers.length} servidor(es) en LAN)` : 'FALLO · /api/lan/scan del servidor');
   } catch (err) {
     console.log(`FALLO · /api/lan/scan del servidor: ${err.message || err}`);
+    annotate(`/api/lan/scan: ${err.message || err}`);
   }
   // Medida automática de FPS en el navegador: usa el motor real de la app si
   // ha arrancado (window.__void2d.measureFps) o, si no hay WebGL, mide los
@@ -82,43 +92,68 @@ try {
       ? `${report.fps} FPS (${report.source}) · ${report.samples} muestras${report.drawCalls ? ` · ${report.drawCalls} draw calls` : ''}${report.frameP95 != null ? ` · frame p95 ${Number(report.frameP95).toFixed(2)} ms` : ''}`
       : 'sin informe';
     console.log(fpsOk ? `OK · FPS medidos automáticamente en Chromium: ${detail}` : `FALLO · FPS medidos automáticamente en Chromium: ${detail}`);
+    if (!fpsOk) annotate(`FPS en Chromium: ${detail}`);
   } catch (err) {
     console.log(`FALLO · FPS medidos automáticamente en Chromium: ${err.message || err}`);
+    annotate(`FPS en Chromium: ${err.message || err}`);
   }
   // Planificador externo: una orden enviada por HTTP llega a la app abierta y
   // su resultado vuelve al servidor (es el puente para Buffy y otras IA).
   let plannerOk = false;
   try {
     const appReady = await page.evaluate(() => !!(window.__void2d && window.__void2d.ready)).catch(() => false);
-    const postRes = await page.request.post(new URL('/api/planner', baseUrl).href, { data: { text: 'hola' } });
-    const posted = await postRes.json();
+    // La orden se envía con fetch desde la propia página (mismo origen), igual
+    // que lo haría la app o Buffy desde el navegador.
+    const posted = await page.evaluate(async () => {
+      try {
+        const res = await fetch('/api/planner', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: 'hola' }),
+        });
+        return await res.json();
+      } catch (err) { return { ok: false, error: String(err && err.message ? err.message : err) }; }
+    });
     if (posted && posted.ok === true && posted.id > 0) {
       if (appReady) {
         await page.waitForFunction((id) => !!(window.__void2d?.plannerBridge && window.__void2d.plannerBridge.lastId >= id), posted.id, { timeout: 9000 }).catch(() => {});
       }
-      const statusRes = await page.request.get(new URL('/api/planner', baseUrl).href);
-      const status = await statusRes.json();
-      plannerOk = Array.isArray(status.results) && status.results.some((r) => r.id === posted.id);
+      const status = await page.evaluate(async () => {
+        try { return await (await fetch('/api/planner')).json(); } catch (err) { return null; }
+      });
+      plannerOk = !!status && Array.isArray(status.results) && status.results.some((r) => r.id === posted.id);
       if (plannerOk) {
         console.log('OK · /api/planner: la orden externa la ejecutó la app y devolvió el resultado');
       } else if (!appReady) {
         // Sin WebGL en headless la app no arranca: se comprueba al menos la cola HTTP.
-        const pollRes = await page.request.get(new URL('/api/planner/poll?after=0', baseUrl).href);
-        const poll = await pollRes.json();
-        const resultRes = await page.request.post(new URL('/api/planner/result', baseUrl).href, { data: { id: posted.id, ok: true, reply: 'prueba' } });
-        const result = await resultRes.json();
-        const status2 = await (await page.request.get(new URL('/api/planner', baseUrl).href)).json();
-        plannerOk = pollRes.ok() && Array.isArray(poll.orders) && poll.orders.some((o) => o.id === posted.id)
-          && resultRes.ok() && result.ok === true && Array.isArray(status2.results) && status2.results.some((r) => r.id === posted.id);
-        console.log(plannerOk ? 'OK · /api/planner: cola y resultado por HTTP (la app no arrancó en headless)' : 'FALLO · /api/planner: la cola HTTP no funciona');
+        const viaHttp = await page.evaluate(async (id) => {
+          try {
+            const poll = await (await fetch('/api/planner/poll?after=0')).json();
+            const result = await (await fetch('/api/planner/result', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id, ok: true, reply: 'prueba' }),
+            })).json();
+            const status2 = await (await fetch('/api/planner')).json();
+            return {
+              pollOk: Array.isArray(poll.orders) && poll.orders.some((o) => o.id === id),
+              resultOk: !!(result && result.ok === true),
+              statusOk: Array.isArray(status2.results) && status2.results.some((r) => r.id === id),
+            };
+          } catch (err) { return { error: String(err && err.message ? err.message : err) }; }
+        }, posted.id);
+        plannerOk = !!(viaHttp && viaHttp.pollOk && viaHttp.resultOk && viaHttp.statusOk);
+        console.log(plannerOk ? 'OK · /api/planner: cola y resultado por HTTP (la app no arrancó en headless)' : `FALLO · /api/planner: la cola HTTP no funciona ${JSON.stringify(viaHttp)}`);
+        if (!plannerOk) annotate(`/api/planner HTTP: ${JSON.stringify(viaHttp)}`);
       } else {
         console.log('FALLO · /api/planner: la app no devolvió el resultado de la orden externa');
+        annotate('/api/planner: la app no devolvió el resultado de la orden externa');
       }
     } else {
-      console.log('FALLO · /api/planner: no aceptó la orden externa');
+      console.log(`FALLO · /api/planner: no aceptó la orden externa ${JSON.stringify(posted)}`);
+      annotate(`/api/planner: no aceptó la orden externa ${JSON.stringify(posted)}`);
     }
   } catch (err) {
     console.log(`FALLO · /api/planner: ${err.message || err}`);
+    annotate(`/api/planner: ${err.message || err}`);
   }
   if (pageErrors.length) {
     console.log(`\nErrores de la página (${pageErrors.length}):`);
@@ -127,7 +162,9 @@ try {
   await browser.close();
   if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk) process.exit(1);
 } catch (err) {
-  console.error(`No se pudieron ejecutar las pruebas del navegador: ${err && err.stack ? err.stack : err}`);
+  const detail = err && err.stack ? err.stack : err;
+  console.error(`No se pudieron ejecutar las pruebas del navegador: ${detail}`);
+  annotate(`Pruebas de navegador: ${detail}`);
   try { await browser.close(); } catch (e) { /* ignorar */ }
   process.exit(1);
 }

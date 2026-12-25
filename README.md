@@ -8,6 +8,12 @@ Void2D es un motor 2D determinista y un conjunto de herramientas para crear jueg
 - En local: `node server.mjs` (Node 22) y abre `http://localhost:8080`.
 - No hay dependencias npm ni paso de build: todo es JavaScript ES Modules y WebGL2.
 
+## Descargar la app (APK Android)
+
+- **Última APK del editor (descarga directa)**: [probon-android.apk](https://github.com/michelbuiri-tech/Void2D/releases/latest/download/probon-android.apk).
+- También se descarga desde la propia app en **Ajustes → App → Descargar APK**, y está publicada en la release [android-latest](https://github.com/michelbuiri-tech/Void2D/releases/tag/android-latest) junto a su informe de versión y certificado.
+- Cada push a `main` que toque `src/**`, `android/**` o el flujo `.github/workflows/android-apk.yml` compila la APK en GitHub Actions y actualiza esa release y `downloads/`. Si están los secretos `ANDROID_KEYSTORE_*` se firma como publicación; si faltan, se firma con un certificado de depuración estable (reutilizado entre compilaciones) y Ajustes → App lo avisa.
+
 ## Proyectos e Inicio
 
 Void2D abre en **Proyectos**. Desde **Ir a Inicio** puedes jugar o entrar directamente en una herramienta. La interfaz usa negro, blanco y grises con un agujero negro como motivo. Las escenas, las paletas y las previsualizaciones de recursos conservan sus colores originales.

@@ -1511,10 +1511,9 @@ function plannerStatusPayload() {
 }
 
 async function handlePlannerApi(req, res, pathname, url) {
-  if (!apiOriginAllowed(req)) {
-    sendApi(res, 403, { ok: false, error: 'Origen no permitido para el planificador.' });
-    return;
-  }
+  // El planificador está pensado para órdenes externas (Buffy, FreeMilk u otra
+  // IA, desde el chat o el navegador): acepta cualquier origen, con límite de
+  // peticiones por IP; la app abierta es la que ejecuta la orden.
   if (pathname === '/api/planner/poll') {
     if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/poll.' }); return; }
     const afterRaw = url.searchParams.get('after') ?? url.searchParams.get('since') ?? '0';
