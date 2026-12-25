@@ -1,9 +1,9 @@
 {
   "version": "0.1.0",
-  "versionCode": 24,
+  "versionCode": 25,
   "certificate": "debug",
   "certificateSubject": "CN=Void2D Debug, O=Void2D, C=US",
   "certificateSha256": "5b40439bd5e7f89fd048e14e0beb5185edd79189a838085c9414f4c2d61df504",
   "apk": "probon-android.apk",
-  "builtAt": "2026-12-25T16:53:50.872Z"
+  "builtAt": "2026-12-25T17:09:10.018Z"
 }
