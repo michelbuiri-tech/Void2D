@@ -852,6 +852,7 @@ export function analyzeWebGameExport(project, options = {}) {
     missing: model.missing,
     warnings: model.warnings,
     summary: model.summary,
+    controls: model.controls,
   };
 }
 

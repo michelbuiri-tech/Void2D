@@ -263,7 +263,13 @@ function webExportColonyFixture() {
 
 function webExportModuleStubs(mode) {
   const sources = {};
-  for (const path of webGameRuntimeModules(mode)) sources[path] = `// módulo de prueba ${path}\nexport {};\n`;
+  for (const path of webGameRuntimeModules(mode)) {
+    // El módulo de entrada real incluye el mando (Gamepad API): el stub lleva
+    // esas mismas APIs para que los empaquetadores de escritorio lo comprueben.
+    sources[path] = path === 'core/input.js'
+      ? "// módulo de prueba core/input.js\nexport class Input {}\n// getGamepads gamepadconnected\n"
+      : `// módulo de prueba ${path}\nexport {};\n`;
+  }
   return sources;
 }
 
@@ -897,7 +903,7 @@ export function runTests(engine = null, game = null) {
       loaded.refreshWangPanel = () => {};
       loaded._sdfSectionHtml = () => '';
       loaded._bindSdfSection = () => {};
-      const applyFake = {
+      const applyFake = Object.assign(Object.create(Studio.prototype), {
         projectName: '', projectId: 'p1', _q: () => null, editor: loaded,
         game: {
           mode: 'colony', data: { items: {}, recipes: {}, buildings: {}, enemies: {} },
@@ -909,7 +915,7 @@ export function runTests(engine = null, game = null) {
         aiBridge: { applyState() {} }, engineCode: { setCode() {} }, ui: loaded.ui,
         _defaultPixel: null, _defaultGraph: null, log() {}, onToast() {}, onLive() {}, onApplied() {},
         diagnostics: null, showRight() {}, library: { get: () => null }, rightTab: 'versiones',
-      };
+      });
       Studio.prototype.applyProject.call(applyFake, built, { silent: true });
       const reloaded = JSON.parse(loaded.uiLayoutText);
       const reloadedButton = ui.nodeAtPath(reloaded, '0.3.0');
@@ -1074,6 +1080,49 @@ export function runTests(engine = null, game = null) {
     if (saved.imageDataURL !== rec.imageDataURL || saved.frameNames[9] !== chosen) return 'se perdió la hoja al guardar';
     const restored = importAtlasSheet(saved.kind, saved.jsonText, png, e, ed.game);
     if (restored.updated !== 16 || e.atlas.frameId(chosen) !== expected || uploads !== 2) return 'la reimportación duplicó frames';
+    return true;
+  });
+
+  test('atlas multipágina: las vistas previas de hojas recortan cada frame de su página', () => {
+    if (typeof document === 'undefined') return true;
+    const atlas = createAtlas();
+    const makeSheet = (prefix, color) => {
+      const img = document.createElement('canvas');
+      img.width = img.height = 400;
+      const g = img.getContext('2d');
+      g.fillStyle = color;
+      g.fillRect(0, 0, 400, 400);
+      const specs = [];
+      for (let i = 0; i < 6; i++) specs.push({ name: `${prefix}_${i}`, x: 0, y: 0, w: 400, h: 400 });
+      atlas.registerExternalFrames(img, specs);
+      return specs;
+    };
+    const specsA = makeSheet('pv_a', '#ff0000');
+    const specsB = makeSheet('pv_b', '#00ff00');
+    const frameA = atlas.frames.pv_a_5;
+    const frameB = atlas.frames.pv_b_5;
+    if (!frameA || !frameB || frameA.page === frameB.page || frameB.page < 1) return 'las hojas de prueba no se repartieron entre páginas';
+    const root = document.createElement('div');
+    renderSpriteCells(root, (frame) => atlas.frameCanvas(frame), [frameA, frameB], 2, () => {});
+    const cells = root.querySelectorAll('canvas');
+    if (cells.length !== 2) return 'la vista previa no dibujó los dos frames';
+    const pa = cells[0].getContext('2d').getImageData(2, 2, 1, 1).data;
+    const pb = cells[1].getContext('2d').getImageData(2, 2, 1, 1).data;
+    if (pa[0] < 200 || pa[1] > 60) return 'el frame rojo no se recortó de su página';
+    if (pb[1] < 200 || pb[0] > 60) return 'el frame verde se recortó de la página equivocada';
+    // La galería pixel dibuja las hojas con la página de cada frame.
+    const gallery = new PixelGallery();
+    gallery.gridAtlas = atlas;
+    gallery.gridSheets = [{ grid: { prefix: 'pv_b', columns: 6 }, frameNames: specsB.map((s) => s.name) }];
+    gallery.dom = { root: document.createElement('div') };
+    const sheetsRoot = document.createElement('div');
+    sheetsRoot.id = 'pxSheets';
+    gallery.dom.root.appendChild(sheetsRoot);
+    gallery._renderGridSheets();
+    const sheetCells = sheetsRoot.querySelectorAll('canvas');
+    if (sheetCells.length !== 6) return 'la galería no dibujó los frames de la hoja';
+    const last = sheetCells[5].getContext('2d').getImageData(2, 2, 1, 1).data;
+    if (last[1] < 200 || last[0] > 60) return 'la galería dibujó el frame desde otra página del atlas';
     return true;
   });
 
@@ -3656,7 +3705,7 @@ export function runTests(engine = null, game = null) {
     const d2 = localDelta(0, 10, null, true);
     if (Math.abs(d1.x) > 1e-9 || Math.abs(d1.y + 10) > 1e-9) return `el arrastre girado no gira el eje X: ${d1.x}, ${d1.y}`;
     if (Math.abs(d2.x - 10) > 1e-9 || Math.abs(d2.y) > 1e-9) return `el arrastre girado no gira el eje Y: ${d2.x}, ${d2.y}`;
-    const dn = localDelta(10, 0);
+    const dn = localDelta(10, 0, null, false);
     if (dn.x !== 10 || dn.y !== 0) return 'sin giro el arrastre cambió de ejes';
     // El mismo punto de pantalla cae en su sitio local dentro del elemento.
     const off = localOffset(el, 50, 80, true);
@@ -4443,7 +4492,7 @@ export function runTests(engine = null, game = null) {
     const calls = [];
     let prevCustom = null;
     try { prevCustom = localStorage.getItem('probon.mod.custom'); } catch (err) { prevCustom = null; }
-    const fake = {
+    const fake = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Viejo',
       _q: () => null,
       editor: {
@@ -4485,7 +4534,7 @@ export function runTests(engine = null, game = null) {
       onApplied: () => {},
       diagnostics: null,
       showRight: () => {},
-    };
+    });
     try {
       const project = Studio.prototype.newProjectContent.call({}, 'Mi juego');
       if (!project || project.name !== 'Mi juego') return 'el proyecto nuevo no tiene nombre';
@@ -4577,7 +4626,7 @@ export function runTests(engine = null, game = null) {
       controlledId: 'hero',
     };
     const calls = [];
-    const fakeBlank = {
+    const fakeBlank = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Vacío',
       projectId: 'p',
       library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
@@ -4606,7 +4655,7 @@ export function runTests(engine = null, game = null) {
       ui: null,
       diagnostics: null,
       log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
-    };
+    });
     Studio.prototype.applyProject.call(fakeBlank, {
       name: 'Vacío', mode: PROJECT_MODE_BLANK, data: fakeBlank.game.data,
       uiLayout: '', graph: null, pixel: null, atlasImports: ['x'],
@@ -4742,6 +4791,46 @@ export function runTests(engine = null, game = null) {
       onToast: (m) => added.push(`toast:${m}`),
     };
     if (!Editor.prototype._spawnImportedSprite.call(edSpawn, 'hero') || !added.includes('hero') || !added.includes('refresh')) return 'el sprite importado no se coloca en la escena 2D vacía';
+    return true;
+  });
+
+  test('juego 2D vacío: cambiar de escena libera las entidades antes de crear las nuevas', () => {
+    const ecs = new ECS(12);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    const frames = { missing: { id: 1 } };
+    const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : frames.missing.id) };
+    const engine = {
+      world: new World(1), ecs, atlas, paused: false, simTime: 0,
+      camera: { x: 0, y: 0, zoom: 1.5 },
+      stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+      input: { vec: { x: 0, y: 0 }, blockGameInput: false, moveVector() { return this.vec; }, isDown() { return false; } },
+      renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+      addSystem() { return this; },
+      spawnSprite(opts = {}) {
+        return ecs.create({
+          transform: { x: Math.round((opts.x ?? 0) * FP), y: Math.round((opts.y ?? 0) * FP) },
+          sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+        });
+      },
+    };
+    const makeScene = (id, count) => ({
+      id, name: id, background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 },
+      controlledId: `${id}_0`,
+      objects: Array.from({ length: count }, (_, i) => ({ id: `${id}_${i}`, name: `Obj ${i}`, frame: 'missing', x: i, y: 0 })),
+    });
+    const scenes = [makeScene('a', 8), makeScene('b', 8)];
+    const game = new BlankGame({ saveKey: 'probon.test.blank.ecs.reuse' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    game.setup(engine);
+    game.applyScene({ scenes, initialSceneId: 'a', activeSceneId: 'a' });
+    if (game._entities.size !== 8) return 'no se crearon las entidades de la primera escena';
+    // La capacidad del ECS (12) es menor que 8 + 8: si las viejas no se
+    // liberan antes de crear las nuevas, no caben.
+    game.applyScene({ scenes, initialSceneId: 'a', activeSceneId: 'b' });
+    if (game._entities.size !== 8) return 'cambiar de escena dejó entidades de la escena anterior';
+    if (![...game._entities.values()].every((id) => ecs.alive[id])) return 'quedaron entidades muertas en el mapa';
+    if ([...game._entities.keys()].some((id) => !id.startsWith('b_'))) return 'las entidades vivas no son las de la escena nueva';
     return true;
   });
 
@@ -5769,6 +5858,18 @@ export function runTests(engine = null, game = null) {
     if (mods.runREPL('player.level;') !== 2 || mods.runREPL('player.exp;') !== 150) return 'el REPL no expone nivel y experiencia';
     if (mods.runREPL('world.getTile(0, 0);') !== 3) return 'el REPL no expone world';
     if (mods.runREPL('game.playerEnergy;') !== 80) return 'el REPL no expone game';
+    // El mundo se crea después del runtime (engine.setGame): el REPL debe leer
+    // el mundo actual y no el null que había al construir el host.
+    const lateGame = {
+      playerId: 0, playerEnergy: 10, playerHunger: 50, playerLevel: 1, playerExp: 0,
+      world: null, data: { items: {}, recipes: {} },
+      defineModItem: () => true, defineModRecipe: () => true, defineModQuest: () => true,
+    };
+    const lateMods = new ModManager(lateGame);
+    if (lateMods.runREPL('world;') !== null) return 'el REPL no debe inventar un mundo antes de existir';
+    lateGame.world = { getTile: () => 7 };
+    if (lateMods.runREPL('world.getTile(1, 2);') !== 7) return 'el REPL se quedó con world null del arranque';
+    if (!lateMods.getCompletions('wor').includes('world')) return 'las sugerencias del REPL no incluyen los globales vivos';
     return true;
   });
 
@@ -6383,7 +6484,10 @@ export function runTests(engine = null, game = null) {
   });
 
   test('estadísticas de sesión: la telemetría del juego se mapea y se reinicia', () => {
-    const fake = { telemetry: { sessionStart: 0, playSeconds: 42.5, counters: { harvested: 7, crafted: 3, placed: 1, kills: 4, deaths: 0, chunksLoaded: 2, daysSurvived: 2 } } };
+    const fake = {
+      telemetry: { sessionStart: 0, playSeconds: 42.5, counters: { harvested: 7, crafted: 3, placed: 1, kills: 4, deaths: 0, chunksLoaded: 2, daysSurvived: 2 } },
+      getTelemetry() { return { ...this.telemetry, counters: { ...this.telemetry.counters } }; },
+    };
     const mapped = sessionStatsFromGame({ getTelemetry: () => SampleGame.prototype.getTelemetry.call(fake) });
     if (mapped.daysSurvived !== 2 || mapped.enemiesDefeated !== 4 || mapped.itemsCrafted !== 3
       || mapped.resourcesCollected !== 7 || mapped.timePlayed !== 42.5) return 'la telemetría no se convirtió a estadísticas';
@@ -6705,6 +6809,7 @@ export function runTests(engine = null, game = null) {
       game, engine, editor: { getImportedFrameNames: () => ['hero', 'foe', 'gate'] },
       audio: { ui() {} },
       shaderGraph: { mount() {}, close() {}, isOpen: () => false },
+      dialogueEditor: { mount() {}, close() {}, isOpen: () => false },
       graph: { mount() {}, updateLive() {}, nodes: new Map(), edges: [], selectedNode: () => null },
       diagnostics: { count: () => 0 },
       onToast: (m) => toasts.push(m),
@@ -7214,7 +7319,7 @@ export function runTests(engine = null, game = null) {
     game.world = { autotileRules: {}, wangRules: {} };
     const applied2 = [];
     game.engine = { input: { setActionBindings(b) { applied2.push(b); return b; } } };
-    const fakeStudio = {
+    const fakeStudio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Acciones', projectId: 'p', rightTab: 'escena',
       library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
       _q: () => null,
@@ -7228,7 +7333,7 @@ export function runTests(engine = null, game = null) {
       engine: { seed: 1337 },
       history: { seed() {} },
       log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
-    };
+    });
     game.setActionBindings({ left: { keys: ['KeyQ'] }, jump: { keys: ['KeyJ'], buttons: [2], touch: 'button' } });
     const built = Studio.prototype.buildProject.call(fakeStudio);
     if (!built.actions || built.actions.left.keys.join(',') !== 'KeyQ' || built.actions.jump.buttons.join(',') !== '2' || built.actions.jump.touch !== 'button') return 'el proyecto .probon no guarda las acciones';
@@ -7525,7 +7630,7 @@ export function runTests(engine = null, game = null) {
       prefabs: [], initialSceneId: 'scene_1', activeSceneId: 'scene_1',
     });
     if (!game.saveSceneBranchAsPrefab('obj', 'Héroe prefab')) return 'no se pudo preparar el prefab con referencias';
-    const fakeStudio = {
+    const fakeStudio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Recursos', projectId: 'p', rightTab: 'resources',
       library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
       _q: () => null, game,
@@ -7544,7 +7649,7 @@ export function runTests(engine = null, game = null) {
       aiBridge: { getState: () => null, applyState() {} },
       history: { seed() {} },
       log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
-    };
+    });
     const built = Studio.prototype.buildProject.call(fakeStudio);
     if (!built.resources || built.resources.items.length !== 5 || built.resources.folders.length !== 1) return 'el proyecto no empaqueta todos los recursos y carpetas';
     for (const item of [image, sound, font, script]) {
@@ -7568,7 +7673,7 @@ export function runTests(engine = null, game = null) {
     let atlasApplied = [];
     let engineCode2 = '';
     const registeredFonts = [];
-    const fakeStudio2 = {
+    const fakeStudio2 = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Recursos', projectId: 'p', rightTab: 'resources',
       library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
       _q: () => null, game: game2,
@@ -7593,7 +7698,7 @@ export function runTests(engine = null, game = null) {
       aiBridge: { getState: () => null, applyState() {} },
       history: { seed() {} },
       log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
-    };
+    });
     Studio.prototype.applyProject.call(fakeStudio2, loaded, { silent: true });
     const reopened = fakeStudio2.resourceLibrary;
     if (!reopened || reopened.items.length !== 5 || reopened.folders.length !== 1) return 'reabrir el proyecto no restauró recursos y carpetas';
@@ -8301,6 +8406,8 @@ export function runTests(engine = null, game = null) {
     const config = JSON.parse(pkg.get('./desktop/desktop.config.json').text);
     if (config.appName !== 'Isla de Prueba' || config.appId !== 'com.ejemplo.isla' || config.version !== '2.0.1') return 'desktop.config.json no conserva la configuración';
     if (config.windowWidth !== 1366 || config.windowHeight !== 768 || config.dataFolder !== 'isla-de-prueba') return 'desktop.config.json no conserva ventana o carpeta de datos';
+    const renamed = buildGameDesktopProject(webGame, { appName: 'Otro Nombre', appId: 'com.ejemplo.otro' });
+    if (!renamed.ok || renamed.config.dataFolder !== 'otro-nombre' || renamed.filename !== 'otro-nombre-desktop.zip') return `cambiar el nombre no derivó la carpeta de datos: ${renamed.config.dataFolder}`;
     for (const id of ['windows', 'macos', 'linux']) {
       const profile = JSON.parse(pkg.get(`./desktop/profiles/${id}.json`).text);
       if (profile.profile !== id) return `el perfil ${id} no se identifica`;
@@ -9709,7 +9816,7 @@ export function runTests(engine = null, game = null) {
       const uiGame = new BlankGame({ saveKey: 'probon.test.parallax.ui' });
       uiGame.saveManager = { load: () => null, save: () => true, lastError: null };
       uiGame.setup(uiEngine);
-      const studioFake = {
+      const studioFake = Object.assign(Object.create(Studio.prototype), {
         game: uiGame,
         engine: uiEngine,
         editor: { getImportedFrameNames: () => ['sky', 'hero'] },
@@ -9717,7 +9824,7 @@ export function runTests(engine = null, game = null) {
         blankSelectedObject: '', blankFrameChoice: '', blankEditingPrefab: '', blankSelectedPrefabPart: '', blankPrefabNameDraft: '',
         audio: null,
         onToast() {}, onLive() {}, _recordHistory() {}, refreshBlankScene() {}, openClassic() {},
-      };
+      });
       studioFake.isBlankProject = () => true;
       const body = document.createElement('div');
       document.body.appendChild(body);
@@ -9947,7 +10054,7 @@ export function runTests(engine = null, game = null) {
     }));
     projectGame.setCoopEnabled(true, { ensurePlayer: false });
     projectGame.updatePlayer2Binding('left', { keys: ['KeyU'] });
-    const projStudio = {
+    const projStudio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Coop', projectId: 'p',
       library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
       _q: () => null, editor: null, mods: null, ui: null, diagnostics: null,
@@ -9960,14 +10067,14 @@ export function runTests(engine = null, game = null) {
       engine: { seed: 1337 },
       history: { seed() {} },
       log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
-    };
+    });
     const builtProject = Studio.prototype.buildProject.call(projStudio);
     if (builtProject.coop !== true || !builtProject.actions2 || builtProject.actions2.left.keys.join(',') !== 'KeyU') return 'el proyecto .probon no guarda el cooperativo ni las acciones del jugador 2';
     if (builtProject.blankScene.scenes[0].controlled2Id !== 'b') return 'el proyecto .probon no guarda el objeto del jugador 2';
     const applyGame = new BlankGame({ saveKey: 'probon.test.coop.apply' });
     applyGame.world = { autotileRules: {}, wangRules: {} };
     applyGame.engine = { input: { setActionBindings() {}, setActionBindings2() {}, setCoop() {} } };
-    const applyStudio = { ...projStudio, game: applyGame };
+    const applyStudio = Object.assign(Object.create(Studio.prototype), projStudio, { game: applyGame });
     const storedProject = { ...blankProject, name: 'Coop', actions: builtProject.actions, actions2: builtProject.actions2, coop: true, blankScene: builtProject.blankScene };
     Studio.prototype.applyProject.call(applyStudio, storedProject, { silent: true });
     if (!applyGame.isCoopEnabled() || applyGame.getPlayer2Bindings().left.keys.join(',') !== 'KeyU') return 'aplicar el proyecto no restauró el cooperativo ni las acciones del jugador 2';
@@ -9982,14 +10089,14 @@ export function runTests(engine = null, game = null) {
       uiEngine.engine.input.captureKey = (cb) => { captured = cb; };
       uiGame.setup(uiEngine.engine);
       uiGame.addSceneSprite('hero', { x: 1, y: 1, name: 'Héroe' });
-      const studioFake = {
+      const studioFake = Object.assign(Object.create(Studio.prototype), {
         game: uiGame, engine: uiEngine.engine,
         editor: { getImportedFrameNames: () => ['hero', 'foe', 'gate'] },
         resourceLibrary: new ResourceLibrary(),
         blankSelectedObject: '', blankFrameChoice: '', blankEditingPrefab: '', blankSelectedPrefabPart: '', blankPrefabNameDraft: '',
         audio: null,
         onToast() {}, onLive() {}, _recordHistory() {}, refreshBlankScene() {}, openClassic() {},
-      };
+      });
       studioFake.isBlankProject = () => true;
       const body = document.createElement('div');
       document.body.appendChild(body);
@@ -10372,7 +10479,7 @@ export function runTests(engine = null, game = null) {
       initialSceneId: 'scene_1', activeSceneId: 'scene_1',
     }));
     projGame.setDialogues(base);
-    const projStudio = {
+    const projStudio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Diálogos', projectId: 'p',
       library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
       _q: () => null, editor: null, mods: null, ui: null, diagnostics: null,
@@ -10385,14 +10492,14 @@ export function runTests(engine = null, game = null) {
       engine: { seed: 1337 },
       history: { seed() {} },
       log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
-    };
+    });
     const builtProject = Studio.prototype.buildProject.call(projStudio);
     if (!builtProject.dialogues || builtProject.dialogues.dialogues.length !== 1) return 'el proyecto .probon no guarda los diálogos';
     if (builtProject.dialogues.dialogues[0].nodes.some((n) => n.kind === 'condition') !== true) return 'el proyecto .probon perdió los nodos de condición del diálogo';
     const applyGame = new BlankGame({ saveKey: 'probon.test.dialogues.apply' });
     applyGame.world = { autotileRules: {}, wangRules: {} };
     applyGame.engine = { input: { setActionBindings() {}, setActionBindings2() {}, setCoop() {} } };
-    const applyStudio = { ...projStudio, game: applyGame, dialogueEditor: null };
+    const applyStudio = Object.assign(Object.create(Studio.prototype), projStudio, { game: applyGame, dialogueEditor: null });
     const storedProject = {
       ...blankProject, name: 'Diálogos',
       dialogues: builtProject.dialogues,

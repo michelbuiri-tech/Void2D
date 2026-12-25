@@ -102,6 +102,76 @@ function allowRate(client, key) {
   return true;
 }
 
+// Contraseña de sala: cada fallo cuenta por sala y dirección. Tras 5 fallos en
+// un minuto se bloquea la sala para esa dirección 15 s, el doble en cada
+// bloqueo nuevo hasta 5 minutos; acertar reinicia el contador.
+const ROOM_PASSWORD_MAX_FAILS = 5;
+const ROOM_PASSWORD_WINDOW_MS = 60 * 1000;
+const ROOM_PASSWORD_LOCK_BASE_MS = 15 * 1000;
+const ROOM_PASSWORD_LOCK_MAX_MS = 5 * 60 * 1000;
+
+function passwordAttemptKey(client) {
+  return String(client?.address || 'local');
+}
+
+function prunePasswordAttempts(room, now) {
+  const map = room.passwordAttempts;
+  for (const [key, entry] of map) {
+    if (!entry) { map.delete(key); continue; }
+    if (entry.lockedUntil > now) continue;
+    if (now - entry.windowStart > ROOM_PASSWORD_WINDOW_MS) map.delete(key);
+  }
+  if (map.size > 512) {
+    const oldest = [...map.entries()].sort((a, b) => (a[1].lastAt || 0) - (b[1].lastAt || 0));
+    for (let i = 0; i < oldest.length - 512; i++) map.delete(oldest[i][0]);
+  }
+}
+
+function passwordAttemptState(room, client) {
+  if (!room.passwordAttempts) room.passwordAttempts = new Map();
+  const key = passwordAttemptKey(client);
+  const now = Date.now();
+  let entry = room.passwordAttempts.get(key);
+  if (!entry) {
+    entry = { fails: 0, windowStart: now, lockedUntil: 0, locks: 0, lastAt: now };
+    room.passwordAttempts.set(key, entry);
+    if (room.passwordAttempts.size > 512) prunePasswordAttempts(room, now);
+  }
+  if (entry.lockedUntil && now >= entry.lockedUntil) {
+    entry.lockedUntil = 0;
+    entry.fails = 0;
+    entry.windowStart = now;
+  }
+  if (!entry.lockedUntil && entry.fails && now - entry.windowStart > ROOM_PASSWORD_WINDOW_MS) {
+    entry.fails = 0;
+    entry.windowStart = now;
+  }
+  return entry;
+}
+
+function passwordLockRemainingMs(room, client) {
+  const entry = room.passwordAttempts?.get(passwordAttemptKey(client));
+  if (!entry || !entry.lockedUntil) return 0;
+  return Math.max(0, entry.lockedUntil - Date.now());
+}
+
+function recordPasswordFailure(room, client) {
+  const entry = passwordAttemptState(room, client);
+  const now = Date.now();
+  entry.fails += 1;
+  entry.lastAt = now;
+  if (entry.fails >= ROOM_PASSWORD_MAX_FAILS) {
+    entry.locks = Math.min((entry.locks || 0) + 1, 8);
+    const wait = Math.min(ROOM_PASSWORD_LOCK_MAX_MS, ROOM_PASSWORD_LOCK_BASE_MS * (2 ** (entry.locks - 1)));
+    entry.lockedUntil = now + wait;
+  }
+  return entry;
+}
+
+function clearPasswordFailures(room, client) {
+  if (room.passwordAttempts) room.passwordAttempts.delete(passwordAttemptKey(client));
+}
+
 // Guardado en disco del mundo de cada sala: se identifica por el nombre y la
 // contraseña (su hash), se autoguarda cada minuto y al cerrarse la sala, y al
 // recrear una sala con el mismo nombre y la misma contraseña se restaura su
@@ -272,6 +342,7 @@ function createRoomState(name, maxPlayers, password) {
     ownerId: 0,
     bannedNames: new Map(),
     bannedSessions: new Map(),
+    passwordAttempts: new Map(),
     seed: SEED,
     start: { x: START.x, y: START.y },
     tick: 0,
@@ -695,9 +766,21 @@ function handleMessage(client, text) {
       return;
     }
     const password = cleanRoomPassword(msg.password);
-    if (room.passwordHash && !verifyPassword(password, room.passwordHash)) {
-      sendRoomError(client, 'room-password', `Contraseña incorrecta para la sala «${room.name}».`);
-      return;
+    if (room.passwordHash) {
+      const waitMs = passwordLockRemainingMs(room, client);
+      if (waitMs > 0) {
+        const seconds = Math.ceil(waitMs / 1000);
+        sendRoomError(client, 'room-password', `Demasiados intentos fallidos. Espera ${seconds} s antes de volver a probar la contraseña de la sala «${room.name}».`);
+        return;
+      }
+      if (!verifyPassword(password, room.passwordHash)) {
+        const attempt = recordPasswordFailure(room, client);
+        const waitLeft = attempt.lockedUntil ? Math.ceil((attempt.lockedUntil - Date.now()) / 1000) : 0;
+        const extra = waitLeft > 0 ? ` Demasiados intentos: espera ${waitLeft} s.` : '';
+        sendRoomError(client, 'room-password', `Contraseña incorrecta para la sala «${room.name}».${extra}`);
+        return;
+      }
+      clearPasswordFailures(room, client);
     }
     // El nombre o la sesión bloqueados no vuelven a entrar en esta sala.
     if (isPlayerBanned(room.bannedNames, room.bannedSessions, msg.name, msg.session)) {
@@ -735,6 +818,11 @@ function handleMessage(client, text) {
     if (msg.v !== undefined && msg.v !== PROTOCOL && !p.warned) {
       p.warned = true;
       sendJson(client, { t: 'error', v: PROTOCOL, message: `Protocolo del cliente ${msg.v}; servidor ${PROTOCOL}.` });
+    }
+    // La física del mapa es compartida: solo su creador puede cambiarla.
+    if (room.ownerId !== p.id) {
+      sendJson(client, { t: 'error', v: PROTOCOL, message: 'Solo el creador de la sala puede cambiar la física del mapa.' });
+      return;
     }
     if (!allowRate(client, 'physics')) return;
     applyPhysics(room, msg.definitions, { broadcast: true, except: client });
@@ -1003,7 +1091,26 @@ function cleanMessages(list) {
   return out;
 }
 
+// El puente /api/ai solo atiende al mismo origen que sirve la app (o a
+// clientes sin Origin, como scripts): una web ajena no puede gastar la clave.
+function apiOriginAllowed(req) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site === 'cross-site') return false;
+  const origin = req.headers.origin;
+  if (!origin) return true;
+  try {
+    const host = String(req.headers.host || '').toLowerCase();
+    return !!host && new URL(origin).host.toLowerCase() === host;
+  } catch (err) {
+    return false;
+  }
+}
+
 async function handleAiApi(req, res, pathname, url) {
+  if (!apiOriginAllowed(req)) {
+    sendApi(res, 403, { ok: false, error: 'Origen no permitido para /api/ai.' });
+    return;
+  }
   if (req.method === 'GET') {
     const providers = {};
     for (const id of Object.keys(AI_PREFIXES)) providers[id] = aiStatus(id);
@@ -1025,10 +1132,10 @@ async function handleAiApi(req, res, pathname, url) {
     return;
   }
   const cfg = aiEnv(provider);
-  // La dirección del modelo solo sale de la configuración del servidor: el
-  // cuerpo de la petición no puede mandar la clave a otra URL.
+  // La dirección y el modelo solo salen de la configuración del servidor: el
+  // cuerpo de la petición no puede mandar la clave a otra URL ni cambiar el modelo.
   const endpoint = String(cfg.url || '').trim();
-  const model = String(body?.model || cfg.model || '').trim();
+  const model = String(cfg.model || '').trim();
   const messages = cleanMessages(body?.messages);
   if (!endpoint || !model) {
     const prefix = AI_PREFIXES[provider];
@@ -1298,7 +1405,7 @@ server.on('upgrade', (req, socket) => {
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
   socket.setNoDelay(true);
-  const client = { socket, buffer: Buffer.alloc(0), player: null, id: 0, room: null, session: '' };
+  const client = { socket, buffer: Buffer.alloc(0), player: null, id: 0, room: null, session: '', address: socket.remoteAddress || '' };
   clients.add(client);
   socket.on('data', (chunk) => {
     try { parseFrames(client, chunk); } catch (err) { console.error('[probon] frame:', err.message); socket.destroy(); }

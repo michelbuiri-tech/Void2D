@@ -957,7 +957,7 @@ input[type="range"] { min-height: 32px; }
   .chooser-row { padding: 7px 9px; }
   .chooser-foot .hub-mini { min-height: 42px; }
   .editor-tabs, .editor-drawer.peek .editor-tabs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .editor-tabs button, .editor-drawer.peek .editor-tabs button { min-height: 44px; font-size: 9.5px; letter-spacing: 0; padding: 3px 2px; }
+  .editor-tabs button, .editor-drawer.peek .editor-tabs button { min-height: 44px; font-size: 11px; letter-spacing: 0; padding: 3px 2px; }
   .editor-tabs button .tab-ico .ico-svg { width: 16px; height: 16px; }
   .top-actions .btn { min-height: 44px; min-width: 44px; padding: 7px; }
 }
@@ -1100,7 +1100,7 @@ input[type="range"] { min-height: 32px; }
 #app.force-landscape .editor-tabs,
 #app.force-landscape .editor-drawer.peek .editor-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 5px 7px; overflow: visible; }
 #app.force-landscape .editor-tabs button,
-#app.force-landscape .editor-drawer.peek .editor-tabs button { min-height: 42px; font-size: 9.5px; letter-spacing: 0; padding: 3px 2px; border-radius: 10px; }
+#app.force-landscape .editor-drawer.peek .editor-tabs button { min-height: 42px; font-size: 11px; letter-spacing: 0; padding: 3px 2px; border-radius: 10px; }
 #app.force-landscape .editor-tabs button .tab-ico .ico-svg,
 #app.force-landscape .editor-drawer.peek .editor-tabs button .tab-ico .ico-svg { width: 16px; height: 16px; }
 #app.force-landscape .editor-body,

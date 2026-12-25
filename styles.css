@@ -316,7 +316,7 @@ input[type="checkbox"] { accent-color: var(--forest); }
 .studio-rule-issues li.current { color: #ffb4b4; font-weight: 600; }
 
 .studio-right-tabs { display: flex; flex-wrap: wrap; gap: 3px; padding: 6px 7px; border-bottom: 1px solid var(--border); overflow: visible; flex: 0 0 auto; }
-.studio-right-tabs button { border: 1px solid transparent; background: transparent; color: var(--muted); padding: 6px 8px; border-radius: 7px; font-size: 9.5px; white-space: nowrap; }
+.studio-right-tabs button { border: 1px solid transparent; background: transparent; color: var(--muted); padding: 6px 8px; border-radius: 7px; font-size: 11px; white-space: nowrap; }
 .studio-right-tabs button:hover { color: var(--ink); }
 .studio-right-tabs button.active { color: var(--ink); background: rgba(55, 138, 106, 0.28); border-color: rgba(125, 214, 177, 0.32); }
 .studio-right-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; overscroll-behavior: contain; }

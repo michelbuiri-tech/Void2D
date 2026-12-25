@@ -689,9 +689,17 @@ export class BlankGame {
     const sceneState = this._sceneState();
     const activeScene = this._activeScene(sceneState);
     const rawObjects = new Map((Array.isArray(activeScene?.objects) ? activeScene.objects : []).map((obj) => [obj.id, obj]));
-    const live = new Set();
-    for (const rec of sceneState.sprites) {
-      live.add(rec.id);
+    const sprites = Array.isArray(sceneState.sprites) ? sceneState.sprites : [];
+    const live = new Set(sprites.map((rec) => rec.id));
+    // Libera primero las entidades que ya no están en la escena activa: al
+    // cambiar de escena el ECS reutiliza sus huecos para las nuevas.
+    for (const [id, ent] of [...this._entities]) {
+      if (live.has(id)) continue;
+      if (ecs.alive[ent]) ecs.destroy(ent);
+      this._entities.delete(id);
+      this._entityBySprite.delete(ent);
+    }
+    for (const rec of sprites) {
       let ent = this._entities.get(rec.id);
       if (ent && !ecs.alive[ent]) {
         this._entities.delete(rec.id);
@@ -727,12 +735,6 @@ export class BlankGame {
           if (!ecs.has(ent, name)) ecs.add(ent, name, values);
         }
       }
-    }
-    for (const [id, ent] of [...this._entities]) {
-      if (live.has(id)) continue;
-      if (ecs.alive[ent]) ecs.destroy(ent);
-      this._entities.delete(id);
-      this._entityBySprite.delete(ent);
     }
     const ctrl = this.controlledSprite();
     this.playerId = ctrl ? (this._entities.get(ctrl.id) || 0) : 0;

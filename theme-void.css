@@ -360,7 +360,7 @@ html, body { background: #000; font: 14px/1.4 var(--pb-font); color: var(--pb-in
 }
 #app .editor-drawer .editor-tabs button {
   flex-direction: column; gap: 1px; min-height: 30px; padding: 2px 1px; border: 1px solid #292929; border-radius: 5px;
-  background: #111; color: #b8b8b8; font-size: 7.5px; line-height: 1.05; letter-spacing: 0; font-weight: 650;
+  background: #111; color: #b8b8b8; font-size: 10px; line-height: 1.05; letter-spacing: 0; font-weight: 650;
   box-shadow: none; white-space: nowrap; overflow: hidden;
 }
 #app .editor-drawer .editor-tabs button .tab-ico { font-size: 12px; }
@@ -593,7 +593,7 @@ html, body { background: #000; font: 14px/1.4 var(--pb-font); color: var(--pb-in
 #app #studio #studioTools { padding: 3px max(5px,var(--safe-right)) 3px max(5px,var(--safe-left)); }
 #app #studio #studioTools button { min-width: 0; min-height: 30px; font-size: 10.5px; }
 #app #studio #studioTools svg { width: 15px; height: 15px; }
-#app #studio #studioRightTabs button { font-size: 10px; padding: 2px; min-height: 26px; }
+#app #studio #studioRightTabs button { font-size: 11.5px; padding: 2px; min-height: 28px; }
 #app #studio .studio-right-body, #app #studio .studio-ai-msg { font-size: 12px; }
 #app #studio .studio-right-body .btn, #app #studio .studio-graph-tools .btn { font-size: 10.5px; min-height: 28px; }
 #app #studio .studio-insp-section { padding: 7px; }
@@ -627,7 +627,7 @@ html, body { background: #000; font: 14px/1.4 var(--pb-font); color: var(--pb-in
 #app #editorDrawer .editor-head { padding: 4px; flex-wrap: nowrap; }
 #app #editorDrawer .editor-head-actions button.btn { min-height: 30px; min-width: 30px; padding: 3px 6px; font-size: 10px; }
 #app #editorDrawer #editorTabs { display: grid; grid-template-columns: repeat(12,minmax(0,1fr)); gap: 3px; padding: 4px; }
-#app #editorDrawer #editorTabs button { min-height: 34px; min-width: 0; padding: 2px 0; font-size: 10px; flex-direction: column; }
+#app #editorDrawer #editorTabs button { min-height: 34px; min-width: 0; padding: 2px 0; font-size: 11.5px; flex-direction: column; }
 #app #editorDrawer #editorTabs .ico-svg { width: 15px; height: 15px; }
 #app #editorDrawer .editor-body, #app #editorDrawer .editor-body p { font-size: 12px; }
 #app #editorDrawer .editor-body .btn { font-size: 10.5px; min-height: 28px; }
@@ -637,7 +637,7 @@ html, body { background: #000; font: 14px/1.4 var(--pb-font); color: var(--pb-in
   #app #editorDrawer .editor-head-actions button:not(#editorClose) .btn-label { display: none; }
 }
 @container drawer (max-width: 385px) {
-  #app #editorDrawer #editorTabs button { font-size: 9px; min-height: 32px; letter-spacing: -.02em; }
+  #app #editorDrawer #editorTabs button { font-size: 10.5px; min-height: 32px; letter-spacing: -.02em; }
 }
 @container drawer (max-width: 310px) {
   #app #editorDrawer #editorTabs button { min-height: 29px; }
@@ -651,7 +651,7 @@ html, body { background: #000; font: 14px/1.4 var(--pb-font); color: var(--pb-in
 @container workspace (max-width: 1040px) {
   #app #studio .studio-top-actions .compact .lbl { display: none; }
   #app #studio .studio-brand, #app #studio .studio-project { display: flex; }
-  #app #studio #studioTools button { flex-direction: column; gap: 2px; font-size: 9.5px; min-height: 34px; }
+  #app #studio #studioTools button { flex-direction: column; gap: 2px; font-size: 10.5px; min-height: 34px; }
   #app #studio .studio-bottom { height: 42px; flex-basis: 42px; }
   #app #studio .studio-bottom-head strong { display: none; }
   #app #studio .studio-body { grid-template-columns: minmax(0,1fr) clamp(280px,38%,350px); grid-template-areas: 'game tabs' 'game panel'; }
@@ -659,13 +659,13 @@ html, body { background: #000; font: 14px/1.4 var(--pb-font); color: var(--pb-in
   #app #studio .studio-body.show-graph .studio-left { display: flex; }
   #app #studio .studio-body.show-graph #studioRightBody { display: none; }
   #app #studio #studioRightTabs { grid-template-columns: repeat(5,minmax(0,1fr)); }
-  #app #studio #studioRightTabs button { white-space: normal; line-height: 1.1; font-size: 9px; letter-spacing: -.025em; padding: 0; }
+  #app #studio #studioRightTabs button { white-space: normal; line-height: 1.1; font-size: 10.5px; letter-spacing: -.025em; padding: 0; }
   #app #studio #studioRightTabs [data-mobile-graph] { display: block; }
 }
 @container workspace (max-width: 790px) {
   #app #studio .studio-project { display: none; }
   #app #studio .studio-top-actions .btn .lbl { display: none; }
-  #app #studio #studioTools button { font-size: 9px; }
+  #app #studio #studioTools button { font-size: 10.5px; }
   #app #studio #studioTestBar .btn span { display: none; }
   #app #studio .studio-bottom-head { display: none; }
   #app #studio .studio-bottom { grid-template-columns: auto minmax(0,1fr); }

@@ -114,8 +114,14 @@ export function normalizeDesktopConfig(raw = {}, defaults = {}) {
   if (!widthOk) errors.push('El ancho de la ventana debe ser un entero entre 320 y 7680 píxeles.');
   if (!heightOk) errors.push('El alto de la ventana debe ser un entero entre 240 y 4320 píxeles.');
 
-  const dataFolderRaw = cleanText(read('dataFolder'), 60).toLowerCase();
-  const dataFolder = /^[a-z0-9][a-z0-9-]*$/.test(dataFolderRaw) ? dataFolderRaw : slugify(appName || 'juego');
+  // La carpeta de datos se deriva del nombre de la app si no se indica una
+  // carpeta explícita: cambiar el nombre actualiza también su carpeta.
+  const explicitFolderRaw = src.dataFolder !== undefined && src.dataFolder !== null
+    ? cleanText(src.dataFolder, 60).toLowerCase()
+    : '';
+  const dataFolder = /^[a-z0-9][a-z0-9-]*$/.test(explicitFolderRaw)
+    ? explicitFolderRaw
+    : slugify(appName || base.appName || 'juego');
 
   const config = {
     appName: appName || base.appName || 'Juego',
@@ -866,11 +872,9 @@ export function buildGameDesktopProject(webGame, rawConfig = {}, options = {}) {
   const webName = cleanText(webGame?.name, 60) || 'Juego';
   const webSlug = cleanText(webGame?.slug, 60) || slugify(webName);
   const baseConfig = defaultDesktopConfig({ name: webName, slug: webSlug });
-  const mergedRaw = { ...baseConfig, ...(rawConfig && typeof rawConfig === 'object' ? rawConfig : {}) };
-  if (rawConfig && typeof rawConfig === 'object' && rawConfig.name !== undefined && rawConfig.appName === undefined) {
-    mergedRaw.appName = rawConfig.name;
-  }
-  const normalized = normalizeDesktopConfig(mergedRaw, baseConfig);
+  const rawIn = rawConfig && typeof rawConfig === 'object' ? { ...rawConfig } : {};
+  if (rawIn.name !== undefined && rawIn.appName === undefined) rawIn.appName = rawIn.name;
+  const normalized = normalizeDesktopConfig(rawIn, baseConfig);
   const errors = [...normalized.errors];
   const warnings = Array.isArray(webGame?.warnings) ? webGame.warnings.slice() : [];
   if (!webGame || !Array.isArray(webGame.files) || !webGame.files.length) {

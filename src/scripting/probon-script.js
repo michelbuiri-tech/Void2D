@@ -440,18 +440,27 @@ class Env {
   constructor(parent = null) {
     this.parent = parent;
     this.vars = new Map();
+    // Globales vivos: se leen del anfitrión en cada acceso (world, player…),
+    // para que reflejen su estado actual aunque se definieran al arrancar.
+    this.live = new Map();
   }
-  define(name, value) { this.vars.set(name, value); return value; }
+  define(name, value) { this.live.delete(name); this.vars.set(name, value); return value; }
+  defineGetter(name, getter) { this.vars.delete(name); this.live.set(name, getter); return getter; }
   has(name) {
-    if (this.vars.has(name)) return true;
+    if (this.live.has(name) || this.vars.has(name)) return true;
     return this.parent ? this.parent.has(name) : false;
   }
   get(name) {
+    if (this.live.has(name)) {
+      const getter = this.live.get(name);
+      return typeof getter === 'function' ? getter() : undefined;
+    }
     if (this.vars.has(name)) return this.vars.get(name);
     if (this.parent) return this.parent.get(name);
     throw new Error(`variable no definida: ${name}`);
   }
   set(name, value) {
+    if (this.live.has(name)) { this.live.delete(name); this.vars.set(name, value); return value; }
     if (this.vars.has(name)) { this.vars.set(name, value); return value; }
     if (this.parent) {
       if (this.parent.has(name)) { this.parent.set(name, value); return value; }
@@ -585,9 +594,11 @@ export class ScriptRuntime {
       this.hooks.push({ event: String(event), fn });
       return fn;
     });
-    for (const [k, v] of Object.entries(this.host)) {
+    for (const k of Object.keys(this.host)) {
       if (k === 'filename' || k === 'log') continue;
-      g.define(k, v);
+      const desc = Object.getOwnPropertyDescriptor(this.host, k);
+      if (desc && typeof desc.get === 'function') g.defineGetter(k, () => this.host[k]);
+      else g.define(k, this.host[k]);
     }
   }
 
@@ -725,16 +736,18 @@ export class ScriptRuntime {
   getCompletions(prefix = '') {
     const p = String(prefix || '').toLowerCase();
     const out = new Set();
-    for (const name of this.globals.vars.keys()) {
+    const globalNames = [...this.globals.vars.keys(), ...this.globals.live.keys()];
+    for (const name of globalNames) {
       if (name.toLowerCase().startsWith(p) || p.endsWith('.')) out.add(name);
     }
-    const game = this.globals.vars.get('game');
+    let game = null;
+    try { game = this.globals.get('game'); } catch (err) { game = null; }
     if (game && (p === '' || p.startsWith('game.') || p === 'game')) {
       for (const k of ['timeOfDay', 'playerEnergy', 'playerHunger', 'day', 'weather', 'countItem', 'inventory', 'stockpile', 'changeScene']) {
         if (p.endsWith('.') || `game.${k}`.toLowerCase().includes(p)) out.add(`game.${k}`);
       }
     }
-    for (const k of [...this.globals.vars.keys()]) {
+    for (const k of globalNames) {
       if (k === 'game') continue;
       if (p === '' || k.toLowerCase().startsWith(p)) out.add(k);
     }

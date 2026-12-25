@@ -832,7 +832,7 @@ export class PixelGallery {
     if (!root) return;
     root.replaceChildren();
     for (const sheet of this.gridSheets || []) {
-      const frames = sheet.frameNames.map((name) => this.gridAtlas.frames[name]);
+      const frames = sheet.frameNames.map((name) => this.gridAtlas.frames[name]).filter(Boolean);
       const section = document.createElement('section');
       section.className = 'px-section px-sheets';
       const title = document.createElement('h4');
@@ -844,7 +844,14 @@ export class PixelGallery {
       use.className = 'btn accent small';
       use.textContent = 'Crear sprite en el juego';
       let selected;
-      renderSpriteCells(cells, this.gridAtlas.canvas, frames, sheet.grid.columns, (name) => { selected = name; });
+      // Cada frame se recorta de su propia página del atlas (los frames
+      // importados pueden repartirse entre varias páginas).
+      const sourceFor = (frame) => (
+        this.gridAtlas && typeof this.gridAtlas.frameCanvas === 'function'
+          ? this.gridAtlas.frameCanvas(frame)
+          : this.gridAtlas.canvas
+      );
+      renderSpriteCells(cells, sourceFor, frames, sheet.grid.columns, (name) => { selected = name; });
       use.addEventListener('click', () => this.onUseGridFrame(selected));
       section.append(title, cells, use);
       root.appendChild(section);
