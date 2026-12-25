@@ -207,6 +207,19 @@ export function buildConsoleCatalog() {
   }));
 }
 
+export function buildManualFlowPrompt(messages, providerName = 'FreeBuff') {
+  const name = cleanText(providerName, 40) || 'FreeBuff';
+  const parts = [
+    `[Void2D · Flujo IA manual sin clave ni URL · pega este prompt en ${name} y trae su respuesta JSON]`,
+  ];
+  for (const msg of Array.isArray(messages) ? messages : []) {
+    const content = String(msg?.content ?? '').trim();
+    if (content) parts.push(content);
+  }
+  parts.push('Responde solo con el JSON {"reply":"...","commands":[...],"done":false}.');
+  return parts.join('\n\n');
+}
+
 const SYSTEM_PROMPT_CACHE = new Map();
 
 export function buildFlowSystemPrompt(options = {}) {
@@ -580,6 +593,7 @@ export class AIFlow {
       ? options.save
       : () => (this.studio && typeof this.studio.saveAll === 'function' ? this.studio.saveAll({ quiet: true }) : false);
     this.provider = normalizeFlowProvider(options.provider || 'freemilk');
+    this.connection = options.connection === 'manual' ? 'manual' : 'api';
     this.objective = '';
     this.draftObjective = '';
     this.state = 'idle'; // idle | running | paused | done | stopped | error
@@ -602,6 +616,14 @@ export class AIFlow {
   get active() { return this.state === 'running' || this.state === 'paused'; }
   get running() { return this.state === 'running'; }
   get paused() { return this.state === 'paused'; }
+  get manual() { return this.connection === 'manual'; }
+
+  setConnection(mode) {
+    if (this.active) return false;
+    this.connection = mode === 'manual' ? 'manual' : 'api';
+    this._emit();
+    return true;
+  }
 
   providerName(providerId = this.provider) {
     const profile = getFlowProfile(providerId);
@@ -846,13 +868,13 @@ export class AIFlow {
       try {
         raw = await this.request(this.provider, this._buildMessages(stepNo, beforeState));
       } catch (err) {
+        if (token !== this._runToken || this._stopRequested) return;
         step.status = 'error';
         step.error = cleanText(err?.message || err, 500);
         step.finishedAt = Date.now();
         this._event(`Paso ${stepNo}: no se pudo consultar a ${this.providerName()}: ${step.error}`, 'err');
         this._noteFailure(`ia:${step.error}`);
         this._emit();
-        if (token !== this._runToken || this._stopRequested) return;
         if (this._errorRepeat >= this.limits.maxRepeatedErrors || this._errorSteps >= this.limits.maxErrorSteps) {
           this._pause(`No se pudo consultar a ${this.providerName()}: ${step.error} Pulsa Reanudar para reintentar.`);
         }

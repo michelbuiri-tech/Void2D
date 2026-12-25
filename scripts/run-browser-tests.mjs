@@ -237,12 +237,100 @@ try {
     console.log(`FALLO · Flujo IA: ${err.message || err}`);
     annotate(`Flujo IA: ${err.message || err}`);
   }
+  // Flujo IA en modo manual sin clave ni URL: la pantalla entrega el prompt,
+  // recibe la respuesta JSON pegada y completa un flujo de dos pasos.
+  let flowManualOk = false;
+  try {
+    const appReady = await page.evaluate(() => !!(window.__void2d && window.__void2d.ready)).catch(() => false);
+    if (!appReady) {
+      flowManualOk = true;
+      console.log('OMITIDA · Flujo IA manual: la app no arrancó en headless');
+    } else {
+      const manualReport = await page.evaluate(async () => {
+        const studio = window.__void2d.studio;
+        const flow = studio && studio.aiFlow;
+        if (!flow) return { ok: false, error: 'sin aiFlow en Studio' };
+        const origVersion = flow.createVersion;
+        const origSave = flow.save;
+        const origConnection = flow.connection;
+        const origProvider = flow.provider;
+        let versions = 0;
+        let saves = 0;
+        flow.createVersion = (name) => { versions++; return { id: 'ver_manual_ci', name }; };
+        flow.save = () => { saves++; return true; };
+        const waitFor = async (cond, ms = 4000) => {
+          const end = performance.now() + ms;
+          while (performance.now() < end) {
+            if (cond()) return true;
+            await new Promise((resolve) => setTimeout(resolve, 25));
+          }
+          return false;
+        };
+        try {
+          studio.open();
+          studio.showRight('flow');
+          const modeEl = document.querySelector('#flowMode');
+          const providerEl = document.querySelector('#flowProvider');
+          const objEl = document.querySelector('#flowObjective');
+          const startBtn = document.querySelector('#flowStart');
+          const promptEl = document.querySelector('#flowManualPrompt');
+          const respEl = document.querySelector('#flowManualResponse');
+          const sendBtn = document.querySelector('#flowManualSend');
+          if (!modeEl || !providerEl || !objEl || !startBtn || !promptEl || !respEl || !sendBtn) {
+            return { ok: false, error: 'falta la pantalla manual de Flujo IA' };
+          }
+          modeEl.value = 'manual';
+          modeEl.dispatchEvent(new Event('change', { bubbles: true }));
+          providerEl.value = 'freebuff';
+          providerEl.dispatchEvent(new Event('change', { bubbles: true }));
+          objEl.value = 'Prueba manual sin clave ni URL';
+          objEl.dispatchEvent(new Event('input', { bubbles: true }));
+          startBtn.click();
+          const firstPrompt = await waitFor(() => !!promptEl.value && !respEl.disabled);
+          if (!firstPrompt) return { ok: false, error: 'no apareció el primer prompt manual', state: flow.state };
+          const promptOk = promptEl.value.includes('CATÁLOGO DE LA CONSOLA') && promptEl.value.includes('sin clave ni URL');
+          respEl.value = '{"reply":"Paso manual","commands":[{"command":"console","args":{"line":"stats"}}],"done":false}';
+          respEl.dispatchEvent(new Event('input', { bubbles: true }));
+          sendBtn.click();
+          const secondReady = await waitFor(() => flow.steps.length >= 2 && !respEl.disabled && flow.steps[1].status === 'pensando');
+          if (!secondReady) return { ok: false, error: 'no pidió el segundo prompt manual', steps: flow.steps.length, state: flow.state };
+          respEl.value = '{"reply":"Fin manual","commands":[],"done":true}';
+          respEl.dispatchEvent(new Event('input', { bubbles: true }));
+          sendBtn.click();
+          const finished = await waitFor(() => flow.state === 'done');
+          const step1 = flow.steps[0] || {};
+          return {
+            ok: finished && promptOk && versions >= 1 && saves >= 1 && flow.steps.length === 2
+              && Array.isArray(step1.results) && step1.results[0] && step1.results[0].ok === true,
+            finished,
+            promptOk,
+            versions,
+            saves,
+            steps: flow.steps.length,
+            state: flow.state,
+            error: flow.reason || step1.error || '',
+          };
+        } finally {
+          flow.createVersion = origVersion;
+          flow.save = origSave;
+          if (!flow.active) flow.setConnection(origConnection === 'manual' ? 'manual' : 'api');
+          flow.provider = origProvider;
+        }
+      });
+      flowManualOk = !!manualReport && manualReport.ok === true;
+      console.log(flowManualOk ? 'OK · Flujo IA manual: sin clave ni URL entrega prompt, recibe respuesta y completa el flujo' : `FALLO · Flujo IA manual: ${JSON.stringify(manualReport)}`);
+      if (!flowManualOk) annotate(`Flujo IA manual: ${JSON.stringify(manualReport).slice(0, 400)}`);
+    }
+  } catch (err) {
+    console.log(`FALLO · Flujo IA manual: ${err.message || err}`);
+    annotate(`Flujo IA manual: ${err.message || err}`);
+  }
   if (pageErrors.length) {
     console.log(`\nErrores de la página (${pageErrors.length}):`);
     for (const err of pageErrors.slice(0, 20)) console.log(err);
   }
   await browser.close();
-  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk || !flowOk) process.exit(1);
+  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk || !flowOk || !flowManualOk) process.exit(1);
 } catch (err) {
   const detail = err && err.stack ? err.stack : err;
   console.error(`No se pudieron ejecutar las pruebas del navegador: ${detail}`);

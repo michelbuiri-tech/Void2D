@@ -14,7 +14,7 @@ import { ShaderGraph } from './shader-graph.js';
 import { DialogueEditor } from './dialogue-editor.js';
 import { emptyDialogueLibrary } from '../core/dialogues.js';
 import { AIBridge } from './ai-bridge.js';
-import { AIFlow, describeFlowChange } from './ai-flow.js';
+import { AIFlow, describeFlowChange, buildManualFlowPrompt } from './ai-flow.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE, ENGINE_CODE_FILE } from './engine-code.js';
 import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
 import {
@@ -206,10 +206,14 @@ export class Studio {
     this.aiBridge = new AIBridge({ studio: this });
     this.aiFlow = new AIFlow({
       studio: this,
+      request: (providerId, messages) => this._aiFlowRequest(providerId, messages),
       onChange: () => this._refreshAiFlow(),
       notify: (m) => this.onToast?.(m),
     });
     this._flowAiStatus = null;
+    this._flowManualPending = null;
+    this._flowManualPrompt = '';
+    this._flowManualCopyStatus = '';
     this.engineCode = new EngineCode({ studio: this, storage: this.library?.storage || undefined });
     this.engineCode.onChange = () => this._syncEngineCodeUi();
     this.engineCode.onRun = (res) => {
@@ -2848,6 +2852,68 @@ export class Studio {
     box.scrollTop = box.scrollHeight;
   }
 
+  _aiFlowRequest(providerId, messages) {
+    const flow = this.aiFlow;
+    if (!flow || flow.connection !== 'manual') {
+      const bridge = this.aiBridge;
+      if (!bridge || typeof bridge.chat !== 'function') return Promise.reject(new Error('El puente /api/ai no está disponible.'));
+      return bridge.chat(providerId, messages);
+    }
+    if (this._flowManualPending) {
+      const prev = this._flowManualPending;
+      this._flowManualPending = null;
+      try { prev.reject(new Error('Petición manual reemplazada.')); } catch (err) { /* ignorar */ }
+    }
+    return new Promise((resolve, reject) => {
+      const provider = this.aiBridge?.getProvider?.(providerId);
+      this._flowManualPending = { resolve, reject, providerId, messages };
+      this._flowManualPrompt = buildManualFlowPrompt(messages, provider?.name || 'FreeBuff');
+      this._flowManualCopyStatus = '';
+      this._refreshAiFlow();
+    });
+  }
+
+  _cancelFlowManual(reason = 'Flujo detenido.') {
+    const pending = this._flowManualPending;
+    this._flowManualPending = null;
+    this._flowManualPrompt = '';
+    this._flowManualCopyStatus = '';
+    if (pending) {
+      try { pending.reject(new Error(reason)); } catch (err) { /* ignorar */ }
+    }
+  }
+
+  _clearFlowManual() {
+    this._cancelFlowManual('Petición manual cancelada.');
+  }
+
+  _submitFlowManualResponse() {
+    const pending = this._flowManualPending;
+    const ta = this._q('#flowManualResponse');
+    const textValue = String(ta?.value ?? '').trim();
+    if (!pending) {
+      this.onToast('No hay ninguna petición pendiente de respuesta.');
+      return false;
+    }
+    if (!textValue) {
+      this.onToast('Pega primero la respuesta JSON de la IA.');
+      ta?.focus();
+      return false;
+    }
+    this._flowManualPending = null;
+    this._flowManualPrompt = '';
+    this._flowManualCopyStatus = '';
+    if (ta) ta.value = '';
+    pending.resolve(textValue);
+    this._refreshAiFlow();
+    return true;
+  }
+
+  _selectFlowPrompt(el) {
+    if (!el) return;
+    try { el.focus(); el.select(); } catch (err) { /* ignorar */ }
+  }
+
   _flowStateLabel(state) {
     return { idle: 'Listo', running: 'Ejecutando', paused: 'Pausado', done: 'Terminado', stopped: 'Detenido', error: 'Error' }[state] || String(state || 'Listo');
   }
@@ -2861,16 +2927,20 @@ export class Studio {
     if (!el || !this.aiFlow) return;
     const provider = this.aiBridge?.getProvider?.(this.aiFlow.provider);
     if (!provider) { el.textContent = ''; return; }
+    if (this.aiFlow.connection === 'manual') {
+      el.textContent = `Sin clave ni URL: ${provider.name} responde en su app. Copia el prompt, pégalo en ${provider.name} y trae aquí su respuesta JSON.`;
+      return;
+    }
     if (!this._flowAiStatus) { el.textContent = `Proveedor ${provider.name}: comprobando /api/ai…`; return; }
     const st = this._flowAiStatus;
     if (!st.ok || !st.providers) {
-      el.textContent = `${provider.name}: sin respuesta de /api/ai. Configura ${provider.env} en el servidor para lanzarlo directo.`;
+      el.textContent = `${provider.name}: sin respuesta de /api/ai. Configura ${provider.env} en el servidor o usa el modo manual sin clave ni URL.`;
       return;
     }
     const info = st.providers[provider.id];
     el.textContent = info?.configured
       ? `${provider.name}: listo en /api/ai.`
-      : `${provider.name}: sin configurar en el servidor (${provider.env}).`;
+      : `${provider.name}: sin configurar en el servidor (${provider.env}). Puedes usar el modo manual sin clave ni URL.`;
   }
 
   _flowStepEl(step) {
@@ -2956,10 +3026,22 @@ export class Studio {
     const body = this._q('#studioRightBody');
     const flow = this.aiFlow;
     if (!body || !flow) return;
+    const manual = flow.connection === 'manual';
+    const pending = !!this._flowManualPending;
     const stateEl = body.querySelector('#flowState');
     if (stateEl) {
-      stateEl.textContent = this._flowStateLabel(flow.state);
-      stateEl.className = `pill${flow.state === 'running' || flow.state === 'done' ? ' good' : flow.state === 'error' ? ' bad' : ''}`;
+      stateEl.textContent = pending && flow.state === 'running' ? 'Esperando respuesta' : this._flowStateLabel(flow.state);
+      stateEl.className = `pill${flow.state === 'running' || flow.state === 'done' || (pending && flow.state === 'running') ? ' good' : flow.state === 'error' ? ' bad' : ''}`;
+    }
+    const modeEl = body.querySelector('#flowMode');
+    if (modeEl) {
+      if (modeEl.value !== flow.connection) modeEl.value = flow.connection;
+      modeEl.disabled = flow.active;
+    }
+    const providerEl = body.querySelector('#flowProvider');
+    if (providerEl) {
+      if (providerEl.value !== flow.provider) providerEl.value = flow.provider;
+      providerEl.disabled = flow.active;
     }
     const startBtn = body.querySelector('#flowStart');
     const pauseBtn = body.querySelector('#flowPause');
@@ -2972,6 +3054,7 @@ export class Studio {
     const progress = body.querySelector('#flowProgress');
     if (progress) {
       const parts = [`${flow.steps.length} paso${flow.steps.length === 1 ? '' : 's'}`, this._flowStateLabel(flow.state), flow.providerName(flow.provider)];
+      if (pending && flow.state === 'running') parts.push('esperando respuesta');
       if (flow.version?.name) parts.push(`versión: ${flow.version.name}`);
       progress.textContent = flow.state === 'idle' && !flow.steps.length ? 'Sin iniciar.' : parts.join(' · ');
     }
@@ -2979,6 +3062,33 @@ export class Studio {
     if (reasonEl) {
       reasonEl.style.display = flow.reason ? '' : 'none';
       reasonEl.textContent = flow.reason ? `Estado: ${flow.reason}` : '';
+    }
+    const manualBox = body.querySelector('#flowManualBox');
+    if (manualBox) manualBox.classList.toggle('hidden', !manual);
+    if (manual) {
+      const nameEl = body.querySelector('#flowManualProvider');
+      if (nameEl) nameEl.textContent = flow.providerName(flow.provider);
+      const promptEl = body.querySelector('#flowManualPrompt');
+      const nextPrompt = this._flowManualPrompt || '';
+      if (promptEl && promptEl.value !== nextPrompt) promptEl.value = nextPrompt;
+      const hintEl = body.querySelector('#flowManualHint');
+      if (hintEl) {
+        let hint = 'Escribe el objetivo y pulsa Iniciar flujo: aquí aparecerá el primer prompt listo para copiar.';
+        if (pending) hint = `Esperando respuesta de ${flow.providerName(flow.provider)}. Copia el prompt, pégalo en ${flow.providerName(flow.provider)} y pega aquí su respuesta JSON.`;
+        else if (flow.state === 'running') hint = 'Preparando el siguiente prompt…';
+        else if (flow.state === 'paused') hint = 'Flujo pausado. Reanuda para pedir el siguiente paso.';
+        else if (flow.state === 'done') hint = 'Flujo terminado.';
+        else if (flow.state === 'stopped') hint = 'Flujo detenido.';
+        hintEl.textContent = hint;
+      }
+      const copyBtn = body.querySelector('#flowManualCopy');
+      if (copyBtn) copyBtn.disabled = !nextPrompt;
+      const copyStatus = body.querySelector('#flowManualCopyStatus');
+      if (copyStatus) copyStatus.textContent = this._flowManualCopyStatus || '';
+      const responseEl = body.querySelector('#flowManualResponse');
+      if (responseEl) responseEl.disabled = !pending;
+      const sendBtn = body.querySelector('#flowManualSend');
+      if (sendBtn) sendBtn.disabled = !pending;
     }
     const eventsEl = body.querySelector('#flowEvents');
     if (eventsEl) {
@@ -3024,10 +3134,28 @@ export class Studio {
         <div><strong>FLUJO IA</strong><small>Objetivo completo sin estar pendiente</small></div>
         <span class="pill" id="flowState">${esc(this._flowStateLabel(flow.state))}</span>
       </div>
-      <p class="muted">Escribe un objetivo y lánzalo: el motor crea una versión antes de empezar, envía el objetivo, el estado compacto del proyecto y el catálogo de la consola a la IA configurada, ejecuta cada orden en la consola o el puente de IA, le devuelve los resultados y repite hasta terminar o llegar al límite. Guarda el proyecto tras cada paso y se pausa si los errores se repiten.</p>
+      <p class="muted">Escribe un objetivo y lánzalo: el motor crea una versión antes de empezar, envía el objetivo, el estado compacto del proyecto y el catálogo de la consola a la IA configurada, ejecuta cada orden en la consola o el puente de IA, le devuelve los resultados y repite hasta terminar o llegar al límite. Guarda el proyecto tras cada paso y se pausa si los errores se repiten. Con la conexión manual no necesitas clave ni URL: eliges FreeMilk o FreeBuff, copias el prompt en su app y pegas aquí su respuesta JSON.</p>
       <div class="field-row"><label>Objetivo</label><textarea id="flowObjective" class="json-editor" style="min-height:92px" spellcheck="false" placeholder="Ej.: Crea un nivel con una puerta, un objeto interactivo, un ítem nuevo y un script que lo use todo.">${esc(flow.draftObjective || flow.objective || '')}</textarea></div>
       <div class="field-row"><label>IA</label><select id="flowProvider" aria-label="IA del flujo">${providers.map((p) => `<option value="${esc(p.id)}"${p.id === flow.provider ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+      <div class="field-row"><label>Conexión</label><select id="flowMode" aria-label="Modo de conexión del flujo">
+        <option value="api"${flow.connection === 'api' ? ' selected' : ''}>Directa con /api/ai (URL y clave en el servidor)</option>
+        <option value="manual"${flow.connection === 'manual' ? ' selected' : ''}>Manual sin clave ni URL (vincular FreeMilk o FreeBuff copiando y pegando)</option>
+      </select></div>
       <p class="muted" id="flowProviderStatus">Proveedor: comprobando /api/ai…</p>
+      <div id="flowManualBox" class="flow-manual hidden">
+        <div class="studio-ai-title"><span class="studio-live-dot"></span> Vincular con <span id="flowManualProvider">FreeBuff</span> · sin clave ni URL</div>
+        <p class="muted" id="flowManualHint">Escribe el objetivo y pulsa Iniciar flujo: aquí aparecerá el primer prompt listo para copiar.</p>
+        <textarea id="flowManualPrompt" class="json-editor" readonly style="min-height:150px;font-size:9px" spellcheck="false" placeholder="Aquí aparecerá el prompt para pegar en FreeMilk o FreeBuff."></textarea>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="flowManualCopy" data-focusable>Copiar prompt</button>
+          <span class="muted" id="flowManualCopyStatus"></span>
+        </div>
+        <div class="field-row"><label>Respuesta</label><textarea id="flowManualResponse" class="json-editor" style="min-height:96px;font-size:9px" spellcheck="false" placeholder='Pega aquí la respuesta JSON de la IA: {"reply":"...","commands":[...],"done":false}'></textarea></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="flowManualSend" data-focusable>Enviar respuesta</button>
+          <span class="muted">El motor ejecuta las órdenes, guarda y pide el siguiente paso solo.</span>
+        </div>
+      </div>
       <div class="tool-row">
         <button type="button" class="btn accent small" id="flowStart" data-focusable>Iniciar flujo</button>
         <button type="button" class="btn ghost small" id="flowPause" data-focusable>Pausar</button>
@@ -3044,17 +3172,57 @@ export class Studio {
     const providerEl = body.querySelector('#flowProvider');
     providerEl?.addEventListener('change', () => {
       flow.provider = providerEl.value;
-      this._refreshFlowProviderStatus();
+      this._refreshAiFlow();
+    });
+    const modeEl = body.querySelector('#flowMode');
+    modeEl?.addEventListener('change', () => {
+      if (!flow.setConnection(modeEl.value)) {
+        modeEl.value = flow.connection;
+        return;
+      }
+      this._refreshAiFlow();
     });
     body.querySelector('#flowStart')?.addEventListener('click', () => {
       if (objEl) flow.draftObjective = objEl.value;
+      flow.setConnection(modeEl?.value || flow.connection);
+      this._clearFlowManual();
       const res = flow.start(objEl?.value || '', providerEl?.value || flow.provider);
       if (!res.ok) this.onToast(res.message);
       this._refreshAiFlow();
     });
     body.querySelector('#flowPause')?.addEventListener('click', () => { flow.pause(); });
     body.querySelector('#flowResume')?.addEventListener('click', () => { flow.resume(); });
-    body.querySelector('#flowStop')?.addEventListener('click', () => { flow.stop(); });
+    body.querySelector('#flowStop')?.addEventListener('click', () => {
+      flow.stop();
+      this._cancelFlowManual();
+      this._refreshAiFlow();
+    });
+    body.querySelector('#flowManualCopy')?.addEventListener('click', () => {
+      const promptEl = body.querySelector('#flowManualPrompt');
+      const textValue = this._flowManualPrompt || '';
+      if (!textValue) {
+        this._flowManualCopyStatus = 'No hay prompt todavía.';
+        this._refreshAiFlow();
+        return;
+      }
+      if (navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(textValue).then(() => {
+          this._flowManualCopyStatus = `Prompt copiado. Pégalo en ${flow.providerName(flow.provider)} y trae su respuesta JSON.`;
+          this._refreshAiFlow();
+        }).catch(() => {
+          this._selectFlowPrompt(promptEl);
+          this._flowManualCopyStatus = 'Copia el prompt seleccionado del cuadro.';
+          this._refreshAiFlow();
+        });
+      } else {
+        this._selectFlowPrompt(promptEl);
+        this._flowManualCopyStatus = 'Copia el prompt seleccionado del cuadro.';
+        this._refreshAiFlow();
+      }
+    });
+    body.querySelector('#flowManualSend')?.addEventListener('click', () => {
+      this._submitFlowManualResponse();
+    });
     this._flowAiStatus = null;
     this._refreshAiFlow();
     this.aiBridge?.serverStatus?.().then((st) => {

@@ -30,7 +30,7 @@ import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { parseAIResponse, AI_ROLES, AIBridge } from '../studio/ai-bridge.js';
 import {
   AIFlow, AI_FLOW_LIMITS, parseFlowResponse, normalizeFlowCommands, buildFlowSystemPrompt,
-  executeFlowCommand, consoleLineFromCommand, diffFlowState,
+  buildManualFlowPrompt, executeFlowCommand, consoleLineFromCommand, diffFlowState,
 } from '../studio/ai-flow.js';
 import { EngineCode } from '../studio/engine-code.js';
 import { SDFFont } from '../ui/sdf-font.js';
@@ -12665,6 +12665,15 @@ export function runTests(engine = null, game = null) {
     if (!promptBuff.includes('FreeBuff') || !promptBuff.includes('```json')) return 'el prompt de FreeBuff no adapta el formato';
     const promptCustom = buildFlowSystemPrompt({ providerId: 'custom' });
     if (!promptCustom.includes('Otra IA')) return 'el prompt de otra IA no se adapta';
+    const manualPrompt = buildManualFlowPrompt([
+      { role: 'system', content: 'SISTEMA DE PRUEBA' },
+      { role: 'user', content: 'OBJETIVO DE PRUEBA' },
+    ], 'FreeBuff');
+    if (!manualPrompt.includes('FreeBuff') || !manualPrompt.includes('sin clave ni URL')
+      || !manualPrompt.includes('SISTEMA DE PRUEBA') || !manualPrompt.includes('OBJETIVO DE PRUEBA')
+      || !manualPrompt.includes('"reply"')) {
+      return 'el prompt manual de FreeBuff no incluye las instrucciones, el objetivo ni el formato JSON';
+    }
     return true;
   });
 
@@ -12720,6 +12729,10 @@ export function runTests(engine = null, game = null) {
     if (!flow.resume() || flow.state !== 'running') return 'no reanudó el flujo';
     if (!flow.stop() || flow.state !== 'stopped' || flow.active) return 'no detuvo el flujo';
     if (flow.pause() || flow.resume() || flow.stop()) return 'aceptó controles en estado detenido';
+    if (!flow.setConnection('manual') || flow.connection !== 'manual' || !flow.manual) return 'no activó la conexión manual sin clave ni URL';
+    if (!flow.start('Vincular con FreeBuff a mano', 'freebuff').ok) return 'no arrancó el flujo manual';
+    if (flow.setConnection('api')) return 'permitió cambiar la conexión con el flujo en marcha';
+    if (!flow.stop() || !flow.setConnection('api') || flow.connection !== 'api') return 'no volvió a la conexión directa al detener';
     return true;
   });
 

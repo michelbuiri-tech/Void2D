@@ -1521,3 +1521,7 @@ input[type="range"] { height: 28px; }
 .flow-result-change, .flow-step-changes { color: #ffd391; font-size: 9.5px; margin-top: 2px; }
 .flow-step-saved { color: #90e6bd; font-size: 9.5px; margin-top: 2px; }
 .flow-reason { color: #ffd391; }
+.flow-manual { display: flex; flex-direction: column; gap: 6px; border: 1px solid rgba(242, 183, 88, 0.45); border-radius: 9px; padding: 8px; background: rgba(242, 183, 88, 0.06); }
+.flow-manual.hidden { display: none; }
+.flow-manual p { margin: 0; }
+.flow-manual .tool-row { margin: 2px 0; }
