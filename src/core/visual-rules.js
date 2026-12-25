@@ -57,6 +57,7 @@ export const RULE_OPERATOR_LABELS = Object.freeze({
 export const RULE_ACTIVE_SECONDS = 1.2;
 const RUNTIME_TRACE_LIMIT = 160;
 const RUNTIME_SCENE_CHANGE_LIMIT = 8;
+const EXTENSION_NODE_DEFS = new Map();
 
 function cleanText(value, max = 60) {
   return String(value ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, max);
@@ -82,7 +83,11 @@ function clamp(value, min, max) {
 }
 
 export function isRuleNodeKind(kind) {
-  return Object.prototype.hasOwnProperty.call(RULE_NODE_TYPES, kind);
+  return Object.prototype.hasOwnProperty.call(RULE_NODE_TYPES, kind) || EXTENSION_NODE_DEFS.has(kind);
+}
+
+export function isExtensionRuleKind(kind) {
+  return EXTENSION_NODE_DEFS.has(kind);
 }
 
 export function isRuleLikeKind(kind) {
@@ -90,14 +95,147 @@ export function isRuleLikeKind(kind) {
 }
 
 export function isEventRuleKind(kind) {
-  return RULE_NODE_TYPES[kind]?.category === 'event';
+  return ruleNodeMeta(kind)?.category === 'event';
 }
 
 export function ruleNodeMeta(kind) {
-  return RULE_NODE_TYPES[kind] || null;
+  if (Object.prototype.hasOwnProperty.call(RULE_NODE_TYPES, kind)) return RULE_NODE_TYPES[kind];
+  return EXTENSION_NODE_DEFS.get(kind) || null;
+}
+
+export function allRuleNodeKinds() {
+  return [...RULE_NODE_KIND_LIST, ...EXTENSION_NODE_DEFS.keys()];
+}
+
+export function extensionRuleNodeKinds() {
+  return [...EXTENSION_NODE_DEFS.keys()];
+}
+
+export function ruleNodeFields(kind) {
+  const def = EXTENSION_NODE_DEFS.get(kind);
+  if (!def) return [];
+  return def.fields.map((field) => ({ ...field, options: field.options ? field.options.map((o) => ({ ...o })) : undefined }));
+}
+
+function normalizeExtensionRuleField(raw, index = 0) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const rawName = cleanText(src.name, 40).replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^[^a-zA-Z_]+/, '');
+  const name = rawName || `campo_${index + 1}`;
+  const rawType = String(src.type || 'number').toLowerCase();
+  const type = ['number', 'text', 'select', 'checkbox'].includes(rawType) ? rawType : 'number';
+  let options = [];
+  if (type === 'select') {
+    for (const opt of Array.isArray(src.options) ? src.options : []) {
+      if (opt && typeof opt === 'object') {
+        const value = cleanText(opt.value ?? opt.id, 40);
+        if (value) options.push({ value, label: cleanText(opt.label ?? opt.name ?? value, 60) || value });
+      } else {
+        const value = cleanText(opt, 40);
+        if (value) options.push({ value, label: value });
+      }
+    }
+    if (!options.length) options = [{ value: '0', label: '0' }];
+  }
+  let def = src.default;
+  if (type === 'number') {
+    const n = Number(def);
+    def = Number.isFinite(n) ? round3(n, 0) : 0;
+  } else if (type === 'checkbox') {
+    def = def === true || def === 1 || def === 'true';
+  } else if (type === 'select') {
+    const wanted = cleanText(def, 40);
+    def = options.some((o) => o.value === wanted) ? wanted : options[0].value;
+  } else {
+    def = cleanText(def, 80);
+  }
+  const field = { name, label: cleanText(src.label, 60) || name, type, default: def };
+  if (type === 'number') {
+    if (Number.isFinite(Number(src.min))) field.min = round3(Number(src.min), 0);
+    if (Number.isFinite(Number(src.max))) field.max = round3(Number(src.max), 0);
+    const step = Number(src.step);
+    if (Number.isFinite(step) && step > 0) field.step = step;
+  }
+  if (type === 'select') field.options = options;
+  if (type === 'text') field.placeholder = cleanText(src.placeholder, 60);
+  return field;
+}
+
+// Registra los nodos visuales que aportan las extensiones activas. Al
+// desactivar una extensión sus nodos dejan de reconocerse, pero el grafo
+// conserva el nodo y su configuración como referencia pendiente.
+export function setExtensionRuleNodes(manifests = []) {
+  EXTENSION_NODE_DEFS.clear();
+  for (const manifest of Array.isArray(manifests) ? manifests : []) {
+    if (!manifest || typeof manifest !== 'object') continue;
+    const extId = cleanText(manifest.id, 40);
+    if (!extId) continue;
+    const extName = cleanText(manifest.name, 60) || extId;
+    for (const rawNode of Array.isArray(manifest.nodes) ? manifest.nodes : []) {
+      if (!rawNode || typeof rawNode !== 'object') continue;
+      const kind = cleanText(rawNode.kind, 60);
+      if (!kind || !kind.startsWith('extension_')) continue;
+      if (Object.prototype.hasOwnProperty.call(RULE_NODE_TYPES, kind) || EXTENSION_NODE_DEFS.has(kind)) continue;
+      const fields = (Array.isArray(rawNode.fields) ? rawNode.fields : []).slice(0, 16).map(normalizeExtensionRuleField);
+      const rawEffect = rawNode.effect && typeof rawNode.effect === 'object' ? rawNode.effect : {};
+      const effectType = rawEffect.type === 'set_value' ? 'set_value' : 'add_value';
+      const effect = {
+        type: effectType,
+        extension: cleanText(rawEffect.extension, 40) || extId,
+        field: cleanText(rawEffect.field, 40) || 'valor',
+        amountField: cleanText(rawEffect.amountField, 40),
+        valueField: cleanText(rawEffect.valueField, 40),
+        amount: Number.isFinite(Number(rawEffect.amount)) ? round3(Number(rawEffect.amount), 0) : 0,
+      };
+      const title = cleanText(rawNode.title, 60) || kind;
+      EXTENSION_NODE_DEFS.set(kind, {
+        kind,
+        category: 'action',
+        label: cleanText(rawNode.label, 60) || title,
+        title,
+        description: cleanText(rawNode.description, 240),
+        color: cleanText(rawNode.color, 20) || '#b8e5cf',
+        summary: cleanText(rawNode.summary, 120),
+        fields,
+        effect,
+        extensionId: extId,
+        extensionName: extName,
+      });
+    }
+  }
+  return [...EXTENSION_NODE_DEFS.keys()];
+}
+
+export function captureExtensionRuleNodes() {
+  const byExtension = new Map();
+  for (const def of EXTENSION_NODE_DEFS.values()) {
+    if (!byExtension.has(def.extensionId)) {
+      byExtension.set(def.extensionId, { id: def.extensionId, name: def.extensionName, nodes: [] });
+    }
+    byExtension.get(def.extensionId).nodes.push({
+      kind: def.kind,
+      title: def.title,
+      label: def.label,
+      description: def.description,
+      color: def.color,
+      summary: def.summary,
+      fields: def.fields.map((f) => ({ ...f, options: f.options ? f.options.map((o) => ({ ...o })) : undefined })),
+      effect: { ...def.effect },
+    });
+  }
+  return [...byExtension.values()];
+}
+
+export function restoreExtensionRuleNodes(snapshot) {
+  return setExtensionRuleNodes(snapshot);
 }
 
 export function defaultRuleConfig(kind) {
+  if (EXTENSION_NODE_DEFS.has(kind)) {
+    const meta = EXTENSION_NODE_DEFS.get(kind);
+    const out = {};
+    for (const field of meta.fields) out[field.name] = field.default;
+    return out;
+  }
   switch (kind) {
     case 'event_start': return {};
     case 'event_input': return { action: 'jump' };
@@ -113,6 +251,30 @@ export function defaultRuleConfig(kind) {
 }
 
 export function normalizeRuleConfig(kind, raw) {
+  if (EXTENSION_NODE_DEFS.has(kind)) {
+    const meta = EXTENSION_NODE_DEFS.get(kind);
+    const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const out = {};
+    for (const field of meta.fields) {
+      const value = src[field.name] !== undefined ? src[field.name] : field.default;
+      if (field.type === 'number') {
+        let n = Number(value);
+        if (!Number.isFinite(n)) n = Number(field.default) || 0;
+        n = round3(n, 0);
+        if (field.min !== undefined) n = Math.max(field.min, n);
+        if (field.max !== undefined) n = Math.min(field.max, n);
+        out[field.name] = n;
+      } else if (field.type === 'checkbox') {
+        out[field.name] = !!(value === true || value === 1 || value === 'true' || value === 'on');
+      } else if (field.type === 'select') {
+        const s = String(value ?? '');
+        out[field.name] = field.options.some((o) => o.value === s) ? s : field.options[0].value;
+      } else {
+        out[field.name] = cleanText(value, 80);
+      }
+    }
+    return out;
+  }
   const def = defaultRuleConfig(kind);
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   switch (kind) {
@@ -189,6 +351,12 @@ export function normalizeRuleGraphState(raw) {
     };
     if (isRuleNodeKind(kind)) node.config = normalizeRuleConfig(kind, item.config);
     else if (isRuleLikeKind(kind)) node.config = normalizeRuleConfig(kind, item.config);
+    else if (kind.startsWith('extension_') && item.config && typeof item.config === 'object' && !Array.isArray(item.config)) {
+      // Nodo de una extensión desactivada: se conserva su configuración para
+      // que al reactivarla vuelva a funcionar tal como estaba.
+      try { node.config = JSON.parse(JSON.stringify(item.config)); }
+      catch (err) { node.config = { ...item.config }; }
+    }
     nodes.push(node);
   }
   const edges = [];
@@ -205,6 +373,13 @@ export function normalizeRuleGraphState(raw) {
 
 export function ruleNodeSummary(node) {
   if (!node || !isRuleNodeKind(node.kind)) return 'nodo libre';
+  if (EXTENSION_NODE_DEFS.has(node.kind)) {
+    const meta = EXTENSION_NODE_DEFS.get(node.kind);
+    const cfg = normalizeRuleConfig(node.kind, node.config);
+    if (meta.summary) return meta.summary.replace(/\{([a-zA-Z0-9_]+)\}/g, (_, key) => String(cfg[key] ?? ''));
+    const parts = meta.fields.map((field) => `${field.label}: ${cfg[field.name]}`);
+    return parts.length ? `${meta.title} · ${parts.join(' · ')}` : meta.title;
+  }
   const cfg = normalizeRuleConfig(node.kind, node.config);
   switch (node.kind) {
     case 'event_start': return 'Al iniciar';
@@ -317,6 +492,14 @@ export function validateRuleGraph(rawState, context = {}) {
         else if (scenesList && !refMatches(scenesList, cfg.scene)) addNodeIssue(node.id, `La escena «${cfg.scene}» de «${title}» no existe en el proyecto.`);
         break;
       default:
+        if (EXTENSION_NODE_DEFS.has(node.kind)) {
+          const fields = EXTENSION_NODE_DEFS.get(node.kind).fields;
+          for (const field of fields) {
+            if (field.type === 'number' && !Number.isFinite(Number(cfg[field.name]))) {
+              addNodeIssue(node.id, `La regla «${title}» necesita un número en «${field.label}».`);
+            }
+          }
+        }
         break;
     }
   }
@@ -726,8 +909,41 @@ export class VisualRuleRuntime {
         this.pendingSceneChange = cfg.scene;
         return true;
       default:
+        if (EXTENSION_NODE_DEFS.has(node.kind)) return this._runExtensionAction(node, env);
         return true;
     }
+  }
+
+  _runExtensionAction(node, env) {
+    const meta = EXTENSION_NODE_DEFS.get(node.kind);
+    if (!meta || !meta.effect) return false;
+    const cfg = normalizeRuleConfig(node.kind, node.config);
+    const effect = meta.effect;
+    const extensionId = effect.extension || meta.extensionId;
+    const field = effect.field || 'valor';
+    let amount = effect.amount;
+    if (effect.type === 'set_value') {
+      if (effect.valueField) amount = Number(cfg[effect.valueField]);
+      else if (effect.amountField) amount = Number(cfg[effect.amountField]);
+      else if (cfg.value !== undefined) amount = Number(cfg.value);
+    } else if (effect.amountField) {
+      amount = Number(cfg[effect.amountField]);
+    } else if (cfg.amount !== undefined) {
+      amount = Number(cfg.amount);
+    }
+    if (!Number.isFinite(amount)) amount = 0;
+    let data = null;
+    if (typeof env?.getExtensionData === 'function') {
+      try { data = env.getExtensionData(); } catch (err) { data = null; }
+    } else if (env && env.extensionData && typeof env.extensionData === 'object') {
+      data = env.extensionData;
+    }
+    if (!data || typeof data !== 'object') return false;
+    if (!data[extensionId] || typeof data[extensionId] !== 'object') data[extensionId] = {};
+    const current = Number(data[extensionId][field]);
+    const base = Number.isFinite(current) ? current : 0;
+    data[extensionId][field] = round3(effect.type === 'set_value' ? amount : base + amount, 0);
+    return true;
   }
 }
 

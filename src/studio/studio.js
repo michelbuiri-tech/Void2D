@@ -11,7 +11,22 @@ import { defaultWangRules, normalizeWangRules } from '../core/wang.js';
 import { isForcedLandscape } from '../ui/orientation.js';
 import { ShaderGraph } from './shader-graph.js';
 import { AIBridge } from './ai-bridge.js';
-import { EngineCode, ENGINE_CODE_TEMPLATE } from './engine-code.js';
+import { EngineCode, ENGINE_CODE_TEMPLATE, ENGINE_CODE_FILE } from './engine-code.js';
+import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
+import {
+  analyzeWebGameExport, buildWebGameExport, loadWebGameRuntimeSources, downloadWebGamePackage,
+} from '../export/game-export.js';
+import {
+  ANDROID_ORIENTATIONS, defaultAndroidConfig, normalizeAndroidConfig,
+  buildGameAndroidProject, downloadAndroidProject,
+} from '../export/android-export.js';
+import {
+  IOS_ORIENTATIONS, IOS_SAFE_AREAS, IOS_SIGNING_STYLES,
+  defaultIosConfig, normalizeIosConfig, buildGameIosProject, downloadIosProject,
+} from '../export/ios-export.js';
+import {
+  defaultDesktopConfig, normalizeDesktopConfig, buildGameDesktopProject, downloadDesktopProject,
+} from '../export/desktop-export.js';
 import { History } from './history.js';
 import { GameTestSession, TEST_MODE_SCENE, TEST_MODE_GAME } from './test-session.js';
 import { gridAtlas } from '../editor/importers.js';
@@ -39,12 +54,24 @@ import {
 } from './project-mode.js';
 import {
   RULE_OPERATORS, RULE_OPERATOR_LABELS, isRuleNodeKind, ruleNodeMeta,
-  normalizeRuleConfig, ruleNodeSummary,
+  normalizeRuleConfig, ruleNodeSummary, ruleNodeFields,
 } from '../core/visual-rules.js';
+import {
+  EXTENSION_FORMAT, EXTENSION_MANIFEST_VERSION, EXTENSION_API_VERSION,
+  EXTENSION_FILE_FORMAT, COUNTER_EXTENSION_MANIFEST, defaultProjectExtensions, normalizeProjectExtensions,
+  applyExtensionRuntime, loadInstalledExtensions, installLocalExtension,
+  uninstallLocalExtension, parseExtensionManifest, checkExtensionCompatibility,
+  enableProjectExtension, disableProjectExtension, setProjectExtensionData,
+  activeExtensionManifests, extensionDiagnostics, extensionDataDefaults,
+  buildExtensionFile, extensionFileText, extensionFileName, parseExtensionFile,
+  updateProjectExtensionManifest,
+} from '../core/extensions.js';
+import { APP_VERSION } from '../ui/app-install.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
   ['inspector', 'Inspector'],
+  ['extensions', 'Extensiones'],
   ['gallery', 'Galería'],
   ['versions', 'Versiones'],
   ['errors', 'Errores'],
@@ -58,6 +85,13 @@ function esc(v) {
 function fmtTime(ts) {
   try { return new Date(ts).toLocaleString('es-ES', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false }); }
   catch (err) { return ''; }
+}
+
+function exportSizeLabel(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
 const TOOL_TABS = [
@@ -85,6 +119,9 @@ export class Studio {
     this.onHome = options.onHome || null;
     this.onPlay = typeof options.onPlay === 'function' ? options.onPlay : null;
     this.onModeImport = typeof options.onModeImport === 'function' ? options.onModeImport : null;
+    this.onGuide = typeof options.onGuide === 'function' ? options.onGuide : null;
+    this.onWebGameExported = typeof options.onWebGameExported === 'function' ? options.onWebGameExported : null;
+    this.learnGame = '';
     this.library = options.library || new ProjectLibrary();
     this.projects = this.library.list();
     this.projectId = this.library.activeId() || '';
@@ -100,6 +137,9 @@ export class Studio {
     this.testUi = null;
     this.testMode = this.game?.mode === PROJECT_MODE_BLANK ? TEST_MODE_SCENE : TEST_MODE_GAME;
     this.resourceLibrary = new ResourceLibrary();
+    this.extensionState = defaultProjectExtensions();
+    this.extensionImportError = '';
+    this.extensionPendingImport = null;
     this.resourceFolderId = 'all';
     this.resourceSearch = '';
     this.resourceTypeFilter = 'all';
@@ -148,7 +188,14 @@ export class Studio {
     this.aiBridge = new AIBridge({ studio: this });
     this.engineCode = new EngineCode({ studio: this });
     this.engineCode.onChange = () => this._syncEngineCodeUi();
-    this.engineCode.onRun = () => { this._refreshEngineCodeLog(); this._syncEngineCodeUi(); };
+    this.engineCode.onRun = (res) => {
+      this._refreshEngineCodeLog();
+      this._syncEngineCodeUi();
+      if (res && res.ok) this._engineDebugPendingLine = 0;
+    };
+    this.engineCode.onErrorLine = (info) => this._highlightEngineCodeLine(info);
+    this._engineDebugPanel = null;
+    this._engineDebugPendingLine = 0;
     if (this.diagnostics) {
       this.diagnostics.onChange = () => this.onDiagnosticsChange();
     }
@@ -224,6 +271,8 @@ export class Studio {
       resources: defaultResourceLibrary(),
       rig: null,
       blankScene: projectMode === PROJECT_MODE_BLANK ? defaultBlankScene() : null,
+      learnGame: '',
+      extensions: defaultProjectExtensions(),
     };
   }
 
@@ -251,6 +300,27 @@ export class Studio {
   _q(sel) { return this.root?.querySelector(sel) || null; }
 
   isBlankProject() { return this.game?.mode === PROJECT_MODE_BLANK; }
+
+  _syncGuideButton() {
+    const btn = this._q('#studioGuide');
+    if (!btn) return;
+    btn.classList.toggle('hidden', !(this.learnGame && this.isBlankProject()));
+  }
+
+  // Aplica las extensiones activas del proyecto al motor (componentes ECS y
+  // nodos visuales) y comparte los datos de extensión con el juego.
+  _applyExtensionRuntime() {
+    const result = applyExtensionRuntime({ extState: this.extensionState, engine: this.engine, game: this.game });
+    this.extensionState = result.state || normalizeProjectExtensions(this.extensionState);
+    if (this.graph && typeof this.graph.refreshRuleKinds === 'function') {
+      try { this.graph.refreshRuleKinds(); } catch (err) { /* grafo aún no montado */ }
+    }
+    if (this.openState && this.rightTab === 'inspector') {
+      const body = this._q ? this._q('#studioRightBody') : null;
+      if (body && typeof this._renderInspector === 'function') this._renderInspector(body);
+    }
+    return result;
+  }
 
   _rightTabs() {
     const resources = [['resources', 'Recursos']];
@@ -284,7 +354,9 @@ export class Studio {
           <button type="button" class="btn ghost" id="studioUndo" data-focusable title="Deshacer (Ctrl+Z)" disabled><span class="ico" aria-hidden="true">${icon('undo')}</span><span class="lbl">Deshacer</span></button>
           <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled><span class="ico" aria-hidden="true">${icon('redo')}</span><span class="lbl">Rehacer</span></button>
           <button type="button" class="btn accent" id="studioSave" data-focusable><span class="ico" aria-hidden="true">${icon('save')}</span><span class="lbl">Guardar</span></button>
-          <button type="button" class="btn ghost compact" id="studioExport" data-focusable title="Exportar .probon"><span class="ico" aria-hidden="true">${icon('upload')}</span><span class="lbl">Exportar</span></button>
+          <button type="button" class="btn ghost compact" id="studioExport" data-focusable title="Exportar proyecto (.probon)" aria-label="Exportar proyecto (.probon)"><span class="ico" aria-hidden="true">${icon('upload')}</span><span class="lbl">Proyecto</span></button>
+          <button type="button" class="btn ghost compact" id="studioExportGame" data-focusable title="Exportar juego web independiente" aria-label="Exportar juego web independiente"><span class="ico" aria-hidden="true">${icon('download')}</span><span class="lbl">Juego web</span></button>
+          <button type="button" class="btn ghost compact hidden" id="studioGuide" data-focusable title="Guía interactiva para aprender editando" aria-label="Abrir la guía interactiva"><span class="ico" aria-hidden="true">${icon('book')}</span><span class="lbl">Guía</span></button>
           <button type="button" class="btn ghost compact" id="studioLoad" data-focusable title="Cargar proyecto"><span class="ico" aria-hidden="true">${icon('folder')}</span><span class="lbl">Cargar</span></button>
           <button type="button" class="btn ghost compact" id="studioImport" data-focusable title="Importar .probon"><span class="ico" aria-hidden="true">${icon('download')}</span><span class="lbl">Importar</span></button>
           <button type="button" class="btn ghost compact" id="studioShader" data-focusable title="Shader Graph 2D"><span class="ico" aria-hidden="true">${icon('layers')}</span><span class="lbl">Shader 2D</span></button>
@@ -362,6 +434,8 @@ export class Studio {
     root.querySelector('#studioUndo')?.addEventListener('click', () => this.undo());
     root.querySelector('#studioRedo')?.addEventListener('click', () => this.redo());
     root.querySelector('#studioExport')?.addEventListener('click', () => this.exportProject());
+    root.querySelector('#studioExportGame')?.addEventListener('click', () => this.openWebGameExport());
+    root.querySelector('#studioGuide')?.addEventListener('click', () => { this.onGuide?.(); });
     root.querySelector('#studioLoad')?.addEventListener('click', () => this.loadProject());
     root.querySelector('#studioImport')?.addEventListener('click', () => root.querySelector('#studioProjectFile')?.click());
     root.querySelector('#studioOptimize')?.addEventListener('click', () => { this.optimizeNow(); });
@@ -572,6 +646,7 @@ export class Studio {
     body.innerHTML = '';
     if (tab === 'escena') this._renderBlankScene(body);
     else if (tab === 'resources') this._renderResources(body);
+    else if (tab === 'extensions') this._renderExtensions(body);
     else if (tab === 'ia') this._renderAi(body);
     else if (tab === 'inspector') this._renderInspector(body);
     else if (tab === 'gallery') {
@@ -1545,8 +1620,25 @@ export class Studio {
           ${prefabs.length ? '' : '<p class="muted">Crea antes un prefab en Escena → Prefabs.</p>'}`;
       case 'action_change_scene':
         return `${selectInput('scene', 'Escena de destino', scenes.map((s) => ({ value: s.id, label: `${s.name || s.id} · ${s.id}` })), 'Elige una escena')}`;
-      default:
-        return '';
+      default: {
+        // Nodos visuales aportados por extensiones locales.
+        const fields = ruleNodeFields(node.kind);
+        if (!fields.length) return '';
+        return fields.map((item) => {
+          const label = item.label || item.name;
+          if (item.type === 'number') {
+            const min = item.min !== undefined ? ` min="${esc(item.min)}"` : '';
+            const max = item.max !== undefined ? ` max="${esc(item.max)}"` : '';
+            const step = item.step !== undefined ? item.step : 1;
+            return field(label, `<input type="number" step="${esc(step)}"${min}${max} data-rule-field="${esc(item.name)}" value="${esc(cfg[item.name])}" data-focusable>`);
+          }
+          if (item.type === 'checkbox') {
+            return `<label class="studio-rule-check"><input type="checkbox" data-rule-field="${esc(item.name)}"${cfg[item.name] ? ' checked' : ''} data-focusable> ${esc(label)}</label>`;
+          }
+          if (item.type === 'select') return selectInput(item.name, label, item.options || []);
+          return textInput(item.name, label, item.placeholder || '');
+        }).join('');
+      }
     }
   }
 
@@ -1639,6 +1731,7 @@ export class Studio {
       shaderGraph: this._cloneJson(() => this.shaderGraph?.getState?.()),
       graph: this._cloneJson(() => this.graph?.getState?.()),
       rig: this._cloneJson(() => this.editor?.rigLab?.toProjectJSON?.()),
+      extensions: this._cloneJson(() => normalizeProjectExtensions(this.extensionState)),
       atlasImports: this._cloneJson(() => this.editor?.getAtlasImports?.() || []),
       gallery: this._cloneJson(() => this.gallery?.toJSON?.()),
     };
@@ -1758,6 +1851,10 @@ export class Studio {
 
   _applyHistory(snapshot) {
     if (!snapshot || typeof snapshot !== 'object') return;
+    if (snapshot.extensions) {
+      this.extensionState = normalizeProjectExtensions(snapshot.extensions);
+      if (typeof this._applyExtensionRuntime === 'function') this._applyExtensionRuntime();
+    }
     if (snapshot.map) this._applyHistoryMap(snapshot.map);
     if (snapshot.data) this._applyHistoryData(snapshot.data);
     if (snapshot.actions && typeof this.game?.setActionBindings === 'function') {
@@ -2214,8 +2311,10 @@ export class Studio {
 
   _renderInspector(body) {
     const node = this.graph.selectedNode();
+    const extHtml = typeof this._extensionInspectorHtml === 'function' ? this._extensionInspectorHtml() : '';
     if (!node) {
-      body.innerHTML = '<p class="muted">Selecciona un nodo del grafo de la izquierda.</p>';
+      body.innerHTML = `<p class="muted">Selecciona un nodo del grafo de la izquierda.</p>${extHtml}`;
+      if (typeof this._bindExtensionInspector === 'function') this._bindExtensionInspector(body);
       return;
     }
     const edges = this.graph.edges.filter((e) => e.a === node.id || e.b === node.id).length;
@@ -2254,8 +2353,10 @@ export class Studio {
         <button type="button" class="btn ghost small" id="studioNodeRename" data-focusable>Renombrar nodo</button>
       </div>
       <p class="muted">Los valores se actualizan en tiempo real. El grafo está vinculado al motor, al juego y al copiloto IA.</p>
+      ${extHtml}
     `;
     if (meta) this._bindRuleControls(body, node);
+    if (typeof this._bindExtensionInspector === 'function') this._bindExtensionInspector(body);
     const actions = body.querySelector('#studioNodeActions');
     const add = (label, fn) => {
       const b = document.createElement('button');
@@ -2331,7 +2432,10 @@ export class Studio {
 
   _syncEngineCodeUi() {
     const ta = this._q('#engineCode');
-    if (ta && ta.value !== this.engineCode.code) ta.value = this.engineCode.code;
+    if (ta && ta.value !== this.engineCode.code) {
+      ta.value = this.engineCode.code;
+      this._engineDebugPanel?.refreshGutter();
+    }
     const status = this._q('#engineCodeStatus');
     if (!status) return;
     const ec = this.engineCode;
@@ -2343,6 +2447,21 @@ export class Studio {
       status.textContent = `error ${ec.lastError.file}:${ec.lastError.line || 0} · ${ec.lastError.message}`;
     } else {
       status.textContent = 'Código actualizado; pulsa Ejecutar en el motor.';
+    }
+  }
+
+  // Vincula un error del Código del motor con su línea exacta en el editor:
+  // la selecciona y la muestra aunque el panel IA se haya vuelto a dibujar.
+  _highlightEngineCodeLine(info) {
+    const line = Number(info && info.line) || 0;
+    if (!line) return;
+    this._engineDebugPendingLine = line;
+    if (!this.openState || this.rightTab !== 'ia' || !this._engineDebugPanel) return;
+    this._engineDebugPanel.highlightLine(line);
+    const status = this._q('#engineCodeStatus');
+    if (status) {
+      const file = info.file || ENGINE_CODE_FILE;
+      status.textContent = `error ${file}:${line}${info.col ? ':' + info.col : ''} · ${info.message || 'fallo'}`;
     }
   }
 
@@ -2425,13 +2544,17 @@ export class Studio {
         <div class="studio-ai-title"><span class="studio-live-dot"></span> Código del motor · ProbonScript</div>
         <p class="muted">Escribe aquí el código que se ejecuta dentro del motor. FreeMilk y FreeBuff lo reciben dentro del prompt (rol «Programador del motor» o «Creador sin código») y pueden reemplazarlo con write_code o ejecutarlo con run_code; tú puedes hacerlo con «Ejecutar en el motor».</p>
       </div>
-      <textarea id="engineCode" class="code-editor" style="min-height:150px;font-size:9px" spellcheck="false" placeholder="// ProbonScript: game, engine, studio, on(&quot;tick&quot;, fn() { ... })"></textarea>
+      <div class="code-debug-wrap">
+        <div class="code-debug-gutter" id="engineCodeGutter" aria-label="Líneas del código: toca un número para marcar un punto de interrupción"></div>
+        <textarea id="engineCode" class="code-editor" style="min-height:150px" spellcheck="false" placeholder="// ProbonScript: game, engine, studio, on(&quot;tick&quot;, fn() { ... })"></textarea>
+      </div>
       <div class="tool-row">
         <button type="button" class="btn accent small" id="engineCodeRun" data-focusable>Ejecutar en el motor</button>
         <button type="button" class="btn ghost small" id="engineCodeStop" data-focusable>Detener on(…)</button>
         <button type="button" class="btn ghost small" id="engineCodeTpl" data-focusable>Plantilla</button>
         <span class="muted" id="engineCodeStatus">Sin ejecutar.</span>
       </div>
+      <div id="engineCodeDebugger"></div>
       <p class="muted">Globals: <code>game</code> · <code>engine</code> · <code>studio</code> · <code>editor</code> · <code>graph</code> · <code>gallery</code> · <code>optimizer</code> · <code>ui</code> · <code>audio</code> · <code>mods</code> · <code>player()</code> · <code>toast()</code></p>
       <div id="engineCodeLog" class="log-list" aria-live="polite"></div>
     `;
@@ -2624,6 +2747,31 @@ export class Studio {
       if (codeStatus) codeStatus.textContent = 'Plantilla cargada; pulsa Ejecutar en el motor.';
       codeTa?.focus();
     });
+    // Depurador paso a paso del Código del motor: puntos de interrupción por
+    // archivo y línea, pila, locales, paso a paso y continuación sin bloquear.
+    if (this._engineDebugPanel) this._engineDebugPanel.dispose();
+    this._engineDebugPanel = null;
+    const debugHost = body.querySelector('#engineCodeDebugger');
+    if (debugHost && codeTa) {
+      this._engineDebugPanel = new ScriptDebugPanel({
+        container: debugHost,
+        textarea: codeTa,
+        gutter: body.querySelector('#engineCodeGutter'),
+        breakpoints: this.engineCode.breakpoints,
+        getFile: () => ENGINE_CODE_FILE,
+        start: () => {
+          this.engineCode.setCode(codeTa.value, { notify: false });
+          return this.engineCode.startDebug();
+        },
+        step: () => this.engineCode.debugStep(),
+        continueRun: () => this.engineCode.debugContinue(),
+        pause: () => this.engineCode.debugPause(),
+        stop: () => this.engineCode.stopDebug(),
+        onToast: (m) => this.onToast?.(m),
+      });
+      if (this.engineCode.lastDebugReport) this._engineDebugPanel.render(this.engineCode.lastDebugReport);
+      if (this._engineDebugPendingLine) this._engineDebugPanel.highlightLine(this._engineDebugPendingLine);
+    }
     this._refreshEngineCodeLog();
     this._renderAiMessages();
   }
@@ -3577,6 +3725,407 @@ export class Studio {
     }
   }
 
+  // ---------- Extensiones locales: gestor, inspector y puntos de extensión ----------
+  _refreshExtensionsPanel() {
+    if (!this.openState || this.rightTab !== 'extensions') return;
+    const body = this._q ? this._q('#studioRightBody') : null;
+    if (body) this._renderExtensions(body);
+  }
+
+  installExtensionExample() {
+    const storage = this.library?.storage || null;
+    const result = installLocalExtension(COUNTER_EXTENSION_MANIFEST, storage);
+    if (!result.ok) {
+      this.extensionImportError = result.errors.join(' ');
+      this._refreshExtensionsPanel();
+      this.onToast?.(`No se pudo instalar el ejemplo Contador: ${result.errors[0] || 'manifiesto inválido'}`);
+      return null;
+    }
+    this.extensionImportError = '';
+    const activated = this.setExtensionActive('contador', true, { silent: true });
+    this.onToast?.(activated
+      ? 'Extensión «Contador» instalada y activada en el proyecto.'
+      : 'Extensión «Contador» instalada; actívala cuando quieras en este proyecto.');
+    this._refreshExtensionsPanel();
+    return result.manifest;
+  }
+
+  installExtensionManifestText(text) {
+    let raw = text;
+    if (typeof text === 'string') {
+      try { raw = JSON.parse(text); }
+      catch (err) {
+        this.extensionImportError = 'El archivo no es JSON válido.';
+        this.extensionPendingImport = null;
+        this._refreshExtensionsPanel();
+        this.onToast?.(`Extensión no válida: ${this.extensionImportError}`);
+        return null;
+      }
+    }
+    const isFile = raw && typeof raw === 'object' && !Array.isArray(raw)
+      && (raw.format === EXTENSION_FILE_FORMAT || ('manifest' in raw && 'checksum' in raw));
+    if (isFile) return this.importExtensionFile(raw);
+    const parsed = parseExtensionManifest(raw);
+    if (!parsed.ok) {
+      this.extensionImportError = parsed.errors.join(' ');
+      this.extensionPendingImport = null;
+      this._refreshExtensionsPanel();
+      this.onToast?.(`Extensión no válida: ${parsed.errors[0] || 'revisa el manifiesto'}`);
+      return null;
+    }
+    const compat = checkExtensionCompatibility(parsed.manifest, { appVersion: APP_VERSION, apiVersion: EXTENSION_API_VERSION });
+    if (!compat.compatible) {
+      this.extensionImportError = `No compatible: ${compat.reasons.join(' ')}`;
+      this.extensionPendingImport = null;
+      this._refreshExtensionsPanel();
+      this.onToast?.(`Extensión no compatible: ${compat.reasons[0] || 'revisa su manifiesto'}`);
+      return null;
+    }
+    return this._stageExtensionImport(parsed.manifest);
+  }
+
+  importExtensionFile(raw) {
+    const parsed = parseExtensionFile(raw, { appVersion: APP_VERSION, apiVersion: EXTENSION_API_VERSION });
+    if (!parsed.ok) {
+      this.extensionImportError = parsed.errors.join(' ');
+      this.extensionPendingImport = null;
+      this._refreshExtensionsPanel();
+      this.onToast?.(`Extensión no válida: ${parsed.errors[0] || 'revisa el archivo .probon-ext'}`);
+      return null;
+    }
+    return this._stageExtensionImport(parsed.manifest);
+  }
+
+  _stageExtensionImport(manifest) {
+    const storage = this.library?.storage || null;
+    const existing = loadInstalledExtensions(storage).find((item) => item.id === manifest.id) || null;
+    this.extensionImportError = '';
+    if (!existing) return this._commitExtensionImport(manifest, { replaced: null });
+    if (existing.version === manifest.version && JSON.stringify(existing) === JSON.stringify(manifest)) {
+      return this._commitExtensionImport(manifest, { replaced: null });
+    }
+    this.extensionPendingImport = {
+      manifest,
+      existingVersion: existing.version,
+      existingName: existing.name || existing.id,
+      newVersion: manifest.version,
+    };
+    this._refreshExtensionsPanel();
+    this.onToast?.(`«${manifest.name}» ya existe como v${existing.version}. Confirma si quieres reemplazarla por v${manifest.version}.`);
+    return null;
+  }
+
+  confirmExtensionImport() {
+    const pending = this.extensionPendingImport;
+    if (!pending || !pending.manifest) {
+      this.extensionPendingImport = null;
+      return null;
+    }
+    return this._commitExtensionImport(pending.manifest, {
+      replaced: { id: pending.manifest.id, version: pending.existingVersion },
+    });
+  }
+
+  cancelExtensionImport() {
+    this.extensionPendingImport = null;
+    this._refreshExtensionsPanel();
+  }
+
+  _commitExtensionImport(manifest, options = {}) {
+    const storage = this.library?.storage || null;
+    const result = installLocalExtension(manifest, storage);
+    if (!result.ok) {
+      this.extensionImportError = result.errors.join(' ');
+      this.extensionPendingImport = null;
+      this._refreshExtensionsPanel();
+      this.onToast?.(`No se pudo instalar la extensión: ${result.errors[0] || 'manifiesto inválido'}`);
+      return null;
+    }
+    this.extensionImportError = '';
+    this.extensionPendingImport = null;
+    this.extensionState = updateProjectExtensionManifest(this.extensionState, manifest);
+    if (typeof this._applyExtensionRuntime === 'function') this._applyExtensionRuntime();
+    if (typeof this._recordHistory === 'function') {
+      this._recordHistory(`Extensiones: importar «${manifest.name}» v${manifest.version}`, 'extensiones');
+    }
+    this.onToast?.(options.replaced
+      ? `Extensión «${manifest.name}» reemplazada por v${manifest.version}; el proyecto conserva sus datos.`
+      : `Extensión «${manifest.name}» v${manifest.version} instalada en este dispositivo. Actívala para este proyecto.`);
+    this.onLive?.();
+    this._refreshExtensionsPanel();
+    this._refreshInspectorPanel();
+    return manifest;
+  }
+
+  exportLocalExtension(id) {
+    const extId = String(id ?? '').trim().toLowerCase();
+    if (!extId) return null;
+    const manifest = loadInstalledExtensions(this.library?.storage || null).find((item) => item.id === extId) || null;
+    if (!manifest) {
+      this.onToast?.('Esa extensión local no está instalada.');
+      return null;
+    }
+    const built = buildExtensionFile(manifest);
+    if (!built.ok) {
+      this.onToast?.(`No se pudo exportar la extensión: ${built.errors[0] || 'manifiesto inválido'}`);
+      return null;
+    }
+    const filename = extensionFileName(manifest);
+    this._downloadTextFile(filename, extensionFileText(manifest));
+    this.onToast?.(`Extensión «${manifest.name}» v${manifest.version} exportada como ${filename} · suma ${built.file.checksum.slice(0, 8)}…`);
+    return built.file;
+  }
+
+  _downloadTextFile(filename, text, mime = 'application/json') {
+    try {
+      if (typeof document === 'undefined' || typeof Blob === 'undefined') return false;
+      if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return false;
+      const blob = new Blob([text], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body?.appendChild?.(a);
+      a.click?.();
+      a.remove?.();
+      setTimeout(() => { try { URL.revokeObjectURL(url); } catch (err) { /* ignorar */ } }, 1500);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  setExtensionActive(id, enabled, options = {}) {
+    const extId = String(id ?? '').trim().toLowerCase();
+    if (!extId) return false;
+    const storage = this.library?.storage || null;
+    const installed = loadInstalledExtensions(storage);
+    const manifest = installed.find((item) => item.id === extId)
+      || (this.extensionState?.manifests ? this.extensionState.manifests[extId] : null)
+      || null;
+    if (!manifest) {
+      if (!options.silent) this.onToast?.(`La extensión «${extId}» no está instalada en este dispositivo.`);
+      return false;
+    }
+    if (enabled) {
+      const compat = checkExtensionCompatibility(manifest, { appVersion: APP_VERSION, apiVersion: EXTENSION_API_VERSION });
+      if (!compat.compatible) {
+        if (!options.silent) this.onToast?.(`Extensión «${manifest.name}» no compatible: ${compat.reasons[0] || 'revisa su manifiesto'}`);
+        return false;
+      }
+      this.extensionState = enableProjectExtension(this.extensionState, manifest);
+    } else {
+      this.extensionState = disableProjectExtension(this.extensionState, extId);
+    }
+    if (typeof this._applyExtensionRuntime === 'function') this._applyExtensionRuntime();
+    if (typeof this._recordHistory === 'function') {
+      this._recordHistory(`Extensiones: ${enabled ? 'activar' : 'desactivar'} «${manifest.name}»`, 'extensiones');
+    }
+    if (!options.silent) {
+      this.onToast?.(enabled
+        ? `Extensión «${manifest.name}» activada en el proyecto.`
+        : `Extensión «${manifest.name}» desactivada; sus datos y referencias pendientes se conservan.`);
+    }
+    this.onLive?.();
+    this._refreshExtensionsPanel();
+    this._refreshInspectorPanel();
+    return true;
+  }
+
+  removeLocalExtension(id) {
+    const extId = String(id ?? '').trim().toLowerCase();
+    const state = normalizeProjectExtensions(this.extensionState);
+    if (state.active.includes(extId)) {
+      this.onToast?.('Desactiva la extensión en este proyecto antes de quitarla del dispositivo.');
+      return false;
+    }
+    const result = uninstallLocalExtension(extId, this.library?.storage || null);
+    if (!result.ok) {
+      this.onToast?.('Esa extensión local no está instalada.');
+      return false;
+    }
+    this.onToast?.(`Extensión local «${extId}» quitada del dispositivo.`);
+    this._refreshExtensionsPanel();
+    return true;
+  }
+
+  _refreshInspectorPanel() {
+    if (!this.openState || this.rightTab !== 'inspector') return;
+    const body = this._q ? this._q('#studioRightBody') : null;
+    if (body && typeof this._renderInspector === 'function') this._renderInspector(body);
+  }
+
+  _extensionInspectorHtml() {
+    const manifests = activeExtensionManifests(this.extensionState);
+    if (!manifests.length) return '';
+    const state = normalizeProjectExtensions(this.extensionState);
+    const sections = [];
+    for (const manifest of manifests) {
+      const data = state.data[manifest.id] || extensionDataDefaults(manifest);
+      for (const section of manifest.inspector || []) {
+        const fields = (section.fields || []).map((field) => {
+          const value = data[field.name] !== undefined ? data[field.name] : field.default;
+          const attrs = `data-ext-id="${esc(manifest.id)}" data-ext-field="${esc(field.name)}" data-focusable`;
+          const label = field.label || field.name;
+          if (field.type === 'checkbox') {
+            return `<label class="studio-rule-check"><input type="checkbox" ${attrs}${value ? ' checked' : ''}> ${esc(label)}</label>`;
+          }
+          if (field.type === 'select') {
+            const options = (field.options || []).map((opt) => `<option value="${esc(opt.value)}"${String(opt.value) === String(value) ? ' selected' : ''}>${esc(opt.label)}</option>`).join('');
+            return `<div class="field-row studio-rule-field"><label>${esc(label)}</label><select ${attrs}>${options}</select></div>`;
+          }
+          if (field.type === 'number') {
+            const min = field.min !== undefined ? ` min="${esc(field.min)}"` : '';
+            const max = field.max !== undefined ? ` max="${esc(field.max)}"` : '';
+            const step = field.step !== undefined ? field.step : 1;
+            return `<div class="field-row studio-rule-field"><label>${esc(label)}</label><input type="number" step="${esc(step)}"${min}${max} ${attrs} value="${esc(value)}"></div>`;
+          }
+          return `<div class="field-row studio-rule-field"><label>${esc(label)}</label><input type="text" maxlength="80" ${attrs} value="${esc(value)}"></div>`;
+        }).join('');
+        sections.push(`<div class="studio-insp-section ext-inspector" data-ext-inspector="${esc(manifest.id)}:${esc(section.id)}">
+          <h3>Extensión · ${esc(section.title)}</h3>
+          <p class="muted">Componente «${esc(section.component || '—')}» de la extensión «${esc(manifest.name)}» v${esc(manifest.version)}.</p>
+          ${fields}
+        </div>`);
+      }
+    }
+    return sections.join('');
+  }
+
+  _bindExtensionInspector(body) {
+    for (const input of body.querySelectorAll('[data-ext-id][data-ext-field]')) {
+      input.addEventListener('change', () => {
+        const id = input.dataset.extId;
+        const field = input.dataset.extField;
+        const value = input.type === 'checkbox' ? !!input.checked : (input.type === 'number' ? Number(input.value) : input.value);
+        this.extensionState = setProjectExtensionData(this.extensionState, id, field, value);
+        if (typeof this._applyExtensionRuntime === 'function') this._applyExtensionRuntime();
+        if (typeof this._recordHistory === 'function') this._recordHistory(`Extensión: cambiar ${field}`, 'extensiones');
+        this.onLive?.();
+      });
+    }
+  }
+
+  _renderExtensions(body) {
+    if (!body) return;
+    const installed = loadInstalledExtensions(this.library?.storage || null);
+    const state = normalizeProjectExtensions(this.extensionState);
+    const activeSet = new Set(state.active);
+    const diagnostics = extensionDiagnostics(state, {
+      graph: this.graph && typeof this.graph.getState === 'function' ? this.graph.getState() : null,
+      blankScene: this.game && typeof this.game.getScene === 'function' ? this.game.getScene() : null,
+    });
+    const cardHtml = (manifest) => {
+      const compat = checkExtensionCompatibility(manifest, { appVersion: APP_VERSION, apiVersion: EXTENSION_API_VERSION });
+      const active = activeSet.has(manifest.id) && !!state.manifests[manifest.id];
+      const snapshot = state.manifests[manifest.id] || null;
+      const components = (manifest.components || []).map((comp) => comp.name);
+      const inspector = (manifest.inspector || []).map((section) => section.title);
+      const nodes = (manifest.nodes || []).map((node) => `${node.title} (${node.kind})`);
+      const points = [
+        components.length ? `componentes: ${components.join(', ')}` : '',
+        inspector.length ? `inspector: ${inspector.join(', ')}` : '',
+        nodes.length ? `nodos: ${nodes.join(', ')}` : '',
+      ].filter(Boolean).join(' · ') || 'sin puntos de extensión';
+      const compatText = compat.compatible
+        ? `Compatible con Probon ${manifest.compatibility.probon} (app ${APP_VERSION})`
+        : `No compatible: ${compat.reasons.join(' ')}`;
+      return `<div class="ext-card${active ? ' active' : ''}" data-extension-card="${esc(manifest.id)}">
+        <div class="ext-card-head"><strong>${esc(manifest.name)}</strong><span class="badge ${active ? 'good' : ''}">${active ? 'Activada' : 'Desactivada'}</span></div>
+        <p class="muted">id ${esc(manifest.id)} · v${esc(manifest.version)} · manifiesto ${esc(manifest.manifestVersion)} · API ${esc(manifest.apiVersion)}${snapshot && snapshot.version !== manifest.version ? ` · proyecto v${esc(snapshot.version)}` : ''}</p>
+        <p class="muted">${esc(compatText)}</p>
+        <p>${esc(manifest.description || 'Sin descripción.')}</p>
+        <p class="muted">${esc(points)}</p>
+        <div class="tool-row">
+          ${active
+            ? `<button type="button" class="btn ghost small" data-ext-toggle="${esc(manifest.id)}" data-ext-enable="0" data-focusable>Desactivar en el proyecto</button>`
+            : `<button type="button" class="btn ${compat.compatible ? 'accent' : 'ghost'} small" data-ext-toggle="${esc(manifest.id)}" data-ext-enable="1" data-focusable${compat.compatible ? '' : ' disabled'}>Activar en el proyecto</button>`}
+          ${!active ? `<button type="button" class="btn ghost small" data-ext-remove="${esc(manifest.id)}" data-focusable>Quitar del dispositivo</button>` : ''}
+          <button type="button" class="btn ghost small" data-ext-export="${esc(manifest.id)}" data-focusable>Exportar</button>
+        </div>
+      </div>`;
+    };
+    const pendingImport = this.extensionPendingImport && this.extensionPendingImport.manifest ? this.extensionPendingImport : null;
+    const replaceHtml = pendingImport
+      ? `<div class="ext-confirm" id="extReplacePrompt">
+          <p><strong>«${esc(pendingImport.manifest.name)}» v${esc(pendingImport.newVersion)} ya existe en este dispositivo como v${esc(pendingImport.existingVersion)}.</strong> ¿Reemplazar la versión instalada? El proyecto conserva sus datos y sus referencias pendientes.</p>
+          <div class="tool-row">
+            <button type="button" class="btn accent small" id="extReplaceConfirm" data-focusable>Reemplazar por v${esc(pendingImport.newVersion)}</button>
+            <button type="button" class="btn ghost small" id="extReplaceCancel" data-focusable>Cancelar</button>
+          </div>
+        </div>`
+      : '';
+    const pendingHtml = diagnostics.pendingReferences.length
+      ? `<ul class="ext-ref-list">${diagnostics.pendingReferences.map((ref) => `<li>${esc(ref.message)}</li>`).join('')}</ul>`
+      : '<p class="muted">Sin referencias pendientes: todas las extensiones usadas por el proyecto están activas.</p>';
+    const preservedHtml = diagnostics.preservedData.length
+      ? `<ul class="ext-ref-list">${diagnostics.preservedData.map((item) => `<li>Se conservan los datos de «${esc(item.name)}» (${esc(item.fields.join(', ') || 'sin campos')}): ${esc(JSON.stringify(item.values))}.</li>`).join('')}</ul>`
+      : '';
+    body.innerHTML = `
+      <div class="studio-panel-head">
+        <div><strong>EXTENSIONES LOCALES</strong><small>manifiesto versionado · compatibilidad declarada · activación por proyecto</small></div>
+        <span class="badge">${installed.length} instalada${installed.length === 1 ? '' : 's'}</span>
+      </div>
+      <p class="muted">Las extensiones se instalan en este dispositivo y se activan por proyecto. Puntos de extensión: <b>componentes</b> (componentes ECS con datos en los objetos), <b>inspector</b> (campos en el panel Inspector) y <b>nodos</b> (nodos visuales del grafo de reglas). Manifiesto: format «${esc(EXTENSION_FORMAT)}», manifestVersion ${EXTENSION_MANIFEST_VERSION}, apiVersion ${EXTENSION_API_VERSION}, version x.y.z y compatibility.probon.</p>
+      <div class="studio-insp-section" id="extInstallSection">
+        <h3>Instalar</h3>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="extInstallExample" data-focusable>Instalar ejemplo: Contador</button>
+          <button type="button" class="btn ghost small" id="extImportButton" data-focusable>Importar archivo .probon-ext</button>
+          <input type="file" id="extImportFile" accept=".probon-ext,application/json,.json" hidden>
+        </div>
+        <p class="muted">El ejemplo Contador añade un componente, campos en el Inspector y el nodo visual «Sumar al contador». Cada extensión instalada se exporta como archivo .probon-ext (manifiesto, versión y suma de comprobación) para instalarla en otro dispositivo.</p>
+        ${replaceHtml}
+        ${this.extensionImportError ? `<p class="muted err" id="extImportError">${esc(this.extensionImportError)}</p>` : ''}
+      </div>
+      <div class="studio-insp-section" id="extInstalledSection">
+        <h3>Instaladas en el dispositivo (${installed.length})</h3>
+        ${installed.length ? installed.map(cardHtml).join('') : '<p class="muted">Aún no hay extensiones locales. Instala el ejemplo Contador o importa un manifiesto JSON.</p>'}
+      </div>
+      <div class="studio-insp-section" id="extPendingSection">
+        <h3>Referencias pendientes</h3>
+        ${pendingHtml}
+        ${preservedHtml}
+      </div>
+    `;
+    body.querySelector('#extInstallExample')?.addEventListener('click', () => this.installExtensionExample());
+    const fileInput = body.querySelector('#extImportFile');
+    body.querySelector('#extImportButton')?.addEventListener('click', () => fileInput?.click());
+    body.querySelector('#extReplaceConfirm')?.addEventListener('click', () => this.confirmExtensionImport());
+    body.querySelector('#extReplaceCancel')?.addEventListener('click', () => this.cancelExtensionImport());
+    fileInput?.addEventListener('change', () => {
+      const file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      const read = typeof file.text === 'function'
+        ? file.text()
+        : new Promise((resolve, reject) => {
+          try {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+            reader.readAsText(file);
+          } catch (err) { reject(err); }
+        });
+      read.then((text) => this.installExtensionManifestText(text))
+        .catch((err) => {
+          this.extensionImportError = `No se pudo leer el archivo de extensión: ${err?.message || err}`;
+          this._refreshExtensionsPanel();
+        });
+      fileInput.value = '';
+    });
+    for (const btn of body.querySelectorAll('[data-ext-toggle]')) {
+      btn.addEventListener('click', () => {
+        this.setExtensionActive(btn.dataset.extToggle, btn.dataset.extEnable === '1');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-ext-remove]')) {
+      btn.addEventListener('click', () => this.removeLocalExtension(btn.dataset.extRemove));
+    }
+    for (const btn of body.querySelectorAll('[data-ext-export]')) {
+      btn.addEventListener('click', () => this.exportLocalExtension(btn.dataset.extExport));
+    }
+  }
+
   buildProject() {
     let data = null;
     try { data = JSON.parse(JSON.stringify(this.game.data)); } catch (err) { data = null; }
@@ -3590,6 +4139,13 @@ export class Studio {
       resourcesJson = this.resourceLibrary.toJSON();
       const imageItems = this.resourceLibrary.items.filter((item) => item.type === 'image');
       if (imageItems.length) atlasImports = this.resourceLibrary.toAtlasImports();
+    }
+    let extensions = normalizeProjectExtensions(this.extensionState);
+    if (this.game && typeof this.game.getExtensionData === 'function') {
+      const liveData = this.game.getExtensionData();
+      if (liveData && typeof liveData === 'object' && Object.keys(liveData).length) {
+        extensions = normalizeProjectExtensions({ ...extensions, data: { ...(extensions.data || {}), ...liveData } });
+      }
     }
     const project = {
       name: this.projectName || 'Probon',
@@ -3612,6 +4168,8 @@ export class Studio {
       actions: typeof this.game?.getActionBindings === 'function' ? this.game.getActionBindings() : defaultProjectActions(),
       resources: resourcesJson,
       rig: this.editor?.rigLab?.toProjectJSON?.() || null,
+      learnGame: this.learnGame || '',
+      extensions,
     };
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
@@ -3669,6 +4227,684 @@ export class Studio {
     }
   }
 
+  _webExportDialogEl() {
+    if (typeof document === 'undefined') return null;
+    if (this._webExportDialog && this._webExportDialog.isConnected) return this._webExportDialog;
+    const dialog = document.createElement('section');
+    dialog.id = 'studioWebExportDialog';
+    dialog.className = 'web-export-dialog hidden';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'webExportTitle');
+    dialog.innerHTML = `
+      <div class="web-export-backdrop" data-web-export-close></div>
+      <section class="web-export-panel">
+        <header class="web-export-head">
+          <div><strong id="webExportTitle">Exportar juego web</strong><small>Paquete estático independiente</small></div>
+          <button type="button" class="icon-btn" id="webExportClose" aria-label="Cerrar">✕</button>
+        </header>
+        <div class="web-export-body">
+          <p class="muted">Genera un ZIP con página de inicio, ejecución del juego, escenas y recursos necesarios. No incluye Studio, claves de IA ni partidas guardadas de otros proyectos.</p>
+          <div id="webExportSummary"></div>
+          <div id="webExportMissing"></div>
+          <div id="webExportWarnings"></div>
+          <p class="muted" id="webExportStatus"></p>
+        </div>
+        <footer class="web-export-actions">
+          <div class="web-export-actions-left">
+            <button type="button" class="btn ghost" id="webExportAndroid" data-focusable title="Exportar juego para Android (proyecto, APK de prueba y AAB)">Proyecto Android…</button>
+            <button type="button" class="btn ghost" id="webExportIos" data-focusable title="Exportar juego para iOS (proyecto Xcode y simulador iPhone/iPad)">Proyecto iOS…</button>
+            <button type="button" class="btn ghost" id="webExportDesktop" data-focusable title="Exportar juego para escritorio (Windows, macOS y Linux)">Escritorio…</button>
+          </div>
+          <button type="button" class="btn ghost" id="webExportCancel" data-focusable>Cancelar</button>
+          <button type="button" class="btn accent" id="webExportDownload" data-focusable>Descargar juego web</button>
+        </footer>
+      </section>
+    `;
+    const host = this.root || document.getElementById('app') || document.body;
+    host.appendChild(dialog);
+    this._webExportDialog = dialog;
+    return dialog;
+  }
+
+  closeWebGameExport() {
+    if (this._webExportDialog) this._webExportDialog.classList.add('hidden');
+  }
+
+  // Abre el diálogo de exportación web: antes de descargar muestra el resumen
+  // del paquete y las referencias faltantes del proyecto.
+  openWebGameExport() {
+    const dialog = this._webExportDialogEl();
+    if (!dialog) return null;
+    const project = this.buildProject();
+    const report = analyzeWebGameExport(project);
+    this._webExportProject = project;
+    this._webExportReport = report;
+    const summary = dialog.querySelector('#webExportSummary');
+    const missingBox = dialog.querySelector('#webExportMissing');
+    const warnBox = dialog.querySelector('#webExportWarnings');
+    const status = dialog.querySelector('#webExportStatus');
+    const download = dialog.querySelector('#webExportDownload');
+    const s = report.summary;
+    const rows = [];
+    rows.push(`<div class="stat-line"><span>Proyecto</span><b>${esc(report.name)}</b></div>`);
+    rows.push(`<div class="stat-line"><span>Tipo</span><b>${report.mode === PROJECT_MODE_COLONY ? 'Colonia' : '2D con escenas'}</b></div>`);
+    if (report.mode === PROJECT_MODE_COLONY) {
+      rows.push(`<div class="stat-line"><span>Datos</span><b>${s.items} ítems · ${s.recipes} recetas</b></div>`);
+    } else {
+      rows.push(`<div class="stat-line"><span>Escenas incluidas</span><b>${s.scenes} de ${s.totalScenes}</b></div>`);
+      rows.push(`<div class="stat-line"><span>Escena inicial</span><b>${esc(s.initialScene || '—')}</b></div>`);
+      rows.push(`<div class="stat-line"><span>Reglas</span><b>${s.rules}</b></div>`);
+    }
+    rows.push(`<div class="stat-line"><span>Recursos</span><b>${s.images} imagen(es) · ${s.frames} cuadros · ${s.scripts} script(s)</b></div>`);
+    if (summary) summary.innerHTML = rows.join('');
+    if (missingBox) {
+      missingBox.innerHTML = report.missing.length
+        ? `<h3>Referencias faltantes (${report.missing.length})</h3><ul class="web-export-list">${report.missing.map((item) => `<li>${esc(item.message)}</li>`).join('')}</ul><p class="muted">Corrige estas referencias antes de exportar el juego.</p>`
+        : '<p class="web-export-ok">Sin referencias faltantes.</p>';
+    }
+    if (warnBox) {
+      warnBox.innerHTML = report.warnings.length
+        ? `<h3>Avisos</h3><ul class="web-export-list">${report.warnings.map((item) => `<li>${esc(item.message)}</li>`).join('')}</ul>`
+        : '';
+    }
+    if (status) {
+      status.textContent = report.ok
+        ? `Listo: ${report.mode === PROJECT_MODE_COLONY ? 'colonia' : `${s.scenes} escena(s)`} · el paquete se descarga como ZIP.`
+        : 'Resuelve las referencias faltantes para poder descargar el juego.';
+    }
+    if (download) download.disabled = !report.ok || !!this._webExportBusy;
+    const close = () => this.closeWebGameExport();
+    for (const node of dialog.querySelectorAll('[data-web-export-close], #webExportClose, #webExportCancel')) {
+      node.onclick = close;
+    }
+    if (download) download.onclick = () => { this._downloadWebGameExport().catch(() => {}); };
+    const androidBtn = dialog.querySelector('#webExportAndroid');
+    if (androidBtn) androidBtn.onclick = () => { this.closeWebGameExport(); this.openAndroidGameExport(); };
+    const iosBtn = dialog.querySelector('#webExportIos');
+    if (iosBtn) iosBtn.onclick = () => { this.closeWebGameExport(); this.openIosGameExport(); };
+    const desktopBtn = dialog.querySelector('#webExportDesktop');
+    if (desktopBtn) desktopBtn.onclick = () => { this.closeWebGameExport(); this.openDesktopGameExport(); };
+    dialog.classList.remove('hidden');
+    return report;
+  }
+
+  async _downloadWebGameExport() {
+    if (this._webExportBusy) return false;
+    const dialog = this._webExportDialog;
+    const project = this._webExportProject;
+    const report = this._webExportReport;
+    if (!project || !report || !report.ok) return false;
+    const status = dialog?.querySelector('#webExportStatus');
+    const button = dialog?.querySelector('#webExportDownload');
+    this._webExportBusy = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = 'Cargando el runtime y generando el paquete…';
+    try {
+      const moduleSources = await loadWebGameRuntimeSources(report.mode);
+      const built = buildWebGameExport(project, { moduleSources });
+      if (!built.ok) {
+        if (status) status.textContent = 'Hay referencias faltantes; corrígelas y vuelve a intentarlo.';
+        return false;
+      }
+      if (!downloadWebGamePackage(built)) throw new Error('el navegador no permitió descargar el archivo');
+      if (status) status.textContent = `Descargado ${built.filename}.`;
+      this.onToast?.(`Juego web exportado: ${built.filename} (${exportSizeLabel(built.size)})`);
+      this.log?.(`Juego web exportado: ${built.filename} · ${built.files.length} archivo(s) · ${exportSizeLabel(built.size)}.`, 'ok');
+      this.onApplied?.('Juego web exportado', 'exportar');
+      try { this.onWebGameExported?.(built, project); } catch (err) { /* aviso opcional */ }
+      this.closeWebGameExport();
+      return true;
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (status) status.textContent = `No se pudo exportar: ${message}`;
+      this.onToast?.(`No se pudo exportar el juego web: ${message}`);
+      this.log?.(`Exportación web fallida: ${message}`, 'err');
+      return false;
+    } finally {
+      this._webExportBusy = false;
+      if (button) button.disabled = false;
+    }
+  }
+
+  _androidExportDialogEl() {
+    if (typeof document === 'undefined') return null;
+    if (this._androidExportDialog && this._androidExportDialog.isConnected) return this._androidExportDialog;
+    const dialog = document.createElement('section');
+    dialog.id = 'studioAndroidExportDialog';
+    dialog.className = 'web-export-dialog android-export-dialog hidden';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'androidExportTitle');
+    dialog.innerHTML = `
+      <div class="web-export-backdrop" data-android-export-close></div>
+      <section class="web-export-panel">
+        <header class="web-export-head">
+          <div><strong id="androidExportTitle">Exportar juego para Android</strong><small>Proyecto Android · APK de prueba y AAB firmada</small></div>
+          <button type="button" class="icon-btn" id="androidExportClose" aria-label="Cerrar">✕</button>
+        </header>
+        <div class="web-export-body">
+          <p class="muted android-export-note">Genera un proyecto Android autónomo con el juego dentro de <code>assets/www</code>, sin Studio ni servidor. Incluye guion de compilación para una APK de prueba y una AAB de distribución firmada con tu keystore externo.</p>
+          <div id="androidExportSummary"></div>
+          <div class="android-export-form">
+            <label class="android-export-field"><span>Nombre de la app</span><input id="androidExportAppName" type="text" maxlength="60" spellcheck="false" autocomplete="off"></label>
+            <label class="android-export-field"><span>Identificador (applicationId)</span><input id="androidExportApplicationId" type="text" maxlength="150" spellcheck="false" autocomplete="off" placeholder="com.probon.game.mijuego"></label>
+            <label class="android-export-field"><span>Orientación</span><select id="androidExportOrientation">${ANDROID_ORIENTATIONS.map((entry) => `<option value="${entry.id}">${esc(entry.label)}</option>`).join('')}</select></label>
+            <label class="android-export-field"><span>Versión (versionName)</span><input id="androidExportVersionName" type="text" maxlength="40" spellcheck="false" autocomplete="off" placeholder="1.0.0"></label>
+            <label class="android-export-field"><span>Código de versión (versionCode)</span><input id="androidExportVersionCode" type="number" min="1" step="1" inputmode="numeric"></label>
+          </div>
+          <p class="muted android-export-note">Firma externa: el keystore se entrega al compilar mediante variables de entorno o secretos de GitHub Actions; el proyecto no guarda claves. El APK de prueba instala el juego directamente, sin conexión y sin ser la app del editor.</p>
+          <div id="androidExportMissing"></div>
+          <div id="androidExportErrors"></div>
+          <p class="muted" id="androidExportStatus"></p>
+        </div>
+        <footer class="web-export-actions">
+          <button type="button" class="btn ghost" id="androidExportCancel" data-focusable>Cancelar</button>
+          <button type="button" class="btn accent" id="androidExportDownload" data-focusable>Descargar proyecto Android</button>
+        </footer>
+      </section>
+    `;
+    const host = this.root || document.getElementById('app') || document.body;
+    host.appendChild(dialog);
+    this._androidExportDialog = dialog;
+    dialog.addEventListener('input', () => this._refreshAndroidExportDialog());
+    dialog.addEventListener('change', () => this._refreshAndroidExportDialog());
+    for (const node of dialog.querySelectorAll('[data-android-export-close], #androidExportClose, #androidExportCancel')) {
+      node.onclick = () => this.closeAndroidGameExport();
+    }
+    const download = dialog.querySelector('#androidExportDownload');
+    if (download) download.onclick = () => { this._downloadAndroidGameExport().catch(() => {}); };
+    return dialog;
+  }
+
+  closeAndroidGameExport() {
+    if (this._androidExportDialog) this._androidExportDialog.classList.add('hidden');
+  }
+
+  openAndroidGameExport() {
+    const dialog = this._androidExportDialogEl();
+    if (!dialog) return null;
+    const project = this.buildProject();
+    const report = analyzeWebGameExport(project);
+    this._androidExportProject = project;
+    this._androidExportReport = report;
+    const defaults = defaultAndroidConfig({ name: report.name, slug: report.slug });
+    const setValue = (selector, value) => {
+      const input = dialog.querySelector(selector);
+      if (input) input.value = String(value ?? '');
+    };
+    setValue('#androidExportAppName', defaults.appName);
+    setValue('#androidExportApplicationId', defaults.applicationId);
+    setValue('#androidExportOrientation', defaults.orientation);
+    setValue('#androidExportVersionName', defaults.versionName);
+    setValue('#androidExportVersionCode', defaults.versionCode);
+    const summary = dialog.querySelector('#androidExportSummary');
+    const s = report.summary;
+    const rows = [];
+    if (report.mode === PROJECT_MODE_COLONY) {
+      rows.push(`<div class="stat-line"><span>Juego</span><b>Colonia · ${s.items} ítems · ${s.recipes} recetas</b></div>`);
+    } else {
+      rows.push(`<div class="stat-line"><span>Juego</span><b>2D con escenas · ${s.scenes} de ${s.totalScenes} escenas</b></div>`);
+    }
+    rows.push(`<div class="stat-line"><span>Recursos</span><b>${s.images} imagen(es) · ${s.frames} cuadros · ${s.scripts} script(s)</b></div>`);
+    rows.push('<div class="stat-line"><span>APK de prueba</span><b>Firma de prueba · instalable sin conexión</b></div>');
+    rows.push('<div class="stat-line"><span>AAB de distribución</span><b>Firma externa con tu keystore</b></div>');
+    if (summary) summary.innerHTML = rows.join('');
+    dialog.classList.remove('hidden');
+    this._refreshAndroidExportDialog();
+    return report;
+  }
+
+  _refreshAndroidExportDialog() {
+    const dialog = this._androidExportDialog;
+    if (!dialog) return null;
+    const report = this._androidExportReport || { name: '', slug: '', missing: [], ok: false, summary: null };
+    const defaults = defaultAndroidConfig({ name: report.name, slug: report.slug });
+    const raw = {
+      appName: dialog.querySelector('#androidExportAppName')?.value ?? '',
+      applicationId: dialog.querySelector('#androidExportApplicationId')?.value ?? '',
+      orientation: dialog.querySelector('#androidExportOrientation')?.value ?? defaults.orientation,
+      versionName: dialog.querySelector('#androidExportVersionName')?.value ?? '',
+      versionCode: dialog.querySelector('#androidExportVersionCode')?.value ?? '',
+    };
+    const normalized = normalizeAndroidConfig(raw, defaults);
+    const missing = Array.isArray(report.missing) ? report.missing : [];
+    const missingBox = dialog.querySelector('#androidExportMissing');
+    if (missingBox) {
+      missingBox.innerHTML = missing.length
+        ? `<h3>Referencias faltantes (${missing.length})</h3><ul class="web-export-list">${missing.map((item) => `<li>${esc(item.message)}</li>`).join('')}</ul><p class="muted">Corrige estas referencias antes de exportar el proyecto Android.</p>`
+        : '<p class="web-export-ok">Sin referencias faltantes.</p>';
+    }
+    const errorsBox = dialog.querySelector('#androidExportErrors');
+    if (errorsBox) {
+      errorsBox.innerHTML = normalized.errors.length
+        ? `<h3>Revisa la configuración</h3><ul class="web-export-list">${normalized.errors.map((message) => `<li>${esc(message)}</li>`).join('')}</ul>`
+        : '';
+    }
+    const valid = normalized.ok && !!report.ok && !missing.length;
+    const download = dialog.querySelector('#androidExportDownload');
+    if (download) download.disabled = !valid || !!this._androidExportBusy;
+    const status = dialog.querySelector('#androidExportStatus');
+    if (status) {
+      status.textContent = valid
+        ? `Listo: ${normalized.config.applicationId} · versión ${normalized.config.versionName} (${normalized.config.versionCode}) · APK de prueba y AAB con firma externa.`
+        : 'Corrige la configuración o las referencias faltantes para descargar.';
+    }
+    this._androidExportConfig = normalized.config;
+    this._androidExportValid = valid;
+    return normalized;
+  }
+
+  async _downloadAndroidGameExport() {
+    if (this._androidExportBusy) return false;
+    const dialog = this._androidExportDialog;
+    const project = this._androidExportProject;
+    const report = this._androidExportReport;
+    if (!dialog || !project || !report || !report.ok) return false;
+    const normalized = this._refreshAndroidExportDialog();
+    if (!normalized || !normalized.ok) return false;
+    const status = dialog.querySelector('#androidExportStatus');
+    const button = dialog.querySelector('#androidExportDownload');
+    this._androidExportBusy = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = 'Cargando el runtime y generando el proyecto Android…';
+    try {
+      const moduleSources = await loadWebGameRuntimeSources(report.mode);
+      const webGame = buildWebGameExport(project, { moduleSources, persist: true });
+      if (!webGame.ok) {
+        if (status) status.textContent = 'Hay referencias faltantes; corrígelas y vuelve a intentarlo.';
+        return false;
+      }
+      const built = buildGameAndroidProject(webGame, normalized.config);
+      if (!built.ok) {
+        if (status) status.textContent = `No se pudo generar el proyecto Android: ${built.errors[0] || 'error'}`;
+        return false;
+      }
+      if (!downloadAndroidProject(built)) throw new Error('el navegador no permitió descargar el archivo');
+      if (status) status.textContent = `Descargado ${built.filename}.`;
+      this.onToast?.(`Proyecto Android exportado: ${built.filename} (${exportSizeLabel(built.size)})`);
+      this.log?.(`Proyecto Android exportado: ${built.filename} · ${built.files.length} archivo(s) · ${exportSizeLabel(built.size)} · ${built.config.applicationId} ${built.config.versionName} (${built.config.versionCode}).`, 'ok');
+      this.onApplied?.('Proyecto Android exportado', 'exportar');
+      this.closeAndroidGameExport();
+      return true;
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (status) status.textContent = `No se pudo exportar: ${message}`;
+      this.onToast?.(`No se pudo exportar el proyecto Android: ${message}`);
+      this.log?.(`Exportación Android fallida: ${message}`, 'err');
+      return false;
+    } finally {
+      this._androidExportBusy = false;
+      if (button && this._androidExportDialog && !this._androidExportDialog.classList.contains('hidden')) {
+        button.disabled = !this._androidExportValid;
+      }
+    }
+  }
+
+  _iosExportDialogEl() {
+    if (typeof document === 'undefined') return null;
+    if (this._iosExportDialog && this._iosExportDialog.isConnected) return this._iosExportDialog;
+    const dialog = document.createElement('section');
+    dialog.id = 'studioIosExportDialog';
+    dialog.className = 'web-export-dialog android-export-dialog ios-export-dialog hidden';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'iosExportTitle');
+    dialog.innerHTML = `
+      <div class="web-export-backdrop" data-ios-export-close></div>
+      <section class="web-export-panel">
+        <header class="web-export-head">
+          <div><strong id="iosExportTitle">Exportar juego para iOS</strong><small>Proyecto Xcode · Simulador iPhone/iPad</small></div>
+          <button type="button" class="icon-btn" id="iosExportClose" aria-label="Cerrar">✕</button>
+        </header>
+        <div class="web-export-body">
+          <p class="muted android-export-note">Genera un proyecto Xcode autónomo con el juego dentro de <code>ios/ProbonGame/www</code>, sin Studio ni servidor. Incluye compilación reproducible para el Simulador y los ajustes para firmar la distribución con tu cuenta de Apple.</p>
+          <div id="iosExportSummary"></div>
+          <div class="android-export-form">
+            <label class="android-export-field"><span>Nombre de la app</span><input id="iosExportAppName" type="text" maxlength="60" spellcheck="false" autocomplete="off"></label>
+            <label class="android-export-field"><span>Identificador (bundle ID)</span><input id="iosExportBundleId" type="text" maxlength="155" spellcheck="false" autocomplete="off" placeholder="com.probon.game.mijuego"></label>
+            <label class="android-export-field"><span>Orientación</span><select id="iosExportOrientation">${IOS_ORIENTATIONS.map((entry) => `<option value="${entry.id}">${esc(entry.label)}</option>`).join('')}</select></label>
+            <label class="android-export-field"><span>Zonas seguras</span><select id="iosExportSafeAreas">${IOS_SAFE_AREAS.map((entry) => `<option value="${entry.id}">${esc(entry.label)}</option>`).join('')}</select></label>
+            <label class="android-export-field"><span>Versión (CFBundleShortVersionString)</span><input id="iosExportVersionName" type="text" maxlength="40" spellcheck="false" autocomplete="off" placeholder="1.0.0"></label>
+            <label class="android-export-field"><span>Compilación (CFBundleVersion)</span><input id="iosExportBuildNumber" type="number" min="1" step="1" inputmode="numeric"></label>
+            <label class="android-export-field"><span>Equipo de desarrollo (Team ID)</span><input id="iosExportTeamId" type="text" maxlength="10" spellcheck="false" autocomplete="off" placeholder="ABCDE12345"></label>
+            <label class="android-export-field"><span>Estilo de firma</span><select id="iosExportSigningStyle">${IOS_SIGNING_STYLES.map((entry) => `<option value="${entry.id}">${esc(entry.label)}</option>`).join('')}</select></label>
+            <label class="android-export-field"><span>Perfil de aprovisionamiento</span><input id="iosExportProvisioningProfile" type="text" maxlength="120" spellcheck="false" autocomplete="off"></label>
+            <label class="android-export-field"><span>Identidad de firma</span><input id="iosExportSigningIdentity" type="text" maxlength="80" spellcheck="false" autocomplete="off" placeholder="Apple Development / Apple Distribution"></label>
+          </div>
+          <p class="muted android-export-note">Compilación para Simulador: macOS con Xcode (o flujo de Actions en macOS). La distribución firmada (IPA/App Store) necesita cuenta Apple Developer, Team ID, certificado y perfil de aprovisionamiento; el proyecto guarda los ajustes sin claves.</p>
+          <div id="iosExportMissing"></div>
+          <div id="iosExportErrors"></div>
+          <p class="muted" id="iosExportStatus"></p>
+        </div>
+        <footer class="web-export-actions">
+          <button type="button" class="btn ghost" id="iosExportCancel" data-focusable>Cancelar</button>
+          <button type="button" class="btn accent" id="iosExportDownload" data-focusable>Descargar proyecto iOS</button>
+        </footer>
+      </section>
+    `;
+    const host = this.root || document.getElementById('app') || document.body;
+    host.appendChild(dialog);
+    this._iosExportDialog = dialog;
+    dialog.addEventListener('input', () => this._refreshIosExportDialog());
+    dialog.addEventListener('change', () => this._refreshIosExportDialog());
+    for (const node of dialog.querySelectorAll('[data-ios-export-close], #iosExportClose, #iosExportCancel')) {
+      node.onclick = () => this.closeIosGameExport();
+    }
+    const download = dialog.querySelector('#iosExportDownload');
+    if (download) download.onclick = () => { this._downloadIosGameExport().catch(() => {}); };
+    return dialog;
+  }
+
+  closeIosGameExport() {
+    if (this._iosExportDialog) this._iosExportDialog.classList.add('hidden');
+  }
+
+  openIosGameExport() {
+    const dialog = this._iosExportDialogEl();
+    if (!dialog) return null;
+    const project = this.buildProject();
+    const report = analyzeWebGameExport(project);
+    this._iosExportProject = project;
+    this._iosExportReport = report;
+    const defaults = defaultIosConfig({ name: report.name, slug: report.slug });
+    const setValue = (selector, value) => {
+      const input = dialog.querySelector(selector);
+      if (input) input.value = String(value ?? '');
+    };
+    setValue('#iosExportAppName', defaults.appName);
+    setValue('#iosExportBundleId', defaults.bundleId);
+    setValue('#iosExportOrientation', defaults.orientation);
+    setValue('#iosExportSafeAreas', defaults.safeAreas);
+    setValue('#iosExportVersionName', defaults.versionName);
+    setValue('#iosExportBuildNumber', defaults.buildNumber);
+    setValue('#iosExportTeamId', defaults.teamId);
+    setValue('#iosExportSigningStyle', defaults.signingStyle);
+    setValue('#iosExportProvisioningProfile', defaults.provisioningProfile);
+    setValue('#iosExportSigningIdentity', defaults.signingIdentity);
+    const summary = dialog.querySelector('#iosExportSummary');
+    const s = report.summary;
+    const rows = [];
+    if (report.mode === PROJECT_MODE_COLONY) {
+      rows.push(`<div class="stat-line"><span>Juego</span><b>Colonia · ${s.items} ítems · ${s.recipes} recetas</b></div>`);
+    } else {
+      rows.push(`<div class="stat-line"><span>Juego</span><b>2D con escenas · ${s.scenes} de ${s.totalScenes} escenas</b></div>`);
+    }
+    rows.push(`<div class="stat-line"><span>Recursos</span><b>${s.images} imagen(es) · ${s.frames} cuadros · ${s.scripts} script(s)</b></div>`);
+    rows.push('<div class="stat-line"><span>Simulador</span><b>App sin firmar · Xcode en macOS</b></div>');
+    rows.push('<div class="stat-line"><span>Distribución firmada</span><b>Requiere cuenta Apple Developer, certificado y perfil</b></div>');
+    if (summary) summary.innerHTML = rows.join('');
+    dialog.classList.remove('hidden');
+    this._refreshIosExportDialog();
+    return report;
+  }
+
+  _refreshIosExportDialog() {
+    const dialog = this._iosExportDialog;
+    if (!dialog) return null;
+    const report = this._iosExportReport || { name: '', slug: '', missing: [], ok: false, summary: null };
+    const defaults = defaultIosConfig({ name: report.name, slug: report.slug });
+    const raw = {
+      appName: dialog.querySelector('#iosExportAppName')?.value ?? '',
+      bundleId: dialog.querySelector('#iosExportBundleId')?.value ?? '',
+      orientation: dialog.querySelector('#iosExportOrientation')?.value ?? defaults.orientation,
+      safeAreas: dialog.querySelector('#iosExportSafeAreas')?.value ?? defaults.safeAreas,
+      versionName: dialog.querySelector('#iosExportVersionName')?.value ?? '',
+      buildNumber: dialog.querySelector('#iosExportBuildNumber')?.value ?? '',
+      teamId: dialog.querySelector('#iosExportTeamId')?.value ?? defaults.teamId,
+      signingStyle: dialog.querySelector('#iosExportSigningStyle')?.value ?? defaults.signingStyle,
+      provisioningProfile: dialog.querySelector('#iosExportProvisioningProfile')?.value ?? '',
+      signingIdentity: dialog.querySelector('#iosExportSigningIdentity')?.value ?? '',
+    };
+    const normalized = normalizeIosConfig(raw, defaults);
+    const missing = Array.isArray(report.missing) ? report.missing : [];
+    const missingBox = dialog.querySelector('#iosExportMissing');
+    if (missingBox) {
+      missingBox.innerHTML = missing.length
+        ? `<h3>Referencias faltantes (${missing.length})</h3><ul class="web-export-list">${missing.map((item) => `<li>${esc(item.message)}</li>`).join('')}</ul><p class="muted">Corrige estas referencias antes de exportar el proyecto iOS.</p>`
+        : '<p class="web-export-ok">Sin referencias faltantes.</p>';
+    }
+    const errorsBox = dialog.querySelector('#iosExportErrors');
+    if (errorsBox) {
+      errorsBox.innerHTML = normalized.errors.length
+        ? `<h3>Revisa la configuración</h3><ul class="web-export-list">${normalized.errors.map((message) => `<li>${esc(message)}</li>`).join('')}</ul>`
+        : '';
+    }
+    const valid = normalized.ok && !!report.ok && !missing.length;
+    const download = dialog.querySelector('#iosExportDownload');
+    if (download) download.disabled = !valid || !!this._iosExportBusy;
+    const status = dialog.querySelector('#iosExportStatus');
+    if (status) {
+      status.textContent = valid
+        ? `Listo: ${normalized.config.bundleId} · versión ${normalized.config.versionName} (${normalized.config.buildNumber}) · simulador en macOS y ajustes de firma.`
+        : 'Corrige la configuración o las referencias faltantes para descargar.';
+    }
+    this._iosExportConfig = normalized.config;
+    this._iosExportValid = valid;
+    return normalized;
+  }
+
+  async _downloadIosGameExport() {
+    if (this._iosExportBusy) return false;
+    const dialog = this._iosExportDialog;
+    const project = this._iosExportProject;
+    const report = this._iosExportReport;
+    if (!dialog || !project || !report || !report.ok) return false;
+    const normalized = this._refreshIosExportDialog();
+    if (!normalized || !normalized.ok) return false;
+    const status = dialog.querySelector('#iosExportStatus');
+    const button = dialog.querySelector('#iosExportDownload');
+    this._iosExportBusy = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = 'Cargando el runtime y generando el proyecto iOS…';
+    try {
+      const moduleSources = await loadWebGameRuntimeSources(report.mode);
+      const webGame = buildWebGameExport(project, { moduleSources, persist: true });
+      if (!webGame.ok) {
+        if (status) status.textContent = 'Hay referencias faltantes; corrígelas y vuelve a intentarlo.';
+        return false;
+      }
+      const built = buildGameIosProject(webGame, normalized.config);
+      if (!built.ok) {
+        if (status) status.textContent = `No se pudo generar el proyecto iOS: ${built.errors[0] || 'error'}`;
+        return false;
+      }
+      if (!downloadIosProject(built)) throw new Error('el navegador no permitió descargar el archivo');
+      if (status) status.textContent = `Descargado ${built.filename}.`;
+      this.onToast?.(`Proyecto iOS exportado: ${built.filename} (${exportSizeLabel(built.size)})`);
+      this.log?.(`Proyecto iOS exportado: ${built.filename} · ${built.files.length} archivo(s) · ${exportSizeLabel(built.size)} · ${built.config.bundleId} ${built.config.versionName} (${built.config.buildNumber}).`, 'ok');
+      this.onApplied?.('Proyecto iOS exportado', 'exportar');
+      this.closeIosGameExport();
+      return true;
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (status) status.textContent = `No se pudo exportar: ${message}`;
+      this.onToast?.(`No se pudo exportar el proyecto iOS: ${message}`);
+      this.log?.(`Exportación iOS fallida: ${message}`, 'err');
+      return false;
+    } finally {
+      this._iosExportBusy = false;
+      if (button && this._iosExportDialog && !this._iosExportDialog.classList.contains('hidden')) {
+        button.disabled = !this._iosExportValid;
+      }
+    }
+  }
+
+  _desktopExportDialogEl() {
+    if (typeof document === 'undefined') return null;
+    if (this._desktopExportDialog && this._desktopExportDialog.isConnected) return this._desktopExportDialog;
+    const dialog = document.createElement('section');
+    dialog.id = 'studioDesktopExportDialog';
+    dialog.className = 'web-export-dialog android-export-dialog desktop-export-dialog hidden';
+    dialog.setAttribute('role', 'dialog');
+    dialog.setAttribute('aria-modal', 'true');
+    dialog.setAttribute('aria-labelledby', 'desktopExportTitle');
+    dialog.innerHTML = `
+      <div class="web-export-backdrop" data-desktop-export-close></div>
+      <section class="web-export-panel">
+        <header class="web-export-head">
+          <div><strong id="desktopExportTitle">Exportar juego para escritorio</strong><small>Windows, macOS y Linux · ventana propia</small></div>
+          <button type="button" class="icon-btn" id="desktopExportClose" aria-label="Cerrar">✕</button>
+        </header>
+        <div class="web-export-body">
+          <p class="muted android-export-note">Genera un proyecto Electron autónomo con el juego dentro de <code>desktop/app</code>, ventana propia, protocolo local sin red y perfiles para Windows, macOS y Linux. Incluye compilaciones de prueba y firmadas con errores claros de empaquetado.</p>
+          <div id="desktopExportSummary"></div>
+          <div class="android-export-form">
+            <label class="android-export-field"><span>Nombre de la app</span><input id="desktopExportAppName" type="text" maxlength="60" spellcheck="false" autocomplete="off"></label>
+            <label class="android-export-field"><span>Identificador (appId)</span><input id="desktopExportAppId" type="text" maxlength="155" spellcheck="false" autocomplete="off" placeholder="com.probon.game.mijuego"></label>
+            <label class="android-export-field"><span>Versión</span><input id="desktopExportVersionName" type="text" maxlength="40" spellcheck="false" autocomplete="off" placeholder="1.0.0"></label>
+            <label class="android-export-field"><span>Ancho de ventana</span><input id="desktopExportWindowWidth" type="number" min="320" max="7680" step="1" inputmode="numeric"></label>
+            <label class="android-export-field"><span>Alto de ventana</span><input id="desktopExportWindowHeight" type="number" min="240" max="4320" step="1" inputmode="numeric"></label>
+          </div>
+          <p class="muted android-export-note">Perfiles: Windows (ZIP / NSIS firmado), macOS (ZIP / DMG firmado y notarizado) y Linux (tar.gz / AppImage y firma GPG). Las credenciales de firma se pasan por variables de entorno o secretos de Actions; el proyecto no guarda claves. Guarda la partida en la carpeta de usuario.</p>
+          <div id="desktopExportMissing"></div>
+          <div id="desktopExportErrors"></div>
+          <p class="muted" id="desktopExportStatus"></p>
+        </div>
+        <footer class="web-export-actions">
+          <button type="button" class="btn ghost" id="desktopExportCancel" data-focusable>Cancelar</button>
+          <button type="button" class="btn accent" id="desktopExportDownload" data-focusable>Descargar proyecto de escritorio</button>
+        </footer>
+      </section>
+    `;
+    const host = this.root || document.getElementById('app') || document.body;
+    host.appendChild(dialog);
+    this._desktopExportDialog = dialog;
+    dialog.addEventListener('input', () => this._refreshDesktopExportDialog());
+    dialog.addEventListener('change', () => this._refreshDesktopExportDialog());
+    for (const node of dialog.querySelectorAll('[data-desktop-export-close], #desktopExportClose, #desktopExportCancel')) {
+      node.onclick = () => this.closeDesktopGameExport();
+    }
+    const download = dialog.querySelector('#desktopExportDownload');
+    if (download) download.onclick = () => { this._downloadDesktopGameExport().catch(() => {}); };
+    return dialog;
+  }
+
+  closeDesktopGameExport() {
+    if (this._desktopExportDialog) this._desktopExportDialog.classList.add('hidden');
+  }
+
+  openDesktopGameExport() {
+    const dialog = this._desktopExportDialogEl();
+    if (!dialog) return null;
+    const project = this.buildProject();
+    const report = analyzeWebGameExport(project);
+    this._desktopExportProject = project;
+    this._desktopExportReport = report;
+    const defaults = defaultDesktopConfig({ name: report.name, slug: report.slug });
+    const setValue = (selector, value) => {
+      const input = dialog.querySelector(selector);
+      if (input) input.value = String(value ?? '');
+    };
+    setValue('#desktopExportAppName', defaults.appName);
+    setValue('#desktopExportAppId', defaults.appId);
+    setValue('#desktopExportVersionName', defaults.versionName);
+    setValue('#desktopExportWindowWidth', defaults.windowWidth);
+    setValue('#desktopExportWindowHeight', defaults.windowHeight);
+    const summary = dialog.querySelector('#desktopExportSummary');
+    const s = report.summary;
+    const rows = [];
+    if (report.mode === PROJECT_MODE_COLONY) {
+      rows.push(`<div class="stat-line"><span>Juego</span><b>Colonia · ${s.items} ítems · ${s.recipes} recetas</b></div>`);
+    } else {
+      rows.push(`<div class="stat-line"><span>Juego</span><b>2D con escenas · ${s.scenes} de ${s.totalScenes} escenas</b></div>`);
+    }
+    rows.push(`<div class="stat-line"><span>Recursos</span><b>${s.images} imagen(es) · ${s.frames} cuadros · ${s.scripts} script(s)</b></div>`);
+    rows.push('<div class="stat-line"><span>Perfiles</span><b>Windows · macOS · Linux</b></div>');
+    rows.push(`<div class="stat-line"><span>Ventana</span><b>${defaults.windowWidth} × ${defaults.windowHeight} · título «${esc(defaults.appName)}»</b></div>`);
+    rows.push('<div class="stat-line"><span>Compilaciones</span><b>Test sin firma y firmadas con credenciales externas</b></div>');
+    if (summary) summary.innerHTML = rows.join('');
+    dialog.classList.remove('hidden');
+    this._refreshDesktopExportDialog();
+    return report;
+  }
+
+  _refreshDesktopExportDialog() {
+    const dialog = this._desktopExportDialog;
+    if (!dialog) return null;
+    const report = this._desktopExportReport || { name: '', slug: '', missing: [], ok: false, summary: null };
+    const defaults = defaultDesktopConfig({ name: report.name, slug: report.slug });
+    const raw = {
+      appName: dialog.querySelector('#desktopExportAppName')?.value ?? '',
+      appId: dialog.querySelector('#desktopExportAppId')?.value ?? '',
+      versionName: dialog.querySelector('#desktopExportVersionName')?.value ?? '',
+      windowWidth: dialog.querySelector('#desktopExportWindowWidth')?.value ?? '',
+      windowHeight: dialog.querySelector('#desktopExportWindowHeight')?.value ?? '',
+    };
+    const normalized = normalizeDesktopConfig(raw, defaults);
+    const missing = Array.isArray(report.missing) ? report.missing : [];
+    const missingBox = dialog.querySelector('#desktopExportMissing');
+    if (missingBox) {
+      missingBox.innerHTML = missing.length
+        ? `<h3>Referencias faltantes (${missing.length})</h3><ul class="web-export-list">${missing.map((item) => `<li>${esc(item.message)}</li>`).join('')}</ul><p class="muted">Corrige estas referencias antes de exportar el proyecto de escritorio.</p>`
+        : '<p class="web-export-ok">Sin referencias faltantes.</p>';
+    }
+    const errorsBox = dialog.querySelector('#desktopExportErrors');
+    if (errorsBox) {
+      errorsBox.innerHTML = normalized.errors.length
+        ? `<h3>Revisa la configuración</h3><ul class="web-export-list">${normalized.errors.map((message) => `<li>${esc(message)}</li>`).join('')}</ul>`
+        : '';
+    }
+    const valid = normalized.ok && !!report.ok && !missing.length;
+    const download = dialog.querySelector('#desktopExportDownload');
+    if (download) download.disabled = !valid || !!this._desktopExportBusy;
+    const status = dialog.querySelector('#desktopExportStatus');
+    if (status) {
+      status.textContent = valid
+        ? `Listo: ${normalized.config.appId} · versión ${normalized.config.versionName} · perfiles Windows, macOS y Linux · ventana ${normalized.config.windowWidth}×${normalized.config.windowHeight}.`
+        : 'Corrige la configuración o las referencias faltantes para descargar.';
+    }
+    this._desktopExportConfig = normalized.config;
+    this._desktopExportValid = valid;
+    return normalized;
+  }
+
+  async _downloadDesktopGameExport() {
+    if (this._desktopExportBusy) return false;
+    const dialog = this._desktopExportDialog;
+    const project = this._desktopExportProject;
+    const report = this._desktopExportReport;
+    if (!dialog || !project || !report || !report.ok) return false;
+    const normalized = this._refreshDesktopExportDialog();
+    if (!normalized || !normalized.ok) return false;
+    const status = dialog.querySelector('#desktopExportStatus');
+    const button = dialog.querySelector('#desktopExportDownload');
+    this._desktopExportBusy = true;
+    if (button) button.disabled = true;
+    if (status) status.textContent = 'Cargando el runtime y generando el proyecto de escritorio…';
+    try {
+      const moduleSources = await loadWebGameRuntimeSources(report.mode);
+      const webGame = buildWebGameExport(project, { moduleSources, persist: true });
+      if (!webGame.ok) {
+        if (status) status.textContent = 'Hay referencias faltantes; corrígelas y vuelve a intentarlo.';
+        return false;
+      }
+      const built = buildGameDesktopProject(webGame, normalized.config);
+      if (!built.ok) {
+        if (status) status.textContent = `No se pudo generar el proyecto de escritorio: ${built.errors[0] || 'error'}`;
+        return false;
+      }
+      if (!downloadDesktopProject(built)) throw new Error('el navegador no permitió descargar el archivo');
+      if (status) status.textContent = `Descargado ${built.filename}.`;
+      this.onToast?.(`Proyecto de escritorio exportado: ${built.filename} (${exportSizeLabel(built.size)})`);
+      this.log?.(`Proyecto de escritorio exportado: ${built.filename} · ${built.files.length} archivo(s) · ${exportSizeLabel(built.size)} · ${built.config.appId} ${built.config.versionName}.`, 'ok');
+      this.onApplied?.('Proyecto de escritorio exportado', 'exportar');
+      this.closeDesktopGameExport();
+      return true;
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (status) status.textContent = `No se pudo exportar: ${message}`;
+      this.onToast?.(`No se pudo exportar el proyecto de escritorio: ${message}`);
+      this.log?.(`Exportación de escritorio fallida: ${message}`, 'err');
+      return false;
+    } finally {
+      this._desktopExportBusy = false;
+      if (button && this._desktopExportDialog && !this._desktopExportDialog.classList.contains('hidden')) {
+        button.disabled = !this._desktopExportValid;
+      }
+    }
+  }
+
   loadProject() {
     const project = this.store.load();
     if (!project) {
@@ -3693,8 +4929,14 @@ export class Studio {
   applyProject(project, options = {}) {
     if (!project || typeof project !== 'object') return;
     if (this.testSession?.active) this.stopTest();
+    this.learnGame = typeof project.learnGame === 'string' ? project.learnGame : '';
     try {
       const resourceLib = this._loadProjectResources(project);
+      this.extensionState = normalizeProjectExtensions(project.extensions);
+      if (typeof this._applyExtensionRuntime === 'function') {
+        try { this._applyExtensionRuntime(); }
+        catch (err) { this.log(`Extensiones: ${err.message}`, 'err'); }
+      }
       const currentMode = normalizeProjectMode(this.game?.mode);
       const entryMode = this.library?.get?.(this.projectId)?.mode;
       const projectMode = normalizeProjectMode(project.mode ?? entryMode ?? currentMode);
@@ -3819,6 +5061,7 @@ export class Studio {
         if (customScript?.code && this.mods) this._setCustomModCode(customScript.code);
       }
       this.game._hudDirty = true;
+      this._syncGuideButton?.();
       if (!options.silent) {
         this.log(`Proyecto cargado: ${this.projectName}.`, 'ok');
         this.onToast(blank

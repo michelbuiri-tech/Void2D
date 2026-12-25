@@ -16,6 +16,9 @@ import { importJsonByKind, importAtlasSheet, gridAtlas, validateExternalAtlas } 
 import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
+import { ScriptRuntime } from '../scripting/probon-script.js';
+import { ScriptDebugSession, ScriptBreakpoints } from '../scripting/script-debugger.js';
+import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
 import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '../ui/sdf-font.js';
 import { icon } from '../ui/icons.js';
 import { localPointer, localDelta } from '../ui/orientation.js';
@@ -24,6 +27,12 @@ import { runNetSimCommand } from '../net/client.js';
 import { loadTestResultLine, parseLoadTestCommand } from '../net/load-test.js';
 import { runLoadTest as runLoadTestHttp } from '../net/load-test-client.js';
 import { normalizeSessionStats, formatStatValue } from '../core/session-stats.js';
+import {
+  PerfSession, PERF_SESSION_SEED, PERF_SESSION_WARMUP_S, PERF_SESSION_DURATION_S,
+  PERF_FPS_TARGET, PERF_DRAW_CALL_BUDGET,
+  comparePerfReports, perfCompareRows, perfReportToLines, perfSpriteBudget,
+  parsePerfReports, downloadPerfReport, formatPerfValue, perfReportKey,
+} from '../core/perf-session.js';
 import {
   AUDIO_CHANNEL_LABELS, CONSOLE_TAB_IDS, TILE_SUGGESTIONS, commandUsage,
   completeConsoleInput, consoleSuggestions, helpLines, loadConsoleHistory, parseTileName,
@@ -94,7 +103,7 @@ const PROFILE_TABS = {
   script: 'Scripting y mods por capas con ProbonScript, hot-reload y validación.',
   importar: 'Integración con Tiled, LDtk, reimportación real de PNG/atlas de Aseprite y TexturePacker, Spine y DragonBones.',
   consola: 'Consola en runtime y REPL del lenguaje de scripting.',
-  perfil: 'Perfilador por sistema, memoria, estadísticas de sesión y récord.',
+  perfil: 'Perfilador por sistema, memoria, sesión de rendimiento reproducible por dispositivo, estadísticas de sesión y récord.',
   inspector: 'Inspector de entidades ECS en tiempo real.',
 };
 
@@ -207,7 +216,16 @@ export class Editor {
     this.consoleMuteVolume = null;
     this.fpsMeasure = null;
     this.currentModId = BUILTIN_MOD_ID;
+    this.scriptBreakpoints = new ScriptBreakpoints();
+    this.scriptDebug = null;
+    this.scriptDebugReport = null;
+    this._scriptDebugPanel = null;
     this.stressIds = [];
+    // Sesión de rendimiento reproducible e informes comparables por dispositivo.
+    this.perfSession = null;
+    this.perfLastReport = null;
+    this.perfReports = [];
+    this.perfImportError = '';
     this.inspectedId = this.game.playerId;
     this.particlePreview = null;
     this.profileTimer = 0;
@@ -473,6 +491,9 @@ export class Editor {
   close() {
     if (!this.openState) return;
     this._teardownTab();
+    const perf = this.perfSession;
+    this.perfSession = null;
+    if (perf && typeof perf.cancel === 'function') perf.cancel();
     this.openState = false;
     this.root?.classList.add('hidden');
     document.getElementById('app')?.classList.remove('editor-open');
@@ -511,6 +532,14 @@ export class Editor {
     this.mapPhysics?.onTabHidden();
     this.particlePreview = null;
     this._hideMapCursor();
+    if (this.tab === 'script') {
+      if (this.scriptDebug) {
+        const session = this.scriptDebug;
+        this.scriptDebug = null;
+        session.stop();
+      }
+      this._scriptDebugPanel = null;
+    }
   }
 
   showTab(id) {
@@ -1920,7 +1949,10 @@ export class Editor {
       </div>
       <div class="editor-section">
         <h3>ProbonScript</h3>
-        <textarea id="scriptCode" class="code-editor" style="min-height:230px" spellcheck="false" placeholder="// Edita el mod y aplica..."></textarea>
+        <div class="code-debug-wrap">
+          <div class="code-debug-gutter" id="scriptGutter" aria-label="Líneas del script: toca un número para marcar un punto de interrupción"></div>
+          <textarea id="scriptCode" class="code-editor" style="min-height:230px" spellcheck="false" placeholder="// Edita el mod y aplica..."></textarea>
+        </div>
         <div id="scriptSuggest" class="tool-row" style="margin-top:6px"></div>
         <div class="tool-row">
           <button type="button" class="btn accent small" id="scriptApply" data-focusable>Validar y aplicar · hot reload</button>
@@ -1928,6 +1960,10 @@ export class Editor {
           <button type="button" class="btn ghost small" id="scriptSample" data-focusable>Ver ejemplo</button>
         </div>
         <p class="muted" id="scriptStatus"></p>
+      </div>
+      <div class="editor-section">
+        <h3>Depurar paso a paso</h3>
+        <div id="scriptDebugger"></div>
       </div>
     `;
     const sel = this.bodyEl.querySelector('#modSel');
@@ -1938,10 +1974,20 @@ export class Editor {
     const setMod = (id) => {
       this.currentModId = id;
       const m = this.mods.get(id);
+      this._stopScriptDebug();
+      this.scriptDebugReport = null;
       if (ta) ta.value = m ? m.source : '';
-      if (status) status.textContent = m?.error ? `Error de carga: ${m.error}` : '';
+      const storedErr = m && this.mods.errors && typeof this.mods.errors.get === 'function' ? this.mods.errors.get(id) : null;
+      const errText = m?.error || (storedErr ? storedErr.message : '');
+      if (status) status.textContent = errText ? `Error: ${errText}` : '';
       if (info) info.textContent = m ? `${m.file} · capa ${m.layer} · ${m.enabled ? 'activo' : 'inactivo'}` : 'Sin mods';
       this._updateScriptSuggestions();
+      this._scriptDebugPanel?.refresh();
+      this._scriptDebugPanel?.render(null);
+      if (errText) {
+        const line = Number(storedErr?.line) || this._scriptErrorLine(errText);
+        if (line) this._scriptDebugPanel?.highlightLine(line);
+      }
     };
     const insertSuggestion = (text) => {
       if (!ta) return;
@@ -1952,6 +1998,7 @@ export class Editor {
       ta.focus();
       ta.setSelectionRange(pos, pos);
       this._updateScriptSuggestions();
+      this._scriptDebugPanel?.refreshGutter();
     };
     this._updateScriptSuggestions = () => {
       if (!suggestions || !ta) return;
@@ -1973,6 +2020,25 @@ export class Editor {
       ta.addEventListener('click', () => this._updateScriptSuggestions());
       ta.addEventListener('keyup', () => this._updateScriptSuggestions());
     }
+    if (this._scriptDebugPanel) this._scriptDebugPanel.dispose();
+    this._scriptDebugPanel = null;
+    const debugHost = this.bodyEl.querySelector('#scriptDebugger');
+    if (debugHost && ta) {
+      this._scriptDebugPanel = new ScriptDebugPanel({
+        container: debugHost,
+        textarea: ta,
+        gutter: this.bodyEl.querySelector('#scriptGutter'),
+        breakpoints: this.scriptBreakpoints,
+        getFile: () => this._currentScriptFile(),
+        start: () => this._startScriptDebug(),
+        step: () => this._stepScriptDebug(),
+        continueRun: () => this._continueScriptDebug(),
+        pause: () => this._pauseScriptDebug(),
+        stop: () => this._stopScriptDebug(),
+        onToast: (m) => this.onToast(m),
+        onReport: (report) => this._recordScriptDebugReport(report),
+      });
+    }
     setMod(this.currentModId);
     this.bodyEl.querySelector('#scriptApply')?.addEventListener('click', () => {
       const m = this.mods.get(this.currentModId);
@@ -1985,6 +2051,14 @@ export class Editor {
         } catch (err) { /* almacenamiento no disponible */ }
       }
       if (status) status.textContent = ok ? 'Aplicado en caliente. El mod está activo.' : `Error: ${updated?.error || 'no se pudo cargar'}`;
+      if (ok) {
+        // El script corregido queda listo para volver a depurar con los mismos puntos.
+        if (this.scriptDebug) this._resetScriptDebug();
+      } else {
+        const err = this.mods.errors && typeof this.mods.errors.get === 'function' ? this.mods.errors.get(m.id) : null;
+        const line = Number(err?.line) || this._scriptErrorLine(updated?.error);
+        if (line) this._scriptDebugPanel?.highlightLine(line);
+      }
       this.onToast(ok ? `Mod recargado: ${m.name}` : `Error en ${m.name}: ${updated?.error}`);
       if (ok) this.onApplied?.(`Mod recargado: ${m.name}`);
       if (info) info.textContent = `${updated.file} · capa ${updated.layer} · ${updated.enabled ? 'activo' : 'inactivo'}`;
@@ -1994,17 +2068,17 @@ export class Editor {
       const m = this.mods.get(this.currentModId);
       if (m && ta) { ta.value = m.source; this.onToast('Cambios descartados.'); }
       this._updateScriptSuggestions();
+      this._scriptDebugPanel?.refreshGutter();
     });
     this.bodyEl.querySelector('#scriptSample')?.addEventListener('click', () => {
       const m = this.mods.get(this.currentModId);
       if (m && ta) { ta.value = m.source; this.onToast('Source actual mostrado.'); }
+      this._scriptDebugPanel?.refreshGutter();
     });
     this.bodyEl.querySelector('#modNew')?.addEventListener('click', () => {
       if (this.mods.get('custom')) {
-        this.currentModId = 'custom';
-        const s = this.mods.get('custom');
-        if (ta) ta.value = s.source;
-        if (sel) { sel.value = 'custom'; }
+        if (sel) sel.value = 'custom';
+        setMod('custom');
         this.onToast('Mod personalizado seleccionado.');
         return;
       }
@@ -2017,6 +2091,89 @@ export class Editor {
         this.onToast(`No se pudo crear el mod: ${this.mods.get('custom')?.error || 'error'}`);
       }
     });
+  }
+
+  _currentScriptFile() {
+    const mod = this.mods && typeof this.mods.get === 'function' ? this.mods.get(this.currentModId) : null;
+    return mod?.file || `mods/${this.currentModId || 'mod'}.pbs`;
+  }
+
+  _scriptErrorLine(text) {
+    const m = String(text || '').match(/:(\d+)(?::\d+)?/);
+    const n = m ? Number(m[1]) : 0;
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  _startScriptDebug() {
+    const mod = this.mods && typeof this.mods.get === 'function' ? this.mods.get(this.currentModId) : null;
+    const ta = this.bodyEl?.querySelector('#scriptCode');
+    if (!mod || !ta) {
+      this.onToast('No hay mod para depurar.');
+      return null;
+    }
+    this._stopScriptDebug();
+    const runtime = typeof this.mods.createDebugRuntime === 'function'
+      ? this.mods.createDebugRuntime(mod.id)
+      : new ScriptRuntime({ filename: mod.file, game: this.game });
+    if (!runtime) return null;
+    const session = new ScriptDebugSession(runtime, {
+      source: ta.value,
+      file: mod.file,
+      breakpoints: this.scriptBreakpoints,
+    });
+    this.scriptDebug = session;
+    const report = session.begin({ pauseOnEntry: true });
+    return this._recordScriptDebugReport(report);
+  }
+
+  _stepScriptDebug() {
+    if (!this.scriptDebug) return null;
+    return this._recordScriptDebugReport(this.scriptDebug.step());
+  }
+
+  _continueScriptDebug() {
+    if (!this.scriptDebug) return null;
+    const session = this.scriptDebug;
+    const pending = session.continueAsync();
+    if (pending && typeof pending.then === 'function') {
+      return pending.then((report) => {
+        if (this.scriptDebug !== session) return report;
+        return this._recordScriptDebugReport(report);
+      });
+    }
+    return this._recordScriptDebugReport(pending);
+  }
+
+  _pauseScriptDebug() {
+    if (!this.scriptDebug) return null;
+    return this._recordScriptDebugReport(this.scriptDebug.pause());
+  }
+
+  _stopScriptDebug() {
+    const session = this.scriptDebug;
+    this.scriptDebug = null;
+    if (!session) return null;
+    return session.stop();
+  }
+
+  _resetScriptDebug() {
+    this._stopScriptDebug();
+    this.scriptDebugReport = null;
+    this._scriptDebugPanel?.reset();
+  }
+
+  _recordScriptDebugReport(report) {
+    if (!report) return report;
+    this.scriptDebugReport = report;
+    const status = this.bodyEl?.querySelector('#scriptStatus');
+    if (status) {
+      if (report.state === 'error' && report.error) {
+        status.textContent = `Error en ${report.error.file || this._currentScriptFile()}:${report.error.line || 0} · ${report.error.message}`;
+      } else if (report.state === 'done') {
+        status.textContent = 'Depuración completada sin errores.';
+      }
+    }
+    return report;
   }
 
   _updateScriptSuggestions() {}
@@ -3954,6 +4111,18 @@ export class Editor {
         </div>
       </div>
       <div class="editor-section">
+        <h3>Sesión de rendimiento reproducible</h3>
+        <div id="perfSessionStatus" class="log-list" style="max-height:200px"></div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="perfRun" data-focusable>Medir rendimiento</button>
+          <button type="button" class="btn ghost small" id="perfStop" data-focusable>Detener</button>
+          <button type="button" class="btn ghost small" id="perfExport" data-focusable>Exportar informe</button>
+          <input type="file" id="perfImport" accept=".json,application/json" multiple aria-label="Comparar informes de rendimiento">
+        </div>
+        <div id="perfCompare" class="log-list" style="max-height:220px"></div>
+        <p class="muted">Semilla fija ${PERF_SESSION_SEED}, calentamiento ${PERF_SESSION_WARMUP_S} s y ${PERF_SESSION_DURATION_S} s por fase: 10 000 sprites, cambios de escena y ciclos de carga. Se contrasta con ${PERF_FPS_TARGET} FPS y ${PERF_DRAW_CALL_BUDGET} llamadas de dibujo en Android, iPhone y portátil; lo que falte se marca sin medir.</p>
+      </div>
+      <div class="editor-section">
         <h3>Estadísticas del proyecto</h3>
         <div id="sessionStats" class="log-list" style="max-height:190px"></div>
         <p class="muted">Se guardan por proyecto. Cada partida nueva empieza desde cero sin borrar el récord.</p>
@@ -3969,6 +4138,31 @@ export class Editor {
     this.bodyEl.querySelector('#profRefresh')?.addEventListener('click', () => this.renderProfile());
     this.bodyEl.querySelector('#profStress')?.addEventListener('click', () => { this.runSpriteStress(10000); this.renderProfile(); });
     this.bodyEl.querySelector('#profClear')?.addEventListener('click', () => { this.clearStress(); this.renderProfile(); });
+    this.bodyEl.querySelector('#perfRun')?.addEventListener('click', () => { this.startPerfSession(); });
+    this.bodyEl.querySelector('#perfStop')?.addEventListener('click', () => { this.stopPerfSession(); });
+    this.bodyEl.querySelector('#perfExport')?.addEventListener('click', () => { this.exportPerfReport(); });
+    const perfImport = this.bodyEl.querySelector('#perfImport');
+    perfImport?.addEventListener('change', () => {
+      const files = Array.from(perfImport.files || []);
+      if (!files.length) return;
+      const readFile = (file) => (file && typeof file.text === 'function'
+        ? file.text()
+        : new Promise((resolve, reject) => {
+          if (typeof FileReader === 'undefined') { reject(new Error('No se puede leer el archivo.')); return; }
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error('No se pudo leer el archivo.'));
+          reader.readAsText(file);
+        }));
+      Promise.all(files.map(readFile)).then((texts) => {
+        for (const text of texts) this._importPerfReportsText(text);
+        perfImport.value = '';
+      }).catch((err) => {
+        this.perfImportError = String(err?.message || err || 'error');
+        this.onToast(`No se pudo leer el informe: ${this.perfImportError}`);
+        this._renderPerfSection();
+      });
+    });
     const resetBtn = this.bodyEl.querySelector('#statsReset');
     resetBtn?.addEventListener('click', () => {
       if (!this.statsResetPending) {
@@ -4061,6 +4255,177 @@ export class Editor {
       d.textContent = `Tiempo ${t.playSeconds.toFixed(0)} s · recolectado ${t.counters.harvested} · fabricado ${t.counters.crafted} · colocado ${t.counters.placed} · muertes ${t.counters.deaths} · kills ${t.counters.kills} · chunks ${this.engine.stream.stats.loaded}`;
       tel.appendChild(d);
     }
+    this._renderPerfSection();
+  }
+
+  // ---------- Sesión de rendimiento e informes ----------
+  startPerfSession(options = {}) {
+    if (!this.engine || !this.engine.ecs) {
+      this.onToast('El motor aún no está listo para medir.');
+      return null;
+    }
+    this.stopPerfSession({ silent: true });
+    const ecs = this.engine.ecs;
+    for (const id of this.stressIds || []) {
+      if (!ecs.alive || ecs.alive[id]) {
+        try { ecs.destroy(id); } catch (err) { /* sprites de estrés ya eliminados */ }
+      }
+    }
+    this.stressIds = [];
+    const session = new PerfSession({
+      engine: this.engine,
+      game: this.game,
+      seed: PERF_SESSION_SEED,
+      warmupSec: options.warmupSec,
+      durationSec: options.durationSec,
+      sceneChangeInterval: options.sceneChangeInterval,
+      loadInterval: options.loadInterval,
+      spriteCount: options.spriteCount,
+      sceneSprites: options.sceneSprites,
+      navigator: options.navigator,
+      onDone: (report) => this._onPerfSessionDone(report),
+    });
+    this.perfSession = session;
+    if (!session.start()) {
+      this.perfSession = null;
+      this.onToast('No se pudo iniciar la sesión de rendimiento.');
+      this._renderPerfSection();
+      return null;
+    }
+    this.perfImportError = '';
+    this.onToast('Sesión de rendimiento iniciada: calentamiento y tres fases medidas.');
+    this._renderPerfSection();
+    return session;
+  }
+
+  stopPerfSession(options = {}) {
+    const session = this.perfSession;
+    this.perfSession = null;
+    if (session && session.state !== 'done' && typeof session.cancel === 'function') session.cancel();
+    if (!options.silent) {
+      this.onToast('Sesión de rendimiento detenida.');
+      this._renderPerfSection();
+    }
+  }
+
+  _advancePerfSession(dt) {
+    const session = this.perfSession;
+    if (!session || typeof session.advance !== 'function') return;
+    try {
+      const state = session.advance(dt);
+      if (state === 'error') {
+        this.perfSession = null;
+        this.onToast(session.error || 'La sesión de rendimiento falló.');
+        this._renderPerfSection();
+      }
+    } catch (err) {
+      this.perfSession = null;
+      try { session.cancel(); } catch (e) { /* ya detenida */ }
+      const message = String(err?.message || err || 'error');
+      this.onToast(`Sesión de rendimiento interrumpida: ${message}`);
+      this._renderPerfSection();
+    }
+  }
+
+  _onPerfSessionDone(report) {
+    this.perfSession = null;
+    this.perfLastReport = report;
+    const list = Array.isArray(this.perfReports) ? this.perfReports.slice() : [];
+    const key = perfReportKey(report);
+    if (!list.some((item) => perfReportKey(item) === key)) list.push(report);
+    this.perfReports = list.slice(-32);
+    const sprites = report?.stages?.sprites;
+    const budget = perfSpriteBudget(sprites, report?.thresholds);
+    const fpsText = formatPerfValue(sprites?.fps, 1);
+    const dcText = formatPerfValue(sprites?.drawCalls, 0);
+    const verdict = budget.pass === true ? 'dentro de presupuesto' : budget.pass === false ? 'fuera de presupuesto' : 'sin medir';
+    this.onToast(`Sesión terminada: ${fpsText} FPS · ${dcText} draw calls en sprites (${verdict}).`);
+    if (this.openState && this.tab === 'perfil') this.renderProfile();
+    else this._renderPerfSection();
+  }
+
+  exportPerfReport() {
+    if (!this.perfLastReport) {
+      this.onToast('Completa una sesión de rendimiento para exportar el informe.');
+      return null;
+    }
+    const result = downloadPerfReport(this.perfLastReport);
+    if (result && result.downloaded) this.onToast(`Informe exportado: ${result.filename}`);
+    else this.onToast('No se pudo descargar el informe.');
+    return result;
+  }
+
+  _importPerfReportsText(text) {
+    const parsed = parsePerfReports(text);
+    if (!parsed.ok) {
+      this.perfImportError = parsed.error || 'Informe no válido.';
+      this.onToast(`Informe no válido: ${this.perfImportError}`);
+      this._renderPerfSection();
+      return parsed;
+    }
+    this.perfImportError = '';
+    const list = Array.isArray(this.perfReports) ? this.perfReports.slice() : [];
+    let added = 0;
+    for (const report of parsed.reports) {
+      const key = perfReportKey(report);
+      if (list.some((item) => perfReportKey(item) === key)) continue;
+      list.push(report);
+      added++;
+    }
+    this.perfReports = list.slice(-32);
+    this.onToast(`Informes cargados: ${added} · comparación actualizada.`);
+    this._renderPerfSection();
+    return parsed;
+  }
+
+  _renderPerfSection() {
+    const statusBox = this.bodyEl?.querySelector('#perfSessionStatus');
+    if (statusBox) {
+      statusBox.innerHTML = '';
+      const lines = [];
+      const session = this.perfSession;
+      if (session && typeof session.progress === 'function') {
+        const p = session.progress();
+        lines.push({
+          text: `Sesión en curso · ${p.label} · faltan ${p.remainingSec.toFixed(1)} s de esta fase`,
+          kind: 'ok',
+        });
+        lines.push({
+          text: `Semilla ${p.seed} · calentamiento ${p.warmupSec} s · duración ${p.durationSec} s por fase · ${p.spriteCount} sprites`,
+          kind: '',
+        });
+        lines.push({ text: `Progreso ${Math.round(p.progress * 100)}% · cuadros medidos en la fase: ${p.stageSamples}`, kind: '' });
+      } else if (this.perfLastReport) {
+        for (const line of perfReportToLines(this.perfLastReport)) lines.push({ text: line, kind: '' });
+      } else {
+        lines.push({ text: 'Sin sesión medida todavía. Pulsa «Medir rendimiento» para lanzar la sesión reproducible.', kind: '' });
+      }
+      if (this.perfImportError) lines.push({ text: `Importación: ${this.perfImportError}`, kind: 'err' });
+      for (const item of lines) {
+        const d = document.createElement('div');
+        d.textContent = item.text;
+        if (item.kind) d.className = item.kind;
+        statusBox.appendChild(d);
+      }
+    }
+    const compareBox = this.bodyEl?.querySelector('#perfCompare');
+    if (compareBox) {
+      compareBox.innerHTML = '';
+      const reports = Array.isArray(this.perfReports) ? this.perfReports : [];
+      const comparison = comparePerfReports(reports);
+      for (const row of perfCompareRows(comparison)) {
+        const d = document.createElement('div');
+        d.textContent = row.text;
+        if (row.kind) d.className = row.kind;
+        compareBox.appendChild(d);
+      }
+    }
+    const runBtn = this.bodyEl?.querySelector('#perfRun');
+    if (runBtn) runBtn.disabled = !!this.perfSession;
+    const stopBtn = this.bodyEl?.querySelector('#perfStop');
+    if (stopBtn) stopBtn.disabled = !this.perfSession;
+    const exportBtn = this.bodyEl?.querySelector('#perfExport');
+    if (exportBtn) exportBtn.disabled = !this.perfLastReport;
   }
 
   // ---------- Inspector ----------
@@ -4199,6 +4564,7 @@ export class Editor {
     const mapActive = this.openState && this.tab === 'mapa';
     this.mapPhysics?.frame(dt, mapActive);
     if (!this.openState) return;
+    if (this.perfSession) this._advancePerfSession(dt);
     if (this.tab === 'rig' || this.tab === 'anim') this.rigLab.update(dt);
     else if (this.tab === 'fisica') this.physicsLab.update(dt);
     else if (this.tab === 'particulas' && this.particlePreview) {

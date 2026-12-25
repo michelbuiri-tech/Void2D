@@ -41,6 +41,15 @@ function copyResourceFields(source, target) {
   return target;
 }
 
+function copyExtensionFields(source, target) {
+  if (!source || !target) return target;
+  if (source.ext && typeof source.ext === 'object') {
+    try { target.ext = JSON.parse(JSON.stringify(source.ext)); }
+    catch (err) { target.ext = { ...source.ext }; }
+  }
+  return target;
+}
+
 function finite(v, fallback) {
   const n = Number(v);
   return Number.isFinite(n) ? n : fallback;
@@ -166,6 +175,8 @@ export class BlankGame {
     this.studioMode = false;
     this.testing = false;
     this.ready = false;
+    this.extensionState = null;
+    this.extensionData = {};
     this._hudDirty = false;
     this.engine = null;
     this.world = null;
@@ -217,6 +228,19 @@ export class BlankGame {
   useProjectKeys(keys = {}) {
     if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey));
     if (keys.projectKey) this.projectKey = String(keys.projectKey);
+  }
+
+  // Estado de extensiones del proyecto (datos compartidos con Studio): los
+  // nodos de extensión leen y escriben aquí sus valores en tiempo de juego.
+  setExtensionState(state = {}) {
+    const raw = state && typeof state === 'object' ? state : {};
+    this.extensionState = raw;
+    this.extensionData = raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : {};
+    return this.extensionData;
+  }
+
+  getExtensionData() {
+    return this.extensionData || {};
   }
 
   // Acciones del proyecto: teclado, mando y controles táctiles.
@@ -374,6 +398,20 @@ export class BlankGame {
     return scene.sprites.find((s) => s.id === scene.controlledId) || scene.sprites[0] || null;
   }
 
+  _extensionComponentsFor(obj) {
+    if (!obj || !obj.ext || typeof obj.ext !== 'object') return null;
+    const ecs = this.ecs;
+    if (!ecs || typeof ecs.hasComponent !== 'function') return null;
+    const components = {};
+    let any = false;
+    for (const [name, values] of Object.entries(obj.ext)) {
+      if (!ecs.hasComponent(name) || !values || typeof values !== 'object') continue;
+      components[name] = values;
+      any = true;
+    }
+    return any ? components : null;
+  }
+
   // Refleja los objetos visibles de la escena activa en el ECS del motor: usa
   // el atlas en vivo (también al reimportar PNG) y muestra la posición de
   // prueba mientras se juega. Al cambiar de escena destruye las entidades que
@@ -381,8 +419,11 @@ export class BlankGame {
   _syncEntities() {
     if (!this.ecs || !this.engine || !this.atlas) return;
     const ecs = this.ecs;
+    const sceneState = this._sceneState();
+    const activeScene = this._activeScene(sceneState);
+    const rawObjects = new Map((Array.isArray(activeScene?.objects) ? activeScene.objects : []).map((obj) => [obj.id, obj]));
     const live = new Set();
-    for (const rec of this._sceneState().sprites) {
+    for (const rec of sceneState.sprites) {
       live.add(rec.id);
       let ent = this._entities.get(rec.id);
       if (ent && !ecs.alive[ent]) {
@@ -395,11 +436,14 @@ export class BlankGame {
       const tx = Math.round(finite(pos.x, 0) * FP);
       const ty = Math.round(finite(pos.y, 0) * FP);
       const turn = rotationToTurn(rec.rotation);
+      const components = this._extensionComponentsFor(rawObjects.get(rec.id));
       if (!ent) {
-        ent = this.engine.spawnSprite({
+        const spawnOptions = {
           x: finite(pos.x, 0), y: finite(pos.y, 0), frame: frameName, rot: turn,
           layer: 1, unlit: 1, shadow: 0, outline: 0,
-        });
+        };
+        if (components) spawnOptions.components = components;
+        ent = this.engine.spawnSprite(spawnOptions);
         if (!ent) continue;
         this._entities.set(rec.id, ent);
         this._entityBySprite.set(ent, rec.id);
@@ -411,6 +455,11 @@ export class BlankGame {
       const sp = ecs.component('sprite');
       const fid = this.atlas.frameId(frameName);
       if (sp.frame[ent] !== fid) ecs.set(ent, 'sprite', { frame: fid });
+      if (components && typeof ecs.has === 'function' && typeof ecs.add === 'function') {
+        for (const [name, values] of Object.entries(components)) {
+          if (!ecs.has(ent, name)) ecs.add(ent, name, values);
+        }
+      }
     }
     for (const [id, ent] of [...this._entities]) {
       if (live.has(id)) continue;
@@ -575,7 +624,7 @@ export class BlankGame {
         collider: { ...normalizeCollider(obj.collider, DEFAULT_COLLIDER) },
         cameraFollow: { ...normalizeCameraFollow(obj.cameraFollow, DEFAULT_CAMERA_FOLLOW) },
       };
-      return copyResourceFields(obj, part);
+      return copyExtensionFields(obj, copyResourceFields(obj, part));
     });
     return { objects, dependencies: [...dependencies] };
   }
@@ -1217,7 +1266,7 @@ export class BlankGame {
         prefabPartId: part.id,
         prefabOverrides: overrides,
       });
-      copyResourceFields(part, newObjects[newObjects.length - 1]);
+      copyExtensionFields(part, copyResourceFields(part, newObjects[newObjects.length - 1]));
     }
     scene.objects.push(...newObjects);
     const rootNewId = idMap.get(rootPart.id);
@@ -1269,7 +1318,7 @@ export class BlankGame {
             prefabId, prefabInstanceId: instanceId, prefabPartId: rootTpl.id,
             prefabOverrides: {},
           };
-          copyResourceFields(rootTpl, rootObj);
+          copyExtensionFields(rootTpl, copyResourceFields(rootTpl, rootObj));
           scene.objects.push(rootObj);
           place.set(rootTpl.id, { obj: rootObj, sceneId: newId });
           changed = true;
@@ -1293,7 +1342,7 @@ export class BlankGame {
               prefabId, prefabInstanceId: instanceId, prefabPartId: tpl.id,
               prefabOverrides: {},
             };
-            copyResourceFields(tpl, newObj);
+            copyExtensionFields(tpl, copyResourceFields(tpl, newObj));
             scene.objects.push(newObj);
             entry = { obj: newObj, sceneId: newId };
             place.set(tpl.id, entry);
@@ -1625,6 +1674,7 @@ export class BlankGame {
 
   _createRuleEnv(sandbox) {
     return {
+      getExtensionData: () => this.getExtensionData(),
       getSceneId: () => {
         const scene = this._activeScene(sandbox.scene);
         return scene ? scene.id : '';

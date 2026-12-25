@@ -17,6 +17,13 @@ import { ProjectLibrary } from './studio/project-library.js';
 import { GameTestSession } from './studio/test-session.js';
 import { normalizeProjectMode, PROJECT_MODE_BLANK } from './studio/project-mode.js';
 import { ProjectChooser } from './ui/project-chooser.js';
+import { LearnGuide } from './ui/learn-guide.js';
+import {
+  buildLearnGameContent, learnGameMeta, learnGameGuide, learnGameCopyName,
+  isLearnGameId, normalizeLearnGameId, learnProjectFingerprint,
+  learnRuleSatisfied, learnResourceReplaced,
+  loadLearnGuideState, saveLearnGuideState,
+} from './game/learn-games.js';
 import { ErrorLocator } from './core/diagnostics.js';
 import { Optimizer } from './core/optimizer.js';
 import {
@@ -63,6 +70,7 @@ let hubPrevPaused = false;
 let hubPrevBlock = false;
 let projectLibrary = null;
 let projectChooser = null;
+let learnGuide = null;
 let statsStore = null;
 let statsStoreProjectId = '';
 let statsSyncLast = 0;
@@ -633,6 +641,228 @@ function createProjectFromChooser(name, mode) {
   audio.ui('click');
   projectLibrary.setLaunch('studio');
   location.reload();
+  return true;
+}
+
+// ---------- Juegos completos para aprender y su guía interactiva ----------
+
+function createLearnGameFromChooser(gameId, typedName = '') {
+  if (!projectLibrary || !studio) return false;
+  const meta = learnGameMeta(gameId);
+  if (!meta) return false;
+  const name = String(typedName || '').trim().slice(0, 40) || meta.defaultName;
+  let project = null;
+  try {
+    const base = studio.newProjectContent(name, PROJECT_MODE_BLANK);
+    project = buildLearnGameContent(meta.id, base);
+  } catch (err) {
+    toast(`No se pudo crear el juego: ${err.message || err}`);
+    return false;
+  }
+  const entry = projectLibrary.create(project, { name, active: true, mode: PROJECT_MODE_BLANK });
+  if (!entry) {
+    toast(projectLibrary.lastError || 'No se pudo crear el juego.');
+    projectChooser?.refresh();
+    audio.ui('close');
+    return false;
+  }
+  const saved = projectLibrary.load(entry.id) || project;
+  saveLearnGuideState({
+    gameId: meta.id,
+    originalId: entry.id,
+    originalName: name,
+    originalFingerprint: learnProjectFingerprint(saved),
+    copyId: '',
+    copyName: '',
+    exported: false,
+    pendingOpen: true,
+  });
+  audio.ui('click');
+  projectLibrary.setLaunch('studio');
+  location.reload();
+  return true;
+}
+
+// Duplica el juego original para practicar: las ediciones de la guía se hacen
+// en la copia y el original queda intacto.
+function createLearnGuideCopy() {
+  if (!projectLibrary || !studio) return null;
+  const state = loadLearnGuideState();
+  const activeId = projectLibrary.activeId ? projectLibrary.activeId() : '';
+  let gameId = state && isLearnGameId(state.gameId) ? normalizeLearnGameId(state.gameId) : '';
+  let originalId = state?.originalId || '';
+  let original = originalId ? projectLibrary.load(originalId) : null;
+  if (!original && activeId) {
+    const activeProject = projectLibrary.load(activeId);
+    if (activeProject && isLearnGameId(activeProject.learnGame)) {
+      original = activeProject;
+      originalId = activeId;
+      gameId = normalizeLearnGameId(activeProject.learnGame);
+    }
+  }
+  if (!original || !gameId) {
+    toast('Abre o crea primero uno de los dos juegos para aprender.');
+    return null;
+  }
+  let clone = null;
+  try { clone = JSON.parse(JSON.stringify(original)); } catch (err) { clone = null; }
+  if (!clone || typeof clone !== 'object') {
+    toast('No se pudo copiar el juego.');
+    return null;
+  }
+  delete clone.savedAt;
+  const copyName = learnGameCopyName(original.name || state?.originalName || learnGameMeta(gameId)?.defaultName || 'Juego');
+  clone.name = copyName;
+  clone.mode = PROJECT_MODE_BLANK;
+  clone.learnGame = gameId;
+  const entry = projectLibrary.create(clone, { name: copyName, active: true, mode: PROJECT_MODE_BLANK });
+  if (!entry) {
+    toast(projectLibrary.lastError || 'No se pudo crear la copia de práctica.');
+    return null;
+  }
+  const fingerprint = learnProjectFingerprint(original);
+  saveLearnGuideState({
+    gameId,
+    originalId,
+    originalName: original.name || state?.originalName || '',
+    originalFingerprint: fingerprint,
+    copyId: entry.id,
+    copyName,
+    exported: false,
+    pendingOpen: true,
+  });
+  audio.ui('click');
+  projectLibrary.setLaunch('studio');
+  location.reload();
+  return entry;
+}
+
+function openLearnGuideCopy() {
+  const state = loadLearnGuideState();
+  if (!state || !state.copyId || !projectLibrary) return false;
+  if (!projectLibrary.get(state.copyId)) {
+    toast('Tu copia de práctica ya no está guardada.');
+    return false;
+  }
+  saveLearnGuideState({ ...state, pendingOpen: true });
+  if (!projectLibrary.setActive(state.copyId)) {
+    toast(projectLibrary.lastError || 'No se pudo abrir la copia.');
+    return false;
+  }
+  audio.ui('click');
+  projectLibrary.setLaunch('studio');
+  location.reload();
+  return true;
+}
+
+function computeLearnGuideStatus() {
+  const state = loadLearnGuideState();
+  const activeId = projectLibrary?.activeId ? projectLibrary.activeId() : '';
+  const activeEntry = activeId && projectLibrary?.get ? projectLibrary.get(activeId) : null;
+  const activeProject = activeId && projectLibrary?.load ? projectLibrary.load(activeId) : null;
+  const activeName = activeProject?.name || activeEntry?.name || '';
+  const activeGameId = activeProject && isLearnGameId(activeProject.learnGame)
+    ? normalizeLearnGameId(activeProject.learnGame)
+    : '';
+  const gameId = activeGameId || (state && isLearnGameId(state.gameId) ? normalizeLearnGameId(state.gameId) : '');
+  let originalId = state?.originalId || '';
+  let original = originalId && projectLibrary?.load ? projectLibrary.load(originalId) : null;
+  if (!original && activeGameId && activeId !== (state?.copyId || '')) {
+    original = activeProject;
+    originalId = activeId;
+  }
+  const copyId = state?.copyId || '';
+  const activeKind = activeGameId
+    ? (copyId && activeId === copyId ? 'copy' : (originalId && activeId === originalId ? 'original' : 'learn'))
+    : 'other';
+  const originalExists = !!(originalId && projectLibrary?.get && projectLibrary.get(originalId));
+  if (!original && originalExists && projectLibrary?.load) original = projectLibrary.load(originalId);
+  let originalUnchanged = null;
+  if (originalExists && state?.originalFingerprint && original) {
+    originalUnchanged = learnProjectFingerprint(original) === state.originalFingerprint;
+  }
+  const meta = gameId ? learnGameMeta(gameId) : null;
+  const guide = gameId ? learnGameGuide(gameId) : null;
+  const graphState = studio?.graph?.getState
+    ? studio.graph.getState()
+    : (game && typeof game.getRuleGraph === 'function' ? game.getRuleGraph() : null);
+  const resourceItems = studio?.resourceLibrary ? studio.resourceLibrary.items : [];
+  const sceneState = game && typeof game.getScene === 'function' ? game.getScene() : null;
+  const onCopy = activeKind === 'copy';
+  const ruleDone = !!(onCopy && gameId && learnRuleSatisfied(gameId, graphState));
+  const resourceDone = !!(onCopy && gameId && learnResourceReplaced(gameId, resourceItems, sceneState));
+  const exported = !!(onCopy && state?.exported);
+  const exportDone = exported && originalUnchanged === true;
+  return {
+    gameId,
+    meta,
+    guide,
+    activeId,
+    activeName,
+    activeKind,
+    isCopy: onCopy,
+    isOriginal: activeKind === 'original',
+    originalId,
+    originalName: state?.originalName || original?.name || '',
+    originalExists,
+    originalUnchanged,
+    copyId,
+    copyName: state?.copyName || '',
+    copyExists: !!(copyId && projectLibrary?.get && projectLibrary.get(copyId)),
+    ruleDone,
+    resourceDone,
+    exported,
+    exportDone,
+    allDone: ruleDone && resourceDone && exportDone,
+    canCreateCopy: !!(gameId && originalExists && original),
+    needsGame: !gameId,
+  };
+}
+
+function refreshLearnGuide() {
+  if (!learnGuide?.isOpen()) return;
+  learnGuide.refresh(computeLearnGuideStatus());
+}
+
+function openLearnGuide() {
+  if (!learnGuide) return;
+  learnGuide.open(computeLearnGuideStatus());
+}
+
+function prepareStudioForGuide() {
+  if (!studio) return false;
+  if (projectChooser?.isOpen()) closeProjectChooser(false);
+  if (homeHub?.isOpen()) closeHomeHub(false);
+  if (editor?.isOpen()) closeEditorSilently();
+  if (activeModal) closeModal();
+  if (!studio.isOpen()) studio.open();
+  return true;
+}
+
+function openGuideRule(nodeId = '') {
+  if (!prepareStudioForGuide()) return false;
+  studio.showRight('inspector');
+  if (nodeId && studio.graph && typeof studio.graph.select === 'function') {
+    const exists = studio.graph.nodes && typeof studio.graph.nodes.has === 'function'
+      ? studio.graph.nodes.has(nodeId)
+      : true;
+    if (exists) studio.graph.select(nodeId);
+    else toast('No se encontró esa regla en el proyecto; pulsa Comprobar en la guía.');
+  }
+  const body = studio._q ? studio._q('#studioRightBody') : null;
+  if (body && typeof studio._renderInspector === 'function') studio._renderInspector(body);
+  return true;
+}
+
+function openGuideResources() {
+  if (!prepareStudioForGuide()) return false;
+  studio.showRight('resources');
+  return true;
+}
+
+function openGuideExport() {
+  if (!prepareStudioForGuide()) return false;
+  studio.openWebGameExport();
   return true;
 }
 
@@ -2271,8 +2501,12 @@ async function boot() {
     toggleCraft: () => toggleCraft(),
     openDialogue: (d) => openDialogue(d),
     closeDialogue: () => closeDialogueHook(),
-    onModError: (id, msg) => {
-      diagnostics.capture(new Error(msg), { source: `mod:${id}`, file: `mods/${id}.pbs`, hint: 'Corrige el script del mod y pulsa Validar y aplicar.' });
+    onModError: (id, msg, err) => {
+      diagnostics.capture(new Error(msg), {
+        source: `mod:${id}`, file: err?.file || `mods/${id}.pbs`,
+        line: Number(err?.line) || 0, col: Number(err?.col) || 0,
+        hint: 'Corrige el script del mod y pulsa Validar y aplicar.',
+      });
     },
     // Eventos de los sensores del mapa: los reciben los mods y ProbonScript.
     mapEvent: (ev) => {
@@ -2410,6 +2644,15 @@ async function boot() {
     onClose: () => { engine.input.clearClicks(); syncPauseUi(); },
     onPlay: () => playBlankScene(),
     onModeImport: (data) => importProjectWithMode(data),
+    onGuide: () => openLearnGuide(),
+    onWebGameExported: () => {
+      const state = loadLearnGuideState();
+      if (!state || !state.copyId) return;
+      const activeId = projectLibrary?.activeId ? projectLibrary.activeId() : '';
+      if (activeId !== state.copyId) return;
+      saveLearnGuideState({ ...state, exported: true });
+      refreshLearnGuide();
+    },
   });
   homeHub = new HomeHub({
     onPlay: () => {
@@ -2466,12 +2709,27 @@ async function boot() {
   projectChooser = new ProjectChooser({
     library: projectLibrary,
     onNew: (name, mode) => createProjectFromChooser(name, mode),
+    onNewGame: (gameId, typedName) => createLearnGameFromChooser(gameId, typedName),
+    onGuide: () => openLearnGuide(),
     onOpen: (id) => openProjectFromChooser(id),
     onDelete: (id) => deleteProjectFromChooser(id),
     onHome: () => { closeProjectChooser(false); openHomeHub(); audio.ui('click'); },
     onImport: (file) => importProjectFromChooser(file),
     onExportBackup: () => exportProjectBackupFromChooser(),
     onImportBackup: (file) => importProjectBackupFromChooser(file),
+  });
+  learnGuide = new LearnGuide({
+    onPickGame: (gameId) => { learnGuide?.close(); createLearnGameFromChooser(gameId, ''); },
+    onCreateCopy: () => { createLearnGuideCopy(); },
+    onOpenCopy: () => { openLearnGuideCopy(); },
+    onOpenRule: () => {
+      const status = computeLearnGuideStatus();
+      learnGuide?.close();
+      openGuideRule(status.guide?.rule?.nodeId || '');
+    },
+    onOpenResources: () => { learnGuide?.close(); openGuideResources(); },
+    onOpenExport: () => { learnGuide?.close(); openGuideExport(); },
+    onCheck: () => { refreshLearnGuide(); },
   });
   engine.addFrameListener((e, dt) => {
     editor.frame(dt);
@@ -2511,6 +2769,11 @@ async function boot() {
   const launch = projectLibrary ? projectLibrary.takeLaunch() : '';
   if (launch === 'studio' && studio) studio.open();
   else openProjectChooser();
+  const guideState = loadLearnGuideState();
+  if (guideState && guideState.pendingOpen) {
+    saveLearnGuideState({ ...guideState, pendingOpen: false });
+    openLearnGuide();
+  }
   engine.start();
 }
 

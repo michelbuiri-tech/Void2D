@@ -264,11 +264,11 @@ class Parser {
   }
 
   parseBlock() {
-    this.expect('{');
+    const open = this.expect('{');
     const body = [];
     while (!this.at('}') && !this.atType('eof')) body.push(this.parseStatement());
     this.expect('}');
-    return { type: 'Block', body, line: this.peek().line };
+    return { type: 'Block', body, line: open.line };
   }
 
   parseExpression() { return this.parseAssignment(); }
@@ -482,10 +482,83 @@ export class ScriptRuntime {
     this.errors = [];
     this.globals = new Env(null);
     this.currentLine = 0;
+    this.currentCol = 0;
     this.steps = 0;
     this.maxSteps = 250000;
+    this.frames = [];
+    this.currentEnv = null;
+    this._yieldCheckpoints = false;
     this._installBuiltins();
     this.replEnv = null;
+  }
+
+  // Pila de llamadas del script en curso, de dentro hacia fuera: la usa el
+  // depurador para mostrar función, archivo y línea de cada marco.
+  getScriptStack() {
+    const out = [];
+    for (let i = this.frames.length - 1; i >= 0; i--) {
+      const f = this.frames[i];
+      out.push({
+        name: f.name || 'inicio',
+        file: f.file || this.file,
+        line: f.line || f.callLine || 1,
+        callLine: f.callLine || 0,
+      });
+    }
+    return out;
+  }
+
+  // Variables visibles en el marco actual (ámbito local y cierres), sin los
+  // globals anfitriones del motor.
+  getLocals() {
+    const out = Object.create(null);
+    const seen = new Set();
+    let env = this.currentEnv;
+    while (env && env !== this.globals) {
+      for (const [name, value] of env.vars) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        out[name] = value;
+      }
+      env = env.parent;
+    }
+    return out;
+  }
+
+  _scriptError(message, line = 0) {
+    const err = new ScriptRuntimeError(String(message), line || this.currentLine || 1, this.file);
+    err.frames = this.getScriptStack();
+    return err;
+  }
+
+  _runtimeError(err) {
+    if (err instanceof ScriptSyntaxError) return err;
+    let e = err;
+    if (!(e instanceof ScriptRuntimeError)) {
+      e = new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+    } else if (!e.line) {
+      e.line = this.currentLine || 1;
+    }
+    if (!Array.isArray(e.frames) || !e.frames.length) {
+      const stack = this.getScriptStack();
+      if (stack.length) e.frames = stack;
+    }
+    return e;
+  }
+
+  _drainGenerator(gen) {
+    let r = gen.next();
+    while (!r.done) r = gen.next();
+    return r.value;
+  }
+
+  _checkpoint(node, phase) {
+    return {
+      type: 'checkpoint',
+      phase,
+      file: this.file,
+      line: (node && node.line) || this.currentLine || 1,
+    };
   }
 
   _installBuiltins() {
@@ -520,9 +593,13 @@ export class ScriptRuntime {
 
   _tick(node) {
     this.steps++;
-    if (this.currentLine === 0 && node && node.line) this.currentLine = node.line;
+    if (node && node.line) {
+      this.currentLine = node.line;
+      const frame = this.frames[this.frames.length - 1];
+      if (frame) frame.line = node.line;
+    }
     if (this.steps > this.maxSteps) {
-      throw new ScriptRuntimeError('límite de pasos del script agotado (¿bucle infinito?)', this.currentLine || 1, this.file);
+      throw this._scriptError('límite de pasos del script agotado (¿bucle infinito?)', this.currentLine || 1);
     }
   }
 
@@ -531,36 +608,89 @@ export class ScriptRuntime {
     this.errors = [];
     this.steps = 0;
     this.currentLine = 0;
+    this.currentCol = 0;
+    this._yieldCheckpoints = false;
     const tokens = lex(source, this.file);
     const parser = new Parser(tokens, this.file);
     const ast = parser.parseProgram();
     const env = new Env(this.globals);
+    const prevFrames = this.frames;
+    const prevEnv = this.currentEnv;
+    this.frames = [{ name: 'inicio', file: this.file, line: 1, env }];
+    this.currentEnv = env;
     try {
-      return this.execProgram(ast, env);
+      return this._drainGenerator(this.execProgram(ast, env));
     } catch (err) {
       if (err instanceof ReturnSignal) return err.value;
       if (err instanceof ScriptSyntaxError) throw err;
-      if (err instanceof ScriptRuntimeError) throw err;
-      throw new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+      throw this._runtimeError(err);
+    } finally {
+      this.frames = prevFrames;
+      this.currentEnv = prevEnv;
     }
   }
 
   runREPL(source) {
     this.steps = 0;
     this.currentLine = 0;
+    this.currentCol = 0;
     const code = String(source || '').trim().replace(/^=/, '').trim();
     if (!code) return undefined;
     if (!this.replEnv) this.replEnv = new Env(this.globals);
     const tokens = lex(code, this.file);
     const parser = new Parser(tokens, this.file);
     const ast = parser.parseProgram();
+    const prevFrames = this.frames;
+    const prevEnv = this.currentEnv;
+    this.frames = [{ name: 'repl', file: this.file, line: 1, env: this.replEnv }];
+    this.currentEnv = this.replEnv;
     try {
-      return this.execProgram(ast, this.replEnv);
+      return this._drainGenerator(this.execProgram(ast, this.replEnv));
     } catch (err) {
       if (err instanceof ReturnSignal) return err.value;
-      if (err instanceof ScriptRuntimeError) throw err;
-      throw new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+      if (err instanceof ScriptSyntaxError) throw err;
+      throw this._runtimeError(err);
+    } finally {
+      this.frames = prevFrames;
+      this.currentEnv = prevEnv;
     }
+  }
+
+  // Arranca una ejecución depurable: el generador devuelto se conduce desde
+  // ScriptDebugSession, que decide cuándo pausar en cada punto de control.
+  startDebug(source) {
+    this.hooks = [];
+    this.errors = [];
+    this.steps = 0;
+    this.currentLine = 0;
+    this.currentCol = 0;
+    const tokens = lex(source, this.file);
+    const parser = new Parser(tokens, this.file);
+    const ast = parser.parseProgram();
+    const env = new Env(this.globals);
+    this.frames = [{ name: 'inicio', file: this.file, line: 1, env }];
+    this.currentEnv = env;
+    this._yieldCheckpoints = true;
+    return this._debugProgram(ast, env);
+  }
+
+  *_debugProgram(ast, env) {
+    try {
+      return yield* this.execProgram(ast, env);
+    } catch (err) {
+      if (err instanceof ReturnSignal) return err.value;
+      throw this._runtimeError(err);
+    } finally {
+      this.frames = [];
+      this.currentEnv = null;
+      this._yieldCheckpoints = false;
+    }
+  }
+
+  stopDebug() {
+    this.frames = [];
+    this.currentEnv = null;
+    this._yieldCheckpoints = false;
   }
 
   emit(event, payload = null) {
@@ -570,19 +700,23 @@ export class ScriptRuntime {
       const oldLine = this.currentLine;
       this.currentLine = 0;
       this.steps = 0;
+      const prevFrames = this.frames;
+      const prevEnv = this.currentEnv;
+      this.frames = [{ name: 'inicio', file: this.file, line: 1, env: (h.fn && h.fn.closure) || this.globals }];
+      this.currentEnv = this.frames[0].env;
       try {
-        const r = this.callValue(h.fn, [payload], null);
+        const r = this._drainGenerator(this.callValue(h.fn, [payload], null, 0, `on(${event})`));
         results.push(r);
       } catch (err) {
-        const e = err instanceof ScriptRuntimeError
-          ? err
-          : new ScriptRuntimeError(String(err && err.message ? err.message : err), this.currentLine || 1, this.file);
+        const e = this._runtimeError(err);
         this.errors.push(e);
         if (this.errors.length > 30) this.errors.shift();
         if (this.host.onError) this.host.onError(e);
         else console.error('ProbonScript:', e.message);
       } finally {
         this.currentLine = oldLine;
+        this.frames = prevFrames;
+        this.currentEnv = prevEnv;
       }
     }
     return results;
@@ -607,18 +741,20 @@ export class ScriptRuntime {
     return [...out].sort();
   }
 
-  execProgram(program, env) {
+  *execProgram(program, env) {
     let last;
-    for (const stmt of program.body) last = this.execStatement(stmt, env);
+    for (const stmt of program.body) last = yield* this.execStatement(stmt, env);
     return last;
   }
 
-  execStatement(node, env) {
-    this.currentLine = node.line || this.currentLine;
+  *execStatement(node, env) {
+    if (!node) return undefined;
+    this.currentEnv = env;
     this._tick(node);
+    if (this._yieldCheckpoints) yield this._checkpoint(node, 'stmt');
     switch (node.type) {
       case 'VarDecl': {
-        const value = node.init ? this.evalExpr(node.init, env) : null;
+        const value = node.init ? yield* this.evalExpr(node.init, env) : null;
         env.define(node.name, value);
         return value;
       }
@@ -628,21 +764,23 @@ export class ScriptRuntime {
         return fn;
       }
       case 'Return': {
-        const value = node.value ? this.evalExpr(node.value, env) : null;
+        const value = node.value ? yield* this.evalExpr(node.value, env) : null;
         throw new ReturnSignal(value);
       }
       case 'If': {
-        const test = this.evalExpr(node.test, env);
-        if (this.truthy(test)) return this.execStatement(node.cons, env);
-        if (node.alt) return this.execStatement(node.alt, env);
+        const test = yield* this.evalExpr(node.test, env);
+        if (this.truthy(test)) return yield* this.execStatement(node.cons, env);
+        if (node.alt) return yield* this.execStatement(node.alt, env);
         return undefined;
       }
       case 'While': {
         let last;
-        while (this.truthy(this.evalExpr(node.test, env))) {
+        for (;;) {
+          const test = yield* this.evalExpr(node.test, env);
+          if (!this.truthy(test)) break;
           this._tick(node);
           try {
-            last = this.execStatement(node.body, env);
+            last = yield* this.execStatement(node.body, env);
           } catch (err) {
             if (err instanceof BreakSignal) break;
             if (err instanceof ContinueSignal) continue;
@@ -653,18 +791,22 @@ export class ScriptRuntime {
       }
       case 'For': {
         const loopEnv = new Env(env);
-        if (node.init) this.execStatement(node.init, loopEnv);
+        this.currentEnv = loopEnv;
+        if (node.init) yield* this.execStatement(node.init, loopEnv);
         let last;
-        while (!node.test || this.truthy(this.evalExpr(node.test, loopEnv))) {
+        for (;;) {
+          if (node.test) {
+            const test = yield* this.evalExpr(node.test, loopEnv);
+            if (!this.truthy(test)) break;
+          }
           this._tick(node);
           try {
-            last = this.execStatement(node.body, loopEnv);
+            last = yield* this.execStatement(node.body, loopEnv);
           } catch (err) {
             if (err instanceof BreakSignal) break;
-            if (err instanceof ContinueSignal) { /* sigue a la actualización */ }
-            else throw err;
+            if (!(err instanceof ContinueSignal)) throw err;
           }
-          if (node.update) this.evalExpr(node.update, loopEnv);
+          if (node.update) yield* this.evalExpr(node.update, loopEnv);
         }
         return last;
       }
@@ -672,14 +814,15 @@ export class ScriptRuntime {
       case 'Continue': throw new ContinueSignal();
       case 'Block': {
         const inner = new Env(env);
+        this.currentEnv = inner;
         let last;
-        for (const stmt of node.body) last = this.execStatement(stmt, inner);
+        for (const stmt of node.body) last = yield* this.execStatement(stmt, inner);
         return last;
       }
       case 'ExprStmt':
-        return this.evalExpr(node.expr, env);
+        return yield* this.evalExpr(node.expr, env);
       default:
-        throw new ScriptRuntimeError(`sentencia desconocida: ${node.type}`, node.line || 1, this.file);
+        throw this._scriptError(`sentencia desconocida: ${node.type}`, node.line || 1);
     }
   }
 
@@ -687,44 +830,52 @@ export class ScriptRuntime {
     return !!v;
   }
 
-  evalExpr(node, env) {
-    this.currentLine = this.currentLine || node.line || 1;
+  *evalExpr(node, env) {
+    if (!node) return undefined;
+    this.currentEnv = env;
     this._tick(node);
+    if (this._yieldCheckpoints) yield this._checkpoint(node, 'expr');
     switch (node.type) {
       case 'Literal': return node.value;
       case 'Identifier': {
         try {
           return env.get(node.name);
         } catch (err) {
-          throw new ScriptRuntimeError(`identificador no definido: ${node.name}`, node.line || 1, this.file);
+          throw this._scriptError(`identificador no definido: ${node.name}`, node.line || 1);
         }
       }
-      case 'Array': return node.elements.map((e) => this.evalExpr(e, env));
+      case 'Array': {
+        const arr = [];
+        for (const e of node.elements) arr.push(yield* this.evalExpr(e, env));
+        return arr;
+      }
       case 'Object': {
         const obj = {};
-        for (const p of node.properties) obj[p.key] = this.evalExpr(p.value, env);
+        for (const p of node.properties) obj[p.key] = yield* this.evalExpr(p.value, env);
         return obj;
       }
       case 'FunctionExpr':
         return new ScriptFunction(node.params, node.body, env, this);
       case 'Unary': {
-        const v = this.evalExpr(node.argument, env);
+        const v = yield* this.evalExpr(node.argument, env);
         if (node.op === '!') return !v;
         if (node.op === '-') return -v;
         if (node.op === '+') return +v;
-        throw new ScriptRuntimeError(`operador unario desconocido: ${node.op}`, node.line || 1, this.file);
+        throw this._scriptError(`operador unario desconocido: ${node.op}`, node.line || 1);
       }
       case 'Binary': {
         if (node.op === '&&') {
-          const l = this.evalExpr(node.left, env);
-          return this.truthy(l) ? this.evalExpr(node.right, env) : l;
+          const l = yield* this.evalExpr(node.left, env);
+          if (!this.truthy(l)) return l;
+          return yield* this.evalExpr(node.right, env);
         }
         if (node.op === '||') {
-          const l = this.evalExpr(node.left, env);
-          return this.truthy(l) ? l : this.evalExpr(node.right, env);
+          const l = yield* this.evalExpr(node.left, env);
+          if (this.truthy(l)) return l;
+          return yield* this.evalExpr(node.right, env);
         }
-        const a = this.evalExpr(node.left, env);
-        const b = this.evalExpr(node.right, env);
+        const a = yield* this.evalExpr(node.left, env);
+        const b = yield* this.evalExpr(node.right, env);
         switch (node.op) {
           case '+': return a + b;
           case '-': return a - b;
@@ -737,11 +888,11 @@ export class ScriptRuntime {
           case '<=': return a <= b;
           case '>': return a > b;
           case '>=': return a >= b;
-          default: throw new ScriptRuntimeError(`operador desconocido: ${node.op}`, node.line || 1, this.file);
+          default: throw this._scriptError(`operador desconocido: ${node.op}`, node.line || 1);
         }
       }
       case 'Assign': {
-        const v = this.evalExpr(node.value, env);
+        const v = yield* this.evalExpr(node.value, env);
         let result = v;
         if (node.target.type === 'Identifier') {
           if (node.op === '=') result = v;
@@ -756,8 +907,8 @@ export class ScriptRuntime {
           return result;
         }
         if (node.target.type === 'Member') {
-          const obj = this.evalExpr(node.target.object, env);
-          if (obj == null) throw new ScriptRuntimeError('asignación sobre null/undefined', node.line || 1, this.file);
+          const obj = yield* this.evalExpr(node.target.object, env);
+          if (obj == null) throw this._scriptError('asignación sobre null/undefined', node.line || 1);
           this.safeKey(node.target.property, node.line);
           const cur = obj[node.target.property];
           if (node.op === '=') result = v;
@@ -769,9 +920,9 @@ export class ScriptRuntime {
           return result;
         }
         if (node.target.type === 'Index') {
-          const obj = this.evalExpr(node.target.object, env);
-          const idx = this.evalExpr(node.target.index, env);
-          if (obj == null) throw new ScriptRuntimeError('asignación sobre null/undefined', node.line || 1, this.file);
+          const obj = yield* this.evalExpr(node.target.object, env);
+          const idx = yield* this.evalExpr(node.target.index, env);
+          if (obj == null) throw this._scriptError('asignación sobre null/undefined', node.line || 1);
           this.safeKey(idx, node.line);
           const cur = obj[idx];
           if (node.op === '=') result = v;
@@ -782,36 +933,39 @@ export class ScriptRuntime {
           obj[idx] = result;
           return result;
         }
-        throw new ScriptRuntimeError('objetivo de asignación inválido', node.line || 1, this.file);
+        throw this._scriptError('objetivo de asignación inválido', node.line || 1);
       }
       case 'Member': {
-        const obj = this.evalExpr(node.object, env);
+        const obj = yield* this.evalExpr(node.object, env);
         return this.getProperty(obj, node.property, node.line);
       }
       case 'Index': {
-        const obj = this.evalExpr(node.object, env);
-        const idx = this.evalExpr(node.index, env);
+        const obj = yield* this.evalExpr(node.object, env);
+        const idx = yield* this.evalExpr(node.index, env);
         return this.getProperty(obj, idx, node.line);
       }
       case 'Call': {
-        let fn, thisArg = null;
+        let fn, thisArg = null, callName = '';
         if (node.callee.type === 'Member') {
-          const obj = this.evalExpr(node.callee.object, env);
+          const obj = yield* this.evalExpr(node.callee.object, env);
           thisArg = obj;
+          callName = node.callee.property;
           fn = this.getProperty(obj, node.callee.property, node.callee.line);
         } else if (node.callee.type === 'Index') {
-          const obj = this.evalExpr(node.callee.object, env);
-          const idx = this.evalExpr(node.callee.index, env);
+          const obj = yield* this.evalExpr(node.callee.object, env);
+          const idx = yield* this.evalExpr(node.callee.index, env);
           thisArg = obj;
           fn = this.getProperty(obj, idx, node.callee.line);
         } else {
-          fn = this.evalExpr(node.callee, env);
+          if (node.callee.type === 'Identifier') callName = node.callee.name;
+          fn = yield* this.evalExpr(node.callee, env);
         }
-        const args = node.args.map((a) => this.evalExpr(a, env));
-        return this.callValue(fn, args, thisArg, node.line);
+        const args = [];
+        for (const a of node.args) args.push(yield* this.evalExpr(a, env));
+        return yield* this.callValue(fn, args, thisArg, node.line, callName);
       }
       default:
-        throw new ScriptRuntimeError(`expresión desconocida: ${node.type}`, node.line || 1, this.file);
+        throw this._scriptError(`expresión desconocida: ${node.type}`, node.line || 1);
     }
   }
 
@@ -819,13 +973,13 @@ export class ScriptRuntime {
   safeKey(key, line = 0) {
     const k = typeof key === 'string' ? key : String(key);
     if (k === 'constructor' || k === '__proto__' || k === 'prototype') {
-      throw new ScriptRuntimeError(`propiedad no permitida: ${k}`, line || this.currentLine || 1, this.file);
+      throw this._scriptError(`propiedad no permitida: ${k}`, line || this.currentLine || 1);
     }
     return key;
   }
 
   getProperty(obj, key, line = 0) {
-    if (obj == null) throw new ScriptRuntimeError(`no se puede leer '${String(key)}' de null/undefined`, line || this.currentLine || 1, this.file);
+    if (obj == null) throw this._scriptError(`no se puede leer '${String(key)}' de null/undefined`, line || this.currentLine || 1);
     this.safeKey(key, line);
     if (typeof obj === 'string' && key === 'length') return obj.length;
     if (Array.isArray(obj) && key === 'length') return obj.length;
@@ -837,16 +991,33 @@ export class ScriptRuntime {
     return v;
   }
 
-  callValue(fn, args, thisArg = null, line = 0) {
+  *callValue(fn, args, thisArg = null, line = 0, name = '') {
     if (fn instanceof ScriptFunction) {
       const env = new Env(fn.closure);
       for (let i = 0; i < fn.params.length; i++) env.define(fn.params[i], args[i] ?? null);
+      const caller = this.frames[this.frames.length - 1];
+      const callLine = line || this.currentLine || 1;
+      if (caller) caller.line = callLine;
+      const frame = {
+        name: `${name || 'fn'}()`,
+        file: this.file,
+        line: callLine,
+        callLine,
+        env,
+      };
+      const prevEnv = this.currentEnv;
+      this.frames.push(frame);
+      this.currentEnv = env;
       try {
-        return this.execStatement(fn.body, env);
+        return yield* this.execStatement(fn.body, env);
       } catch (err) {
         if (err instanceof ReturnSignal) return err.value;
         if (err instanceof BreakSignal || err instanceof ContinueSignal) return undefined;
-        throw err;
+        if (err instanceof ScriptSyntaxError) throw err;
+        throw this._runtimeError(err);
+      } finally {
+        this.frames.pop();
+        this.currentEnv = prevEnv;
       }
     }
     if (typeof fn === 'function') {
@@ -854,9 +1025,9 @@ export class ScriptRuntime {
         return fn.apply(thisArg, args);
       } catch (err) {
         if (err instanceof ScriptRuntimeError || err instanceof ScriptSyntaxError) throw err;
-        throw new ScriptRuntimeError(String(err && err.message ? err.message : err), line || this.currentLine || 1, this.file);
+        throw this._scriptError(String(err && err.message ? err.message : err), line || this.currentLine || 1);
       }
     }
-    throw new ScriptRuntimeError(`no es una función: ${String(fn)}`, line || this.currentLine || 1, this.file);
+    throw this._scriptError(`no es una función: ${String(fn)}`, line || this.currentLine || 1);
   }
 }

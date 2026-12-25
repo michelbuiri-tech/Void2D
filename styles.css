@@ -1214,3 +1214,103 @@ input[type="range"] { height: 28px; }
 .phy-props h3 { margin-bottom: 6px; }
 .phy-props .field-row { margin: 6px 0; }
 .phy-props input[type="checkbox"] { justify-self: start; }
+
+/* ---------- Depurador de ProbonScript ---------- */
+.code-debug-wrap { display: flex; align-items: stretch; border: 1px solid var(--border); border-radius: 7px; background: rgba(0, 0, 0, 0.25); overflow: hidden; }
+.code-debug-gutter { flex: 0 0 auto; width: 34px; padding: 7px 0; background: rgba(0, 0, 0, 0.2); overflow: hidden; user-select: none; -webkit-user-select: none; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 17px; }
+.code-debug-gutter button { display: block; width: 100%; height: 17px; padding: 0 6px 0 12px; border: 0; background: transparent; color: var(--muted); font: inherit; line-height: 17px; text-align: right; position: relative; cursor: pointer; }
+.code-debug-gutter button.has-breakpoint { color: #ff9b9b; font-weight: 700; }
+.code-debug-gutter button.has-breakpoint::before { content: ''; position: absolute; left: 5px; top: 5px; width: 7px; height: 7px; border-radius: 50%; background: #ff6b6b; box-shadow: 0 0 4px rgba(255, 107, 107, 0.8); }
+.code-debug-wrap .code-editor { flex: 1 1 auto; min-width: 0; margin: 0; border: 0; border-radius: 0; padding: 7px 8px; background: transparent; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 17px; }
+.script-debug-status { margin: 4px 0 6px; }
+.script-debug-bps { margin: 4px 0 8px; }
+.script-bp-chip { font-size: 9px; }
+.script-debug-panels { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 4px; }
+.script-debug-title { font-size: 9px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
+.script-debug-list { min-height: 54px; max-height: 130px; }
+@media (max-width: 760px) {
+  .script-debug-panels { grid-template-columns: 1fr; }
+  .code-debug-gutter { width: 38px; font-size: 12px; line-height: 20px; }
+  .code-debug-gutter button { height: 20px; line-height: 20px; }
+  .code-debug-gutter button.has-breakpoint::before { top: 6px; }
+  .code-debug-wrap .code-editor { font-size: 12px; line-height: 20px; }
+}
+
+/* ---------- Exportar juego web ---------- */
+.web-export-dialog { position: fixed; inset: 0; z-index: 90; display: flex; align-items: center; justify-content: center; padding: max(12px, env(safe-area-inset-top)) 12px; pointer-events: auto; }
+.web-export-dialog.hidden { display: none; }
+.web-export-backdrop { position: absolute; inset: 0; background: rgba(1, 8, 6, 0.72); backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
+.web-export-panel { position: relative; z-index: 1; width: min(520px, 100%); max-height: min(86vh, 640px); display: flex; flex-direction: column; border-radius: 18px; border: 1.5px solid rgba(125, 214, 177, 0.35); background: linear-gradient(180deg, rgba(11, 33, 27, 0.99), rgba(6, 21, 17, 0.99)); box-shadow: 0 26px 80px rgba(0, 0, 0, 0.6); overflow: hidden; }
+.web-export-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid rgba(153, 202, 177, 0.14); }
+.web-export-head strong { display: block; font-size: 14px; }
+.web-export-head small { color: var(--muted); font-size: 10px; }
+.web-export-body { padding: 12px 14px; overflow: auto; display: grid; gap: 10px; font-size: 12px; }
+.web-export-body p { margin: 0; line-height: 1.45; }
+.web-export-body h3 { margin: 0 0 4px; font-size: 11px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--amber); }
+.web-export-body .stat-line { font-size: 12px; }
+.web-export-list { margin: 0; padding-left: 18px; display: grid; gap: 4px; color: #ffd0d0; font-size: 11.5px; line-height: 1.4; }
+.web-export-ok { color: #90e6bd; font-size: 12px; margin: 0; }
+.web-export-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px; border-top: 1px solid rgba(153, 202, 177, 0.14); }
+.web-export-actions-left { display: flex; flex-wrap: wrap; gap: 8px; margin-right: auto; }
+.android-export-dialog .web-export-panel { width: min(580px, 100%); }
+.android-export-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+.android-export-field { display: grid; gap: 4px; font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--muted); }
+.android-export-field input, .android-export-field select { width: 100%; min-height: 40px; padding: 8px 10px; border-radius: 10px; border: 1px solid rgba(125, 214, 177, 0.28); background: rgba(2, 14, 11, 0.65); color: var(--text); font-size: 13px; text-transform: none; letter-spacing: 0; }
+.android-export-field input:focus, .android-export-field select:focus { outline: 2px solid rgba(121, 221, 178, 0.55); outline-offset: 1px; }
+.android-export-note { margin: 0; line-height: 1.45; }
+.android-export-note code { font-size: 11px; color: #a9f0ce; }
+
+/* ---------- Juegos para aprender y guía interactiva ---------- */
+.chooser-learn { display: grid; gap: 5px; }
+.chooser-learn-label { color: var(--amber); font-size: 10px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
+.chooser-learn-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.chooser-learn-card { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; padding: 8px 10px; border-radius: 12px 12px 4px 12px; border: 1.5px dashed rgba(153, 202, 177, 0.35); background: rgba(10, 26, 24, 0.65); color: var(--ink); white-space: normal; }
+.chooser-learn-card strong { font-size: 12px; font-weight: 800; }
+.chooser-learn-card small { font-size: 10px; color: var(--muted); line-height: 1.25; }
+.chooser-learn-card:hover { border-color: var(--amber); background: rgba(20, 44, 38, 0.85); }
+#chooserGuide { grid-column: 1 / -1; }
+.learn-guide { position: fixed; inset: 0; z-index: 95; display: flex; align-items: center; justify-content: center; padding: max(12px, env(safe-area-inset-top)) 12px; pointer-events: auto; }
+.learn-guide.hidden { display: none !important; }
+.learn-guide-backdrop { position: absolute; inset: 0; background: rgba(1, 8, 6, 0.74); backdrop-filter: blur(5px); -webkit-backdrop-filter: blur(5px); }
+.learn-guide-panel { position: relative; z-index: 1; width: min(620px, 100%); max-height: min(88vh, 720px); display: flex; flex-direction: column; border-radius: 18px; border: 1.5px solid rgba(125, 214, 177, 0.38); background: linear-gradient(180deg, rgba(11, 33, 27, 0.99), rgba(6, 21, 17, 0.99)); box-shadow: 0 26px 80px rgba(0, 0, 0, 0.62); overflow: hidden; }
+.learn-guide-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 13px 14px; border-bottom: 1px solid rgba(153, 202, 177, 0.14); }
+.learn-guide-head h2 { margin: 3px 0 0; font-size: 17px; }
+.learn-guide-kicker { display: inline-flex; align-items: center; gap: 6px; color: var(--amber); font-size: 10px; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; }
+.learn-guide-body { padding: 12px 14px 14px; overflow: auto; display: grid; gap: 10px; font-size: 12px; line-height: 1.45; }
+.learn-guide-body p { margin: 0; }
+.learn-guide-lead { color: #d7e9df; font-size: 12.5px; }
+.learn-guide-game { font-size: 13px; color: var(--ink); }
+.learn-guide-picks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.learn-guide-pick { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; text-align: left; padding: 12px; min-height: 78px; border-radius: 14px 14px 5px 14px; border: 1.5px solid rgba(125, 214, 177, 0.28); background: rgba(14, 38, 32, 0.8); color: var(--ink); white-space: normal; }
+.learn-guide-pick strong { font-size: 13px; }
+.learn-guide-pick small { color: var(--muted); font-size: 10.5px; line-height: 1.3; }
+.learn-guide-pick:hover { border-color: var(--amber); background: rgba(24, 58, 48, 0.9); }
+.learn-guide-steps { display: grid; gap: 9px; }
+.learn-guide-step { padding: 10px 11px; border-radius: 12px; border: 1.5px solid rgba(153, 202, 177, 0.2); background: rgba(8, 24, 20, 0.55); display: grid; gap: 6px; }
+.learn-guide-step.done { border-color: rgba(125, 214, 177, 0.55); background: rgba(18, 58, 44, 0.5); }
+.learn-guide-step-head { display: flex; align-items: center; gap: 8px; }
+.learn-guide-step-head strong { flex: 1 1 auto; font-size: 12.5px; }
+.learn-guide-step-num { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid rgba(153, 202, 177, 0.4); font-size: 11px; font-weight: 800; color: var(--amber); flex: 0 0 auto; }
+.learn-guide-step.done .learn-guide-step-num { border-color: #7bd3ad; color: #04251a; background: #7bd3ad; }
+.learn-guide-state { flex: 0 0 auto; font-size: 10px; font-weight: 800; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.learn-guide-step.done .learn-guide-state { color: #90e6bd; }
+.learn-guide-step .tool-row { margin: 0; }
+.learn-guide-complete { padding: 10px 12px; border-radius: 12px; border: 1.5px solid rgba(125, 214, 177, 0.65); background: rgba(32, 110, 76, 0.35); color: #c9ffe3; font-weight: 700; }
+.learn-guide-foot { justify-content: flex-end; margin: 0; }
+@media (max-width: 760px) {
+  .chooser-learn-cards, .learn-guide-picks { grid-template-columns: 1fr; }
+  .learn-guide-head h2 { font-size: 15px; }
+}
+
+/* ---------- Extensiones locales ---------- */
+.ext-card { display: grid; gap: 4px; padding: 9px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); margin-bottom: 8px; }
+.ext-card.active { border-color: rgba(125, 214, 177, 0.55); box-shadow: inset 0 0 0 1px rgba(125, 214, 177, 0.18); }
+.ext-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ext-card-head strong { font-size: 12px; }
+.ext-card p { margin: 0; font-size: 11px; line-height: 1.4; }
+.ext-card .tool-row { margin: 4px 0 0; }
+.ext-ref-list { margin: 0; padding-left: 16px; display: grid; gap: 4px; font-size: 11px; line-height: 1.4; color: #ffd99c; }
+.ext-confirm { margin: 6px 0; padding: 8px 9px; border: 1px solid rgba(242, 183, 88, 0.45); border-radius: 10px; background: rgba(242, 183, 88, 0.08); display: grid; gap: 4px; }
+.ext-confirm p { margin: 0; font-size: 11px; line-height: 1.4; color: var(--ink); }
+.ext-confirm .tool-row { margin: 2px 0 0; }
+.ext-inspector .studio-rule-field label { color: var(--muted); }

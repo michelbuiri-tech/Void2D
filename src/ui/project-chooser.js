@@ -22,6 +22,8 @@ export class ProjectChooser {
   constructor(options = {}) {
     this.library = options.library || null;
     this.onNew = options.onNew || (() => {});
+    this.onNewGame = typeof options.onNewGame === 'function' ? options.onNewGame : null;
+    this.onGuide = typeof options.onGuide === 'function' ? options.onGuide : null;
     this.onOpen = options.onOpen || (() => {});
     this.onDelete = options.onDelete || (() => {});
     this.onHome = options.onHome || (() => {});
@@ -68,6 +70,13 @@ export class ProjectChooser {
             <input id="chooserNewName" type="text" maxlength="40" placeholder="Nombre del proyecto" spellcheck="false" autocapitalize="sentences" enterkeyhint="done">
             <button type="submit" class="btn accent chooser-create" id="chooserCreate" data-focusable><span class="ico" aria-hidden="true">${icon('plus')}</span><span>Crear</span></button>
           </div>
+          <div class="chooser-learn" role="group" aria-label="Juegos completos para aprender">
+            <span class="chooser-learn-label">Juegos para aprender · completos y editables</span>
+            <div class="chooser-learn-cards">
+              <button type="button" class="chooser-learn-card" data-chooser-learn="platformer" data-focusable><strong>Juego de plataformas</strong><small>Saltos de Ámbar · inicio, dos niveles, victoria y reinicio</small></button>
+              <button type="button" class="chooser-learn-card" data-chooser-learn="puzzle" data-focusable><strong>Juego de puzles</strong><small>Cristales de Lunaria · inicio, dos niveles, victoria y reinicio</small></button>
+            </div>
+          </div>
         </form>
         <div class="chooser-list-wrap">
           <div class="chooser-list-head"><strong>Proyectos guardados</strong><span class="chooser-count" id="chooserCount"></span></div>
@@ -75,6 +84,7 @@ export class ProjectChooser {
           <p class="chooser-empty hidden" id="chooserEmpty">Aún no hay proyectos guardados. Escribe un nombre arriba y pulsa «Crear» para empezar.</p>
         </div>
         <footer class="chooser-foot">
+          <button type="button" class="hub-mini" id="chooserGuide" data-focusable aria-label="Guía interactiva para aprender editando"><span aria-hidden="true">${icon('book')}</span><b>Guía interactiva</b></button>
           <button type="button" class="hub-mini" id="chooserImport" data-focusable aria-label="Importar archivo .probon"><span aria-hidden="true">${icon('download')}</span><b>Importar .probon</b></button>
           <button type="button" class="hub-mini" id="chooserExportBackup" data-focusable aria-label="Exportar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('save')}</span><b>Exportar copia</b></button>
           <button type="button" class="hub-mini" id="chooserImportBackup" data-focusable aria-label="Importar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('upload')}</span><b>Importar copia</b></button>
@@ -112,6 +122,17 @@ export class ProjectChooser {
     for (const b of root.querySelectorAll('[data-chooser-mode]')) {
       b.addEventListener('click', () => this._setMode(b.dataset.chooserMode));
     }
+    for (const card of root.querySelectorAll('[data-chooser-learn]')) {
+      card.addEventListener('click', () => {
+        const id = card.dataset.chooserLearn;
+        const typed = String(this.nameInput?.value || '').trim().slice(0, 40);
+        if (typeof this.onNewGame === 'function') this.onNewGame(id, typed);
+        else this.onNew(typed || card.querySelector('strong')?.textContent || id, 'blank');
+      });
+    }
+    root.querySelector('#chooserGuide')?.addEventListener('click', () => {
+      if (typeof this.onGuide === 'function') this.onGuide();
+    });
     this.listEl?.addEventListener('click', (e) => {
       const openBtn = e.target.closest('[data-chooser-open]');
       if (openBtn) {

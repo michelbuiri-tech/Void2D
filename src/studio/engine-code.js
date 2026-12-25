@@ -4,6 +4,7 @@
 // Las IA vinculadas (FreeMilk, FreeBuff u otra) reciben este código en su
 // prompt y pueden escribirlo (write_code) o ejecutarlo (run_code).
 import { ScriptRuntime } from '../scripting/probon-script.js';
+import { ScriptDebugSession, ScriptBreakpoints } from '../scripting/script-debugger.js';
 
 export const ENGINE_CODE_KEY = 'probon.engine.code';
 export const ENGINE_CODE_FILE = 'codigo-del-motor.pbs';
@@ -94,9 +95,17 @@ export class EngineCode {
     this.lastLogs = [];
     this.history = [];
     this.hookErrors = new Map();
+    this.breakpoints = new ScriptBreakpoints();
+    this.debug = null;
+    this.debugCode = '';
+    this.debugStarted = 0;
+    this.debugFinalized = false;
+    this.lastDebugReport = null;
     this.onChange = null;
     this.onRun = null;
     this.onLog = null;
+    this.onDebug = null;
+    this.onErrorLine = null;
     this._load();
   }
 
@@ -168,6 +177,7 @@ export class EngineCode {
     const explicit = source !== null && source !== undefined;
     const code = explicit ? String(source) : this.code;
     if (explicit) this.setCode(code, { notify: options.notify !== false });
+    this.stopDebug();
     this.lastLogs = [];
     this.lastError = null;
     this.hookErrors.clear();
@@ -178,28 +188,129 @@ export class EngineCode {
     let ok = true;
     try {
       value = runtime.run(code);
-      this.runtime = runtime;
     } catch (err) {
       ok = false;
-      this.runtime = null;
       this.lastError = this._errorInfo(err);
     }
+    const result = this._buildResult(runtime, code, started, ok, value, this.lastError);
+    return this._finishResult(result, code, runtime);
+  }
+
+  // --- Depuración paso a paso de ProbonScript ---
+  setBreakpoint(line) { return this.breakpoints.set(ENGINE_CODE_FILE, line); }
+  clearBreakpoint(line) { return this.breakpoints.clear(ENGINE_CODE_FILE, line); }
+  toggleBreakpoint(line) { return this.breakpoints.toggle(ENGINE_CODE_FILE, line); }
+  getBreakpoints() { return this.breakpoints.list(ENGINE_CODE_FILE); }
+
+  startDebug(source = null, options = {}) {
+    const explicit = source !== null && source !== undefined;
+    const code = explicit ? String(source) : this.code;
+    if (explicit) this.setCode(code, { notify: options.notify !== false });
+    if (this.debug) this.stopDebug();
+    this.lastLogs = [];
+    this.lastError = null;
+    this.hookErrors.clear();
+    this.debugCode = code;
+    this.debugStarted = now();
+    this.debugFinalized = false;
+    const runtime = new ScriptRuntime(this._host());
+    runtime.maxSteps = 250000;
+    const session = new ScriptDebugSession(runtime, {
+      source: code,
+      file: ENGINE_CODE_FILE,
+      breakpoints: this.breakpoints,
+    });
+    this.debug = session;
+    const report = session.begin({ pauseOnEntry: options.pauseOnEntry !== false });
+    return this._afterDebug(report);
+  }
+
+  debugStep() {
+    if (!this.debug) return null;
+    return this._afterDebug(this.debug.step());
+  }
+
+  debugContinueSync() {
+    if (!this.debug) return null;
+    return this._afterDebug(this.debug.continueSync());
+  }
+
+  debugContinue() {
+    if (!this.debug) return Promise.resolve(null);
+    const session = this.debug;
+    const pending = session.continueAsync();
+    if (pending && typeof pending.then === 'function') {
+      return pending.then((report) => (this.debug === session ? this._afterDebug(report) : report));
+    }
+    return this._afterDebug(pending);
+  }
+
+  debugPause() {
+    if (!this.debug) return null;
+    return this.debug.pause();
+  }
+
+  stopDebug() {
+    const session = this.debug;
+    if (!session) return null;
+    const report = session.stop();
+    this.debug = null;
+    return report;
+  }
+
+  _afterDebug(report) {
+    if (!report) return report;
+    this.lastDebugReport = report;
+    if ((report.state === 'done' || report.state === 'error') && !this.debugFinalized) {
+      this.debugFinalized = true;
+      const runtime = this.debug ? this.debug.runtime : null;
+      const ok = report.state === 'done';
+      const error = ok ? null : this._debugErrorInfo(report.error);
+      const result = this._buildResult(runtime, this.debugCode, this.debugStarted, ok, report.value, error);
+      result.debug = true;
+      this._finishResult(result, this.debugCode, runtime);
+    }
+    if (typeof this.onDebug === 'function') {
+      try { this.onDebug(report); } catch (err) { /* ignorar */ }
+    }
+    return report;
+  }
+
+  _debugErrorInfo(info) {
+    if (!info) return { name: 'Error', message: 'error', full: 'error', file: ENGINE_CODE_FILE, line: 0, col: 0, frames: [] };
+    return {
+      name: info.name || 'Error',
+      message: info.message || 'error',
+      full: info.full || info.message || 'error',
+      file: info.file || ENGINE_CODE_FILE,
+      line: Number(info.line) || 0,
+      col: Number(info.col) || 0,
+      frames: Array.isArray(info.frames) ? info.frames : [],
+    };
+  }
+
+  _buildResult(runtime, code, started, ok, rawValue, error) {
     const ms = Math.round((now() - started) * 100) / 100;
-    const result = {
+    return {
       ok,
-      value: ok ? formatValue(value) : null,
-      rawValue: ok ? value : null,
+      value: ok ? formatValue(rawValue) : null,
+      rawValue: ok ? rawValue : null,
       logs: this.lastLogs.slice(),
-      error: this.lastError,
-      hooks: ok ? runtime.hooks.map((h) => h.event) : [],
+      error: ok ? null : error,
+      hooks: ok && runtime ? runtime.hooks.map((h) => h.event) : [],
       ms,
       lines: code.split('\n').length,
       file: ENGINE_CODE_FILE,
     };
+  }
+
+  _finishResult(result, code, runtime) {
+    this.runtime = result.ok ? runtime : null;
     this.lastResult = result;
+    if (!result.ok) this.lastError = result.error;
     this._record(result, code);
-    if (!ok) {
-      const info = this.lastError || { file: ENGINE_CODE_FILE, line: 0, col: 0, message: 'error' };
+    if (!result.ok) {
+      const info = result.error || { file: ENGINE_CODE_FILE, line: 0, col: 0, message: 'error' };
       const full = `${info.file}${info.line ? ':' + info.line : ''}${info.col ? ':' + info.col : ''} · ${info.message}`;
       this.studio?.log?.(`Código del motor → ${full}`, 'err');
       try {
@@ -208,15 +319,22 @@ export class EngineCode {
           hint: 'Revisa la línea indicada en Studio → IA → Código del motor y pulsa Ejecutar en el motor.',
         });
       } catch (err) { /* ignorar */ }
+      this._notifyErrorLine(info);
     } else if (this.studio?.log) {
       const ev = result.hooks.length ? ` · eventos: ${result.hooks.join(', ')}` : '';
       const val = result.value && result.value !== 'undefined' && result.value !== 'null' ? ' · ' + result.value : '';
-      this.studio.log(`Código del motor → ok en ${ms} ms${ev}${val}`, 'ok');
+      this.studio.log(`Código del motor → ok en ${result.ms} ms${ev}${val}`, 'ok');
     }
     if (typeof this.onRun === 'function') {
       try { this.onRun(result); } catch (err) { /* ignorar */ }
     }
     return result;
+  }
+
+  _notifyErrorLine(info) {
+    if (typeof this.onErrorLine === 'function') {
+      try { this.onErrorLine(info); } catch (err) { /* ignorar */ }
+    }
   }
 
   tick(dt = 0) {
@@ -263,6 +381,7 @@ export class EngineCode {
       file: err?.file || ENGINE_CODE_FILE,
       line: Number(err?.line) || 0,
       col: Number(err?.col) || 0,
+      frames: Array.isArray(err?.frames) ? err.frames : [],
     };
   }
 
@@ -295,5 +414,6 @@ export class EngineCode {
         hint: 'Error en un evento on("tick") del Código del motor: revisa la línea indicada.',
       });
     } catch (e) { /* ignorar */ }
+    this._notifyErrorLine(info);
   }
 }

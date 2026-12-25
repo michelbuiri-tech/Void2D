@@ -2,9 +2,10 @@
 // conectados, con valores en vivo y edición visual del flujo del juego.
 import { localDelta } from '../ui/orientation.js';
 import {
-  RULE_NODE_TYPES, RULE_NODE_KIND_LIST, RULE_CATEGORIES,
+  RULE_CATEGORIES,
   isRuleNodeKind, isRuleLikeKind, ruleNodeMeta, defaultRuleConfig,
   normalizeRuleConfig, normalizeRuleGraphState, validateRuleGraph, ruleNodeSummary,
+  allRuleNodeKinds,
 } from '../core/visual-rules.js';
 const DEFAULT_NODES = [
   ['world', 'Mundo', 'world', 18, 230],
@@ -200,12 +201,7 @@ export class NodeGraph {
     if (typeof options.onChange === 'function') this.onChange = options.onChange;
     if (options.getRuleContext) this.getRuleContext = options.getRuleContext;
     this.host = host;
-    const kindOptions = [
-      '<option value="custom">Nodo libre</option>',
-      ...['event', 'condition', 'action'].map((category) => `<optgroup label="${RULE_CATEGORIES[category]}">${RULE_NODE_KIND_LIST
-        .filter((kind) => RULE_NODE_TYPES[kind].category === category)
-        .map((kind) => `<option value="${kind}">${RULE_NODE_TYPES[kind].label}</option>`).join('')}</optgroup>`),
-    ].join('');
+    const kindOptions = this._kindOptionsHtml();
     host.innerHTML = `
       <div class="studio-graph-tools">
         <select id="graphAddKind" class="studio-graph-add" aria-label="Tipo de nodo" data-focusable>${kindOptions}</select>
@@ -263,6 +259,34 @@ export class NodeGraph {
         window.addEventListener('pointerup', up);
         window.addEventListener('pointercancel', up);
       });
+    }
+    this.refresh();
+  }
+
+  _kindOptionsHtml() {
+    const kinds = allRuleNodeKinds();
+    const groups = ['event', 'condition', 'action'].map((category) => {
+      const items = kinds
+        .filter((kind) => ruleNodeMeta(kind)?.category === category)
+        .map((kind) => {
+          const meta = ruleNodeMeta(kind);
+          return `<option value="${kind}">${meta?.label || meta?.title || kind}</option>`;
+        })
+        .join('');
+      return items ? `<optgroup label="${RULE_CATEGORIES[category]}">${items}</optgroup>` : '';
+    }).join('');
+    return `<option value="custom">Nodo libre</option>${groups}`;
+  }
+
+  // Rehace el selector de tipos cuando se activan o desactivan extensiones
+  // que aportan nodos visuales.
+  refreshRuleKinds() {
+    if (!this.host) return;
+    const sel = this.host.querySelector('#graphAddKind');
+    if (sel) {
+      const current = sel.value;
+      sel.innerHTML = this._kindOptionsHtml();
+      if ([...sel.options].some((opt) => opt.value === current)) sel.value = current;
     }
     this.refresh();
   }

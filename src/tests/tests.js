@@ -7,6 +7,8 @@ import { normalizeWangRules, wangFrameForGrid } from '../core/wang.js';
 import { findSmoothedPath } from '../core/pathfinding.js';
 import { Skeleton, createDefaultSkeleton } from '../animation/skeleton.js';
 import { ScriptRuntime } from '../scripting/probon-script.js';
+import { ScriptDebugSession, ScriptBreakpoints } from '../scripting/script-debugger.js';
+import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
 import { ModManager } from '../mods/mods.js';
 import { SaveManager } from '../core/save.js';
 import { UISystem } from '../ui/ui.js';
@@ -17,6 +19,8 @@ import { Renderer } from '../render/renderer.js';
 import {
   RULE_NODE_TYPES, RULE_NODE_KIND_LIST, defaultRuleConfig, normalizeRuleConfig, normalizeRuleGraphState,
   validateRuleGraph, VisualRuleRuntime, ruleNodeSummary,
+  setExtensionRuleNodes, extensionRuleNodeKinds, isRuleNodeKind, isExtensionRuleKind, ruleNodeFields,
+  allRuleNodeKinds,
 } from '../core/visual-rules.js';
 import { NodeGraph, createDefaultGraph } from '../studio/node-graph.js';
 import { Engine, FIXED_STEP } from '../engine.js';
@@ -58,6 +62,7 @@ import {
   SampleGame, SPECTATE_BLEND_S, SPECTATE_ZOOM_MIN, SPECTATE_ZOOM_MAX, SPECTATE_ZOOM_STEP,
 } from '../game/sample.js';
 import { BlankGame, defaultBlankScene, normalizeBlankScene, BLANK_MOVE_SPEED, BLANK_BACKGROUND_DEFAULT } from '../game/blank.js';
+import { createData } from '../game/data.js';
 import {
   PROJECT_MODE_BLANK, PROJECT_MODE_COLONY, normalizeProjectMode, projectModeLabel,
 } from '../studio/project-mode.js';
@@ -106,6 +111,48 @@ import {
 import { Editor, UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 import { RigLab } from '../editor/rig-lab.js';
 import {
+  analyzeWebGameExport, buildWebGameExport, createStaticPackage, webGameRuntimeModules,
+} from '../export/game-export.js';
+import {
+  ANDROID_ORIENTATIONS, androidScreenOrientation, defaultAndroidConfig, normalizeAndroidConfig,
+  buildGameAndroidProject,
+} from '../export/android-export.js';
+import {
+  IOS_ORIENTATIONS, IOS_SAFE_AREAS, IOS_SIGNING_STYLES,
+  defaultIosConfig, normalizeIosConfig, buildGameIosProject,
+} from '../export/ios-export.js';
+import {
+  DESKTOP_PROFILES, defaultDesktopConfig, normalizeDesktopConfig, buildGameDesktopProject,
+} from '../export/desktop-export.js';
+import { readZipEntries } from '../export/zip.js';
+import { normalizeExportedGameData, createExportedGame } from '../export/standalone-blank.js';
+import {
+  EXTENSION_FORMAT, EXTENSION_MANIFEST_VERSION, EXTENSION_API_VERSION, EXTENSION_STORAGE_KEY,
+  parseExtensionVersion, compareExtensionVersions, extensionVersionSatisfies, checkExtensionCompatibility,
+  parseExtensionManifest, extensionDataDefaults, counterExtensionExample, COUNTER_EXTENSION_MANIFEST,
+  normalizeInstalledExtensions, loadInstalledExtensions, installLocalExtension, uninstallLocalExtension,
+  defaultProjectExtensions, normalizeProjectExtensions, activeExtensionManifests,
+  enableProjectExtension, disableProjectExtension, setProjectExtensionData, extensionDiagnostics,
+  usedExtensionsForExport, applyExtensionRuntime,
+  EXTENSION_FILE_FORMAT, EXTENSION_FILE_VERSION, extensionManifestChecksum, extensionFileName,
+  buildExtensionFile, extensionFileText, parseExtensionFile, updateProjectExtensionManifest,
+} from '../core/extensions.js';
+import {
+  LEARN_GAME_IDS, LEARN_GAMES, LEARN_GAME_LIST, LEARN_GUIDE_STORAGE_KEY,
+  buildLearnGameContent, learnGameMeta, learnGameGuide, learnGameCopyName,
+  isLearnGameId, normalizeLearnGameId, learnRuleSatisfied, learnResourceReplaced,
+  learnProjectFingerprint, normalizeLearnGuideState, loadLearnGuideState,
+  saveLearnGuideState, clearLearnGuideState,
+} from '../game/learn-games.js';
+import { LearnGuide } from '../ui/learn-guide.js';
+import {
+  PERF_SESSION_FORMAT, PERF_SESSION_VERSION, PERF_SESSION_SEED,
+  PerfSession, perfSpritePositions, summarizeFrameSamples, perfSpriteBudget,
+  detectPerfDevice, collectPerfContext, resolutionText, normalizePerfReport,
+  serializePerfReport, parsePerfReports, comparePerfReports, perfCompareToLines,
+  perfReportToLines, perfReportFilename, perfReportKey, formatPerfValue,
+} from '../core/perf-session.js';
+import {
   CONSOLE_COMMANDS, CONSOLE_HISTORY_LIMIT, commandUsage, completeConsoleInput, consoleSuggestions,
   helpLines, loadConsoleHistory, parseTileName, pushConsoleHistory, saveConsoleHistory,
   searchConsoleCommands, splitConsoleArgs,
@@ -118,6 +165,144 @@ function memoryStorage() {
     setItem: (k, v) => { m.set(k, String(v)); },
     removeItem: (k) => { m.delete(k); },
   };
+}
+
+const EXPORT_TEST_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+function webExportFixture() {
+  const imageFrames = [
+    { filename: 'hero', frame: { x: 0, y: 0, w: 1, h: 1 } },
+    { filename: 'meta', frame: { x: 1, y: 0, w: 1, h: 1 } },
+  ];
+  return {
+    name: 'Isla de Prueba',
+    mode: 'blank',
+    seed: 1337,
+    blankScene: {
+      version: 2,
+      initialSceneId: 'scene_1',
+      activeSceneId: 'scene_2',
+      prefabs: [],
+      scenes: [
+        {
+          id: 'scene_1', name: 'Inicio', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 },
+          controlledId: 'sprite_1',
+          objects: [{ id: 'sprite_1', name: 'Héroe', frame: 'hero', parentId: '', visible: true, order: 0, x: 0, y: 0, rotation: 0 }],
+        },
+        {
+          id: 'scene_2', name: 'Nivel 2', background: '#102030', camera: { x: 1, y: 1, zoom: 1.5 },
+          controlledId: 'sprite_2',
+          objects: [{ id: 'sprite_2', name: 'Meta', frame: 'meta', parentId: '', visible: true, order: 0, x: 1, y: 0, rotation: 0 }],
+        },
+        {
+          id: 'scene_3', name: 'Secreto', background: '#203010', camera: { x: 0, y: 0, zoom: 1.5 },
+          controlledId: 'sprite_3',
+          objects: [{ id: 'sprite_3', name: 'Oculto', frame: 'hero', parentId: '', visible: true, order: 0, x: 3, y: 3, rotation: 0 }],
+        },
+      ],
+    },
+    graph: {
+      nodes: [
+        { id: 'ev', title: 'Al pulsar', kind: 'event_input', x: 10, y: 10, config: { action: 'jump' } },
+        { id: 'go', title: 'Cambiar escena', kind: 'action_change_scene', x: 190, y: 10, config: { scene: 'Nivel 2' } },
+        { id: 'nodo_ia', title: 'Nodo del editor', kind: 'ai', x: 10, y: 190, config: {} },
+      ],
+      edges: [{ a: 'ev', b: 'go' }],
+      variables: {},
+    },
+    actions: defaultProjectActions(),
+    resources: {
+      version: 1, serial: 0, folders: [],
+      items: [
+        {
+          id: 'img_hero', type: 'image', name: 'Hojas', folderId: '', createdAt: 1, updatedAt: 1,
+          kind: 'grid', dataUrl: EXPORT_TEST_PNG, frameNames: ['hero', 'meta'], width: 2, height: 1,
+          jsonName: 'hojas.json', atlasName: 'hojas',
+          jsonText: JSON.stringify({ frames: imageFrames, meta: { size: { w: 2, h: 1 } } }),
+        },
+        {
+          id: 'img_unused', type: 'image', name: 'Sin usar', folderId: '', createdAt: 1, updatedAt: 1,
+          kind: 'grid', dataUrl: EXPORT_TEST_PNG, frameNames: ['unused_frame'], width: 1, height: 1,
+          jsonName: 'sin-usar.json', atlasName: 'sin-usar',
+          jsonText: JSON.stringify({ frames: [{ filename: 'unused_frame', frame: { x: 0, y: 0, w: 1, h: 1 } }], meta: { size: { w: 1, h: 1 } } }),
+        },
+      ],
+    },
+    engineCode: 'game.addItem("berry", 2);',
+    aiBridge: { apiKey: 'sk-secreto-ia', endpoint: 'https://ia.example/v1', history: [] },
+    pixel: { version: 2, layers: [] },
+    uiLayout: '{}',
+    customMod: '// no se usa en 2D',
+    mapPhysics: { version: 1, colliders: [], joints: [] },
+  };
+}
+
+function webExportColonyFixture() {
+  return {
+    name: 'Colonia Prueba',
+    mode: 'colony',
+    seed: 1337,
+    data: createData(),
+    actions: defaultProjectActions(),
+    graph: { nodes: [], edges: [], variables: {} },
+    resources: { version: 1, serial: 0, folders: [], items: [] },
+    engineCode: 'game.addItem("berry", 1);',
+    customMod: '',
+    aiBridge: { apiKey: 'sk-secreta', endpoint: 'https://ia.example/v1' },
+    mapPhysics: { version: 1, colliders: [], joints: [] },
+  };
+}
+
+function webExportModuleStubs(mode) {
+  const sources = {};
+  for (const path of webGameRuntimeModules(mode)) sources[path] = `// módulo de prueba ${path}\nexport {};\n`;
+  return sources;
+}
+
+function blankExportFakeEngine() {
+  const ecs = new ECS(64);
+  ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+  ecs.defineComponent('sprite', { frame: ['u16', 0] });
+  const frames = { missing: { id: 1 } };
+  let nextFrameId = 2;
+  const registered = [];
+  let atlasRefreshes = 0;
+  const atlas = {
+    frames,
+    frameId: (name) => (frames[name] ? frames[name].id : frames.missing.id),
+    registerExternalFrames(image, specs) {
+      for (const spec of specs) {
+        registered.push(spec.name);
+        if (!frames[spec.name]) frames[spec.name] = { id: nextFrameId++ };
+      }
+      return { added: specs.length, updated: 0, names: specs.map((s) => s.name), pages: 1 };
+    },
+  };
+  const engine = {
+    world: {}, ecs, atlas, seed: 1337, paused: false, simTime: 0,
+    camera: { x: 0, y: 0, zoom: 1.5, shakeX: 0, shakeY: 0 },
+    input: {
+      down: new Set(), blockGameInput: false, touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+      setActionBindings() {}, moveVector() { return { x: 0, y: 0 }; }, isDown() { return false; }, clearClicks() {},
+    },
+    renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {}, refreshAtlas() { atlasRefreshes++; } },
+    addSystem() { return this; },
+    addFrameListener() {},
+    setPaused(v) { this.paused = !!v; },
+    setGame(game) { this.game = game; if (game && typeof game.setup === 'function') game.setup(this); },
+    stop() { this.stopped = true; },
+    spawnSprite(opts = {}) {
+      const data = {
+        transform: { x: Math.round((opts.x ?? 0) * FP), y: Math.round((opts.y ?? 0) * FP), rot: opts.rot ?? 0 },
+        sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+      };
+      if (opts.components && typeof opts.components === 'object') {
+        for (const [name, values] of Object.entries(opts.components)) data[name] = values;
+      }
+      return ecs.create(data);
+    },
+  };
+  return { engine, ecs, registered, get atlasRefreshes() { return atlasRefreshes; } };
 }
 
 export function runTests(engine = null, game = null) {
@@ -237,6 +422,57 @@ export function runTests(engine = null, game = null) {
     }
     if (blocked !== 3) return `propiedades peligrosas permitidas (${blocked}/3)`;
     if (rt.run('game.timeOfDay;') !== 0.5) return 'el script normal dejó de funcionar';
+    return true;
+  });
+
+  test('depurador ProbonScript: puntos de interrupción por archivo y línea, pila, locales y paso a paso', () => {
+    const code = [
+      'fn puntuar(aciertos, bonus) {',
+      '  let total = aciertos * 10;',
+      '  total = total + bonus;',
+      '  return total;',
+      '}',
+      'let base = 4;',
+      'let puntos = puntuar(base, 3);',
+      'puntos;',
+    ].join('\n');
+    const bps = new ScriptBreakpoints();
+    if (!bps.set('puntuacion.pbs', 4) || !bps.has('puntuacion.pbs', 4)) return 'no marcó el punto de interrupción por archivo y línea';
+    if (bps.has('otro.pbs', 4)) return 'el punto de interrupción se mezcló entre archivos';
+    if (bps.toggle('puntuacion.pbs', 4) !== false || bps.has('puntuacion.pbs', 4)) return 'no quitó el punto de interrupción';
+    bps.set('puntuacion.pbs', 4);
+    if (bps.list('puntuacion.pbs').join(',') !== '4' || bps.entries().length !== 1) return 'la lista de puntos de interrupción no coincide';
+    const session = new ScriptDebugSession(new ScriptRuntime({}), {
+      source: code, file: 'puntuacion.pbs', breakpoints: bps,
+    });
+    let rep = session.begin();
+    if (!rep.paused || rep.reason !== 'entry' || rep.location.line !== 1) return `no pausó al inicio: ${rep.state}/${rep.reason}`;
+    rep = session.continueSync();
+    if (!rep.paused || rep.reason !== 'breakpoint' || rep.location.line !== 4) return `no pausó en el punto de interrupción: ${rep.state} línea ${rep.location && rep.location.line}`;
+    if (rep.location.file !== 'puntuacion.pbs') return 'la pausa no conserva el archivo del script';
+    if (!rep.stack.length || rep.stack[0].name !== 'puntuar()' || rep.stack[0].line !== 4) return `la pila no muestra la llamada a puntuar: ${JSON.stringify(rep.stack)}`;
+    if (!rep.stack.some((f) => f.name === 'inicio' && f.line === 7)) return 'la pila no muestra desde qué línea se llamó a la función';
+    if (rep.locals.aciertos !== 4 || rep.locals.bonus !== 3 || rep.locals.total !== 43) return `los valores locales no coinciden: ${JSON.stringify(rep.locals)}`;
+    let steps = 0;
+    while (rep.paused && rep.location.line === 4 && steps < 12) {
+      rep = session.step();
+      steps++;
+    }
+    if (!rep.paused || rep.location.line !== 8) return `el paso a paso no llegó a la línea 8: ${rep.state} línea ${rep.location && rep.location.line}`;
+    if (rep.locals.puntos !== 43) return `tras avanzar los locales no se actualizaron: ${JSON.stringify(rep.locals)}`;
+    rep = session.continueSync();
+    if (!rep.done || rep.value !== 43) return `la depuración no terminó con 43: ${rep.state}/${rep.value}`;
+    if (!(steps > 0)) return 'el paso a paso no avanzó instrucción a instrucción';
+    const asyncSession = new ScriptDebugSession(new ScriptRuntime({}), {
+      source: code, file: 'puntuacion.pbs', breakpoints: bps,
+      schedule: (fn) => fn(), sliceMs: 1,
+    });
+    asyncSession.begin();
+    const pending = asyncSession.continueAsync();
+    if (!pending || typeof pending.then !== 'function') return 'continuar de forma asíncrona no devolvió promesa';
+    if (asyncSession.state !== 'paused' || asyncSession.location.line !== 4) return 'la continuación asíncrona no pausó en el punto de interrupción';
+    asyncSession.continueAsync();
+    if (asyncSession.state !== 'done' || asyncSession.result !== 43) return 'la continuación asíncrona no terminó con el resultado';
     return true;
   });
 
@@ -1117,6 +1353,224 @@ export function runTests(engine = null, game = null) {
     if (!AI_ROLES.programador.commands.includes('run_code')) return 'el rol programador no permite run_code';
     if (!AI_ROLES.programador.commands.includes('write_code')) return 'el rol programador no permite write_code';
     return true;
+  });
+
+  test('código del motor: depurar paso a paso, error en la línea exacta y reanudar tras corregir', () => {
+    const storage = memoryStorage();
+    const fakeGame = { playerEnergy: 10, countItem: () => 0 };
+    const captured = [];
+    const fakeStudio = {
+      game: fakeGame,
+      log() {},
+      onToast() {},
+      diagnostics: { capture(err, meta) { captured.push({ err, meta }); } },
+    };
+    const ec = new EngineCode({ storage, studio: fakeStudio });
+    const broken = [
+      'fn puntuar(aciertos) {',
+      '  let total = aciertos * 2;',
+      '  total = total + bono;',
+      '  return total;',
+      '}',
+      'puntuar(5);',
+    ].join('\n');
+    if (!ec.toggleBreakpoint(3) || ec.getBreakpoints().join(',') !== '3') return 'no marcó el punto de interrupción en el código del motor';
+    ec.setCode(broken);
+    let rep = ec.startDebug();
+    if (!rep || !rep.paused || rep.reason !== 'entry' || rep.location.line !== 1) return `la depuración no pausó al inicio: ${JSON.stringify(rep && rep.location)}`;
+    rep = ec.debugContinueSync();
+    if (!rep.paused || rep.reason !== 'breakpoint' || rep.location.line !== 3) return `no pausó en la línea 3: ${rep.location && rep.location.line}`;
+    if (rep.stack[0].name !== 'puntuar()') return `la pila no muestra puntuar: ${JSON.stringify(rep.stack)}`;
+    if (rep.locals.aciertos !== 5 || rep.locals.total !== 10) return `los locales no muestran los valores: ${JSON.stringify(rep.locals)}`;
+    rep = ec.debugStep();
+    if (!rep.paused || rep.location.line !== 3) return 'el paso a paso no avanzó a la siguiente instrucción';
+    rep = ec.debugContinueSync();
+    if (rep.state !== 'error' || !rep.error || rep.error.line !== 3) return `el error no quedó ligado a la línea 3: ${JSON.stringify(rep.error)}`;
+    if (!/no definido: bono/.test(rep.error.message)) return `el mensaje de error no es el esperado: ${rep.error.message}`;
+    if (!rep.stack.length || rep.stack[0].name !== 'puntuar()') return 'el error no conserva la pila de la llamada';
+    if (rep.error.file !== 'codigo-del-motor.pbs') return `el error no indica el archivo: ${rep.error.file}`;
+    if (!ec.lastResult || ec.lastResult.ok) return 'la depuración con error no dejó el resultado en el código del motor';
+    if (!captured.length || captured[captured.length - 1].meta.line !== 3 || captured[captured.length - 1].meta.file !== 'codigo-del-motor.pbs') return 'el localizador no recibió el error con la línea exacta';
+    ec.setCode(broken.replace('total + bono', 'total + aciertos'));
+    rep = ec.startDebug();
+    if (!rep.paused || rep.location.line !== 1) return 'no reinició la depuración tras corregir el script';
+    rep = ec.debugContinueSync();
+    if (!rep.paused || rep.location.line !== 3) return 'los puntos de interrupción no se conservaron tras corregir';
+    rep = ec.debugContinueSync();
+    if (!rep.done || rep.value !== 15) return `el script corregido no terminó con 15: ${rep.state}/${rep.value}`;
+    if (!ec.lastResult || !ec.lastResult.ok || ec.lastResult.rawValue !== 15) return 'la reanudación no guardó el resultado correcto';
+    const asyncRep = ec.startDebug(broken.replace('total + bono', 'total + aciertos'));
+    if (!asyncRep || !asyncRep.paused) return 'no arrancó la depuración asíncrona';
+    ec.stopDebug();
+    return true;
+  });
+
+  test('mods: los errores del juego quedan ligados al archivo y la línea exactos', () => {
+    const fakeGame = {
+      hooks: {},
+      data: { items: {}, recipes: {} },
+      world: {},
+      defineModItem: () => true, defineModRecipe: () => true, defineModQuest: () => true,
+    };
+    const mods = new ModManager(fakeGame);
+    const source = [
+      'fn sumar(a, b) {',
+      '  return a + b;',
+      '}',
+      'on("tick", fn() {',
+      '  let r = sumar(2, 3);',
+      '  r = r + falta;',
+      '});',
+    ].join('\n');
+    if (!mods.addMod('prueba', 'Prueba', source, 1)) return `el mod no cargó: ${mods.get('prueba')?.error}`;
+    let captured = null;
+    fakeGame.hooks.onModError = (id, msg, err) => { captured = { id, msg, err }; };
+    mods.emit('tick', {});
+    const err = mods.errors.get('prueba');
+    if (!err) return 'el error del mod no quedó registrado';
+    if (Number(err.line) !== 6) return `el error del mod no apunta a la línea 6: ${err.line}`;
+    if (!/mods\/prueba\.pbs:6/.test(err.message)) return `el mensaje no incluye archivo y línea: ${err.message}`;
+    if (!captured || captured.id !== 'prueba' || Number(captured.err?.line) !== 6) return 'el aviso de error del juego no recibió el error con su línea';
+    const fixed = source.replace('r + falta', 'r + 1');
+    if (!mods.reload('prueba', fixed)) return `no recargó el mod corregido: ${mods.get('prueba')?.error}`;
+    mods.emit('tick', {});
+    if (mods.errors.has('prueba')) return 'tras corregir el mod el error anterior seguía registrado';
+    const debugRuntime = mods.createDebugRuntime('prueba');
+    if (!debugRuntime || debugRuntime.file !== 'mods/prueba.pbs') return 'el runtime de depuración del mod no tiene su archivo';
+    debugRuntime.run(fixed);
+    if (debugRuntime.hooks.length !== 1) return 'el runtime de depuración no registró el hook del mod';
+    return true;
+  });
+
+  test('editor de scripts: depurador con puntos de interrupción, pila, locales y reanudación tras corregir', () => {
+    if (typeof document === 'undefined') return true;
+    const code = [
+      'fn puntuar(aciertos, bonus) {',
+      '  let total = aciertos * 10;',
+      '  total = total + bonus;',
+      '  return total;',
+      '}',
+      'let base = 4;',
+      'let puntos = puntuar(base, 3);',
+      'puntos;',
+    ].join('\n');
+    const broken = code.replace('total = total + bonus;', 'total = total + bono;');
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      // Panel aislado: margen de líneas, puntos por archivo, Depurar, Continuar,
+      // Paso, error en la línea exacta y Detener.
+      const ta = document.createElement('textarea');
+      const gutter = document.createElement('div');
+      const box = document.createElement('div');
+      host.append(gutter, ta, box);
+      ta.value = code;
+      const store = new ScriptBreakpoints();
+      let session = null;
+      const panel = new ScriptDebugPanel({
+        container: box, textarea: ta, gutter, breakpoints: store,
+        getFile: () => 'puntuacion.pbs',
+        start: () => {
+          session = new ScriptDebugSession(new ScriptRuntime({}), { source: ta.value, file: 'puntuacion.pbs', breakpoints: store });
+          return session.begin();
+        },
+        step: () => session.step(),
+        continueRun: () => session.continueSync(),
+        pause: () => session.pause(),
+        stop: () => session.stop(),
+      });
+      if (gutter.children.length !== 8) return `el margen no dibujó una línea por cada una: ${gutter.children.length}`;
+      gutter.querySelector('[data-line="4"]').click();
+      if (!store.has('puntuacion.pbs', 4)) return 'tocar el margen no marcó el punto de interrupción';
+      if (!box.querySelector('[data-bp-line="4"]')) return 'la lista no muestra el punto de interrupción del archivo';
+      const status = () => box.querySelector('[data-debug="status"]').textContent;
+      box.querySelector('[data-debug="start"]').click();
+      if (!/Pausado al inicio/.test(status())) return `Depurar no pausó al inicio: ${status()}`;
+      box.querySelector('[data-debug="continue"]').click();
+      if (!/punto de interrupción/.test(status()) || !/puntuacion\.pbs:4/.test(status())) return `Continuar no pausó en el punto de interrupción: ${status()}`;
+      const stackText = box.querySelector('[data-debug="stack"]').textContent;
+      if (!stackText.includes('puntuar()') || !stackText.includes(':4')) return `la pila no muestra la llamada: ${stackText}`;
+      const localsText = box.querySelector('[data-debug="locals"]').textContent;
+      if (!localsText.includes('aciertos = 4') || !localsText.includes('total = 43')) return `los locales no muestran los valores: ${localsText}`;
+      box.querySelector('[data-debug="step"]').click();
+      if (!/paso a paso/.test(status())) return `Paso no avanzó instrucción a instrucción: ${status()}`;
+      ta.value = broken;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      box.querySelector('[data-debug="start"]').click();
+      box.querySelector('[data-debug="continue"]').click();
+      if (!/Error en puntuacion\.pbs:3/.test(status())) return `el error no quedó ligado a la línea exacta: ${status()}`;
+      const lines = broken.split('\n');
+      let lineStart = 0;
+      for (let i = 0; i < 2; i++) lineStart += lines[i].length + 1;
+      if (ta.selectionStart !== lineStart || ta.selectionEnd !== lineStart + lines[2].length) return 'el editor no seleccionó la línea exacta del error';
+      ta.value = code;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      box.querySelector('[data-debug="start"]').click();
+      box.querySelector('[data-debug="continue"]').click();
+      if (!/punto de interrupción/.test(status())) return 'tras corregir no se reanudó en el punto de interrupción';
+      box.querySelector('[data-debug="continue"]').click();
+      if (!/Depuración terminada/.test(status()) || !/resultado: 43/.test(status())) return `la reanudación no terminó con el resultado: ${status()}`;
+      box.querySelector('[data-debug="start"]').click();
+      box.querySelector('[data-debug="stop"]').click();
+      if (!/Depuración detenida/.test(status())) return `Detener no marcó la depuración: ${status()}`;
+      panel.dispose();
+
+      // Editor Script / Mods: el margen marca puntos del archivo del mod, la
+      // aplicación del mod falla con su línea exacta y se reanuda al corregir.
+      const fakeGame = {
+        hooks: {},
+        data: { items: {}, recipes: {} },
+        world: {},
+        defineModItem: () => true, defineModRecipe: () => true, defineModQuest: () => true,
+      };
+      const mods = new ModManager(fakeGame);
+      if (!mods.addMod('puntuacion', 'Puntuación', code, 1)) return `el mod de puntuación no cargó: ${mods.get('puntuacion')?.error}`;
+      const editor = Object.create(Editor.prototype);
+      editor.mods = mods;
+      editor.bodyEl = document.createElement('div');
+      host.appendChild(editor.bodyEl);
+      editor.currentModId = 'puntuacion';
+      editor.scriptBreakpoints = new ScriptBreakpoints();
+      editor.scriptDebug = null;
+      editor.scriptDebugReport = null;
+      editor._scriptDebugPanel = null;
+      editor.tab = 'script';
+      editor.openState = true;
+      editor.onToast = () => {};
+      editor.onApplied = () => {};
+      editor.audio = { ui() {} };
+      Editor.prototype._buildScriptTab.call(editor);
+      const ta2 = editor.bodyEl.querySelector('#scriptCode');
+      if (!ta2 || !editor.bodyEl.querySelector('#scriptGutter') || !editor.bodyEl.querySelector('#scriptDebugger')) return 'el editor de scripts no montó el depurador';
+      editor.bodyEl.querySelector('#scriptGutter [data-line="4"]').click();
+      if (!editor.scriptBreakpoints.has('mods/puntuacion.pbs', 4)) return 'el margen del editor no marcó el punto en el archivo del mod';
+      if (editor.scriptBreakpoints.has('mods/otro.pbs', 4)) return 'el punto del margen se guardó en otro archivo';
+      ta2.value = broken;
+      editor.bodyEl.querySelector('#scriptApply').click();
+      const applyStatus = editor.bodyEl.querySelector('#scriptStatus').textContent;
+      if (!/mods\/puntuacion\.pbs:3/.test(applyStatus)) return `aplicar el mod roto no ligó el error a la línea exacta: ${applyStatus}`;
+      if (ta2.value.slice(ta2.selectionStart, ta2.selectionEnd) !== broken.split('\n')[2]) return 'aplicar el mod roto no seleccionó la línea exacta del error';
+      ta2.value = code;
+      editor.bodyEl.querySelector('#scriptApply').click();
+      editor.bodyEl.querySelector('#scriptDebugger [data-debug="start"]').click();
+      if (!/Pausado al inicio/.test(editor._scriptDebugPanel.els.status.textContent)) return 'el editor no pausó al inicio del mod';
+      let rep = editor.scriptDebug.continueSync();
+      editor._scriptDebugPanel._applyReport(rep);
+      if (!rep.paused || rep.location.line !== 4 || rep.location.file !== 'mods/puntuacion.pbs') return `el editor no pausó en el punto del mod: ${JSON.stringify(rep.location)}`;
+      const edStack = editor.bodyEl.querySelector('#scriptDebugger [data-debug="stack"]').textContent;
+      const edLocals = editor.bodyEl.querySelector('#scriptDebugger [data-debug="locals"]').textContent;
+      if (!edStack.includes('puntuar()') || !edLocals.includes('total = 43')) return 'el editor no mostró pila y locales del mod';
+      rep = editor.scriptDebug.continueSync();
+      editor._scriptDebugPanel._applyReport(rep);
+      if (!rep.done || rep.value !== 43) return `el mod no terminó con el resultado esperado: ${rep.state}/${rep.value}`;
+      if (editor.bodyEl.querySelector('#scriptStatus').textContent !== 'Depuración completada sin errores.') return 'el editor no indicó la depuración completada';
+      editor.scriptDebug.stop();
+      editor._scriptDebugPanel.dispose();
+      return true;
+    } finally {
+      host.remove();
+    }
   });
 
   test('fuentes SDF: tipografía, escalado nítido y glifos ausentes', () => {
@@ -6278,6 +6732,11 @@ export function runTests(engine = null, game = null) {
       const stopBtn = root?.querySelector('#studioTestStop');
       const modeSel = root?.querySelector('#studioTestMode');
       if (!play || !pause || !stepBtn || !stopBtn || !modeSel) return 'faltan Probar, Pausar, Avanzar un paso, Detener o el modo en Studio';
+      const exportProjectBtn = root?.querySelector('#studioExport');
+      const exportWebBtn = root?.querySelector('#studioExportGame');
+      if (!exportProjectBtn || !exportWebBtn) return 'faltan Exportar proyecto y Exportar juego web en Studio';
+      if (exportProjectBtn === exportWebBtn || exportProjectBtn.title === exportWebBtn.title) return 'Exportar proyecto y Exportar juego web deben ser acciones separadas';
+      if (!/\.probon/.test(exportProjectBtn.title) || !/juego web/i.test(exportWebBtn.title)) return 'los botones de exportación no indican qué exportan';
       if (modeSel.options.length !== 2 || modeSel.value !== TEST_MODE_SCENE) return 'el selector no ofrece escena actual y juego completo';
       if (play.disabled) return 'Probar está desactivado con objetos en la escena';
       if (!pause.disabled || !stepBtn.disabled || !stopBtn.disabled) return 'los controles de prueba deben empezar desactivados';
@@ -7138,6 +7597,1902 @@ export function runTests(engine = null, game = null) {
     if (!obj2 || obj2.frame !== 'hero_01' || obj2.soundId !== sound.id || obj2.fontId !== 'titulo' || obj2.scriptId !== 'jefe') return 'reabrir perdió las referencias de la escena';
     const pref2 = scene2.prefabs[0]?.objects.find((o) => o.id === 'root');
     if (!pref2 || pref2.frame !== 'hero_01' || pref2.soundId !== sound.id || pref2.fontId !== 'titulo' || pref2.scriptId !== 'jefe') return 'reabrir perdió las referencias del prefab';
+    return true;
+  });
+
+  test('exportar juego web: análisis, referencias faltantes y separación del proyecto', () => {
+    const project = webExportFixture();
+    const report = analyzeWebGameExport(project, { builtinFrames: new Set() });
+    if (!report.ok || report.missing.length) return `el proyecto válido no pasó el análisis: ${JSON.stringify(report.missing)}`;
+    if (report.mode !== 'blank' || report.summary.scenes !== 2 || report.summary.totalScenes !== 3) return `el análisis no excluyó la escena no alcanzada: ${report.summary.scenes}/${report.summary.totalScenes}`;
+    if (report.summary.sceneNames.join('|') !== 'Inicio|Nivel 2') return `las escenas incluidas no son las alcanzables: ${report.summary.sceneNames.join('|')}`;
+    if (!report.warnings.some((w) => w.code === 'escenas-sin-alcanzar')) return 'el análisis no avisó de la escena que no se alcanza';
+    if (report.summary.images !== 1 || report.summary.frames !== 2) return `el análisis no filtró la imagen sin usar: ${report.summary.images} imágenes / ${report.summary.frames} cuadros`;
+    const broken = webExportFixture();
+    broken.blankScene.scenes[0].objects.push({ id: 'sprite_x', name: 'Fantasma', frame: 'fantasma', x: 3, y: 3 });
+    broken.blankScene.scenes[0].objects.push({ id: 'sprite_y', name: 'Sin recurso', frame: 'hero', x: 4, y: 4, imageResourceId: 'img_que_falta' });
+    broken.graph.nodes[1].config.scene = 'Escena Fantasma';
+    broken.graph.nodes.push({ id: 'spawn', title: 'Crear prefab', kind: 'action_spawn_prefab', x: 200, y: 100, config: { prefab: 'prefab_x', dx: 1, dy: 0 } });
+    broken.graph.edges.push({ a: 'ev', b: 'spawn' });
+    const bad = analyzeWebGameExport(broken, { builtinFrames: new Set() });
+    if (bad.ok || !bad.missing.length) return 'el análisis no detectó las referencias faltantes';
+    const text = bad.missing.map((m) => m.message).join(' | ');
+    if (!text.includes('fantasma')) return `no avisó del sprite inexistente: ${text}`;
+    if (!text.includes('Escena Fantasma')) return `no avisó de la escena inexistente de la regla: ${text}`;
+    if (!text.includes('prefab_x')) return `no avisó del prefab inexistente: ${text}`;
+    if (!text.includes('img_que_falta')) return `no avisó del recurso inexistente del objeto: ${text}`;
+    const colony = analyzeWebGameExport(webExportColonyFixture(), { builtinFrames: new Set() });
+    if (!colony.ok || colony.mode !== 'colony' || colony.summary.items < 10) return `el análisis de colonia falló: ${JSON.stringify(colony.missing)}`;
+    const badColonyProject = webExportColonyFixture();
+    badColonyProject.data.recipes.rota = { id: 'rota', output: 'noExiste', count: 1, inputs: { materialFantasma: 2 }, station: 'estacionFantasma' };
+    const badColony = analyzeWebGameExport(badColonyProject, { builtinFrames: new Set() });
+    const colonyText = badColony.missing.map((m) => m.message).join(' | ');
+    if (!colonyText.includes('noExiste') || !colonyText.includes('materialFantasma') || !colonyText.includes('estacionFantasma')) return `el análisis de colonia no detectó la receta rota: ${colonyText}`;
+    return true;
+  });
+
+  test('exportar juego web: paquete estático con escenas y recursos necesarios, sin Studio ni claves', () => {
+    const project = webExportFixture();
+    const built = buildWebGameExport(project, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), date: new Date('2026-01-02T03:04:06Z') });
+    if (!built.ok) return `el paquete válido salió con faltantes: ${JSON.stringify(built.missing)}`;
+    if (built.filename !== 'isla-de-prueba-web.zip') return `nombre de paquete inesperado: ${built.filename}`;
+    const paths = built.files.map((f) => f.path);
+    for (const required of ['index.html', 'game.js', 'game.json', 'README.txt', 'runtime/export/standalone-blank.js', 'runtime/engine.js', 'runtime/game/blank.js', 'assets/images/img_hero.png']) {
+      if (!paths.includes(required)) return `falta ${required} en el paquete`;
+    }
+    if (paths.some((p) => p.includes('standalone-colony') || p.includes('game/sample.js'))) return 'el juego 2D incluyó módulos de la colonia';
+    if (paths.some((p) => p.endsWith('studio/studio.js') || p.includes('/editor/'))) return 'el paquete incluyó Studio o el editor';
+    if (paths.includes('assets/images/img_unused.png')) return 'el paquete incluyó una imagen sin usar';
+    const pkg = createStaticPackage(built.files);
+    const index = pkg.get('./index.html');
+    const gameJs = pkg.get('./game.js');
+    const gameJson = pkg.get('./game.json');
+    const readme = pkg.get('./README.txt');
+    if (!index.ok || !gameJs.ok || !gameJson.ok || !readme.ok) return 'el servidor estático virtual no encontró los archivos base';
+    if (!index.text.includes('id="exportStart"') || !index.text.includes('./game.js')) return 'la página de inicio no tiene el botón Jugar o el arranque del juego';
+    if (!index.text.includes('<title>Isla de Prueba</title>')) return 'la página de inicio no lleva el nombre del juego';
+    if (!gameJs.text.includes('./runtime/export/standalone-blank.js')) return 'game.js no arranca el runtime independiente 2D';
+    for (const path of webGameRuntimeModules('blank')) {
+      if (!pkg.get(`./runtime/${path}`).ok) return `el servidor estático virtual no sirve runtime/${path}`;
+    }
+    if (!pkg.get('./assets/images/img_hero.png').ok) return 'el servidor estático virtual no sirve la imagen usada';
+    if (/https?:\/\//.test(index.text) || /https?:\/\//.test(gameJs.text) || /https?:\/\//.test(gameJson.text)) return 'el paquete depende de URLs externas';
+    const data = JSON.parse(gameJson.text);
+    if (data.format !== 'probon-web-game' || data.mode !== 'blank') return 'game.json no tiene el formato de juego web 2D';
+    if (data.scene.scenes.length !== 2 || data.scene.scenes.map((s) => s.name).join('|') !== 'Inicio|Nivel 2') return 'game.json no lleva solo las escenas necesarias';
+    if (data.scene.initialSceneId !== 'scene_1' || data.scene.activeSceneId !== 'scene_1') return 'el juego exportado no empieza por la escena inicial';
+    if (!data.scene.scenes.some((s) => s.objects.some((o) => o.frame === 'hero'))) return 'game.json no conserva los sprites de la escena';
+    if (data.rules.nodes.length !== 2 || data.rules.nodes.some((n) => n.kind === 'ai')) return `las reglas exportadas conservan nodos de editor: ${data.rules.nodes.length}`;
+    if (!data.rules.nodes.some((n) => n.kind === 'action_change_scene')) return 'las reglas exportadas perdieron el cambio de escena';
+    if (data.actions.jump.keys.join(',') !== 'Space') return 'las acciones del proyecto no se exportaron';
+    if (!data.scripts || !/addItem\("berry", 2\)/.test(data.scripts.engine)) return 'el Código del motor no se incluyó en el paquete';
+    if (data.images.length !== 1 || data.images[0].id !== 'img_hero' || data.images[0].frames.map((f) => f.name).join(',') !== 'hero,meta') return 'las imágenes del paquete no son solo las usadas';
+    if (data.images[0].file !== 'assets/images/img_hero.png') return 'la imagen exportada no apunta a su archivo del paquete';
+    const raw = JSON.stringify(data);
+    if (raw.includes('sk-secreto-ia') || raw.includes('iaBridge') || raw.includes('endpoint')) return 'game.json filtró la IA o claves';
+    if ('pixel' in data || 'uiLayout' in data || 'customMod' in data || 'mapPhysics' in data) return 'game.json arrastró contenido no usado por el juego 2D';
+    if (!readme.text.includes('servidor estático') || !readme.text.includes('game.json')) return 'README del paquete incompleto';
+    if (built.zip[0] !== 0x50 || built.zip[1] !== 0x4b) return 'el paquete descargable no es un ZIP';
+    const entries = readZipEntries(built.zip);
+    if (entries.length !== built.files.length) return `el ZIP no lleva todos los archivos (${entries.length}/${built.files.length})`;
+    if (!entries.some((e) => e.path === 'game.json')) return 'el ZIP no incluye game.json';
+    let missingModule = '';
+    try { buildWebGameExport(project, { moduleSources: { 'engine.js': '' }, builtinFrames: new Set() }); }
+    catch (err) { missingModule = err.message || ''; }
+    if (!missingModule.includes('Falta el módulo')) return 'el exportador no avisa si falta un módulo del runtime';
+    const colonyPackage = buildWebGameExport(webExportColonyFixture(), { moduleSources: webExportModuleStubs('colony'), builtinFrames: new Set() });
+    if (!colonyPackage.ok) return `el paquete de colonia salió con faltantes: ${JSON.stringify(colonyPackage.missing)}`;
+    const colonyPaths = colonyPackage.files.map((f) => f.path);
+    if (!colonyPaths.includes('runtime/export/standalone-colony.js') || !colonyPaths.includes('runtime/game/sample.js')) return 'el paquete de colonia no incluye el runtime de colonia';
+    if (colonyPaths.includes('runtime/export/standalone-blank.js') || colonyPaths.includes('runtime/game/blank.js')) return 'el paquete de colonia incluyó módulos 2D sin usar';
+    const colonyData = JSON.parse(colonyPackage.files.find((f) => f.path === 'game.json').data);
+    if (colonyData.mode !== 'colony' || colonyData.data.items.wood.name !== 'Madera') return 'game.json de colonia no lleva sus datos';
+    if (!colonyData.scripts.engine.includes('addItem')) return 'game.json de colonia no lleva su Código del motor';
+    if (JSON.stringify(colonyData).includes('sk-secreta')) return 'game.json de colonia filtró claves';
+    if (!colonyPackage.files.find((f) => f.path === 'game.js').data.includes('standalone-colony.js')) return 'game.js de colonia no arranca su runtime';
+    return true;
+  });
+
+  test('exportar juego web: servidor estático limpio, empezar, cambiar de nivel y terminar', () => {
+    const built = buildWebGameExport(webExportFixture(), { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set() });
+    if (!built.ok) return 'no se pudo generar el paquete para la prueba de servidor';
+    const server = createStaticPackage(built.files);
+    const index = server.get('./index.html');
+    const gameJs = server.get('./game.js');
+    const jsonFile = server.get('./game.json');
+    if (!index.ok || !gameJs.ok || !jsonFile.ok) return 'el servidor estático limpio no encontró la página o el juego';
+    if (server.get('/api/ai').ok) return 'el paquete no debe necesitar /api';
+    if (!index.text.includes('id="exportStart"') || !/from '\.\/runtime\/export\/standalone-blank\.js'/.test(gameJs.text)) return 'la página o el arranque no son autocontenidos';
+    for (const path of ['runtime/export/standalone-blank.js', 'runtime/engine.js', 'runtime/game/blank.js', 'assets/images/img_hero.png']) {
+      if (!server.get(`./${path}`).ok) return `falta ${path} en el servidor estático limpio`;
+    }
+    const exportData = normalizeExportedGameData(JSON.parse(jsonFile.text));
+    const ecs = new ECS(64);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', { frame: ['u16', 0] });
+    const frames = { missing: { id: 1 } };
+    let nextFrameId = 2;
+    const registered = [];
+    let atlasRefreshes = 0;
+    const atlas = {
+      frames,
+      frameId: (name) => (frames[name] ? frames[name].id : frames.missing.id),
+      registerExternalFrames(image, specs) {
+        for (const spec of specs) {
+          registered.push(spec.name);
+          if (!frames[spec.name]) frames[spec.name] = { id: nextFrameId++ };
+        }
+        return { added: specs.length, updated: 0, names: specs.map((s) => s.name), pages: 1 };
+      },
+    };
+    const engine = {
+      world: {}, ecs, atlas, seed: 1337, paused: false, simTime: 0,
+      camera: { x: 0, y: 0, zoom: 1.5, shakeX: 0, shakeY: 0 },
+      input: {
+        down: new Set(), blockGameInput: false, touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+        setActionBindings() {}, moveVector() { return { x: 0, y: 0 }; }, isDown() { return false; }, clearClicks() {},
+      },
+      renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {}, refreshAtlas() { atlasRefreshes++; } },
+      addSystem() { return this; },
+      addFrameListener() {},
+      setPaused(v) { this.paused = !!v; },
+      setGame(game) { this.game = game; if (game && typeof game.setup === 'function') game.setup(this); },
+      stop() { this.stopped = true; },
+      spawnSprite(opts = {}) {
+        return ecs.create({
+          transform: { x: Math.round((opts.x ?? 0) * FP), y: Math.round((opts.y ?? 0) * FP), rot: opts.rot ?? 0 },
+          sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+        });
+      },
+    };
+    let completions = 0;
+    const controller = createExportedGame({
+      data: exportData, engine,
+      imageElements: { img_hero: { width: 2, height: 1 } },
+      hooks: { onComplete: () => { completions++; } },
+    });
+    if (!controller.started || !controller.game.testing) return 'el juego exportado no empezó en su escena inicial';
+    if (controller.activeSceneId !== 'scene_1') return `el juego exportado no abrió la escena inicial: ${controller.activeSceneId}`;
+    if (controller.visited.has('scene_2') || controller.completed) return 'el juego exportado dio el nivel 2 por visitado antes de jugar';
+    if (!registered.includes('hero') || !registered.includes('meta')) return `no se registraron los frames de la hoja exportada: ${registered.join(',')}`;
+    if (!atlasRefreshes) return 'el atlas no se refrescó al cargar la hoja exportada';
+    if (controller.game.countItem('berry') !== 2) return `el script del paquete no se ejecutó: ${controller.game.countItem('berry')}`;
+    if (controller.update()) return 'el juego se terminó antes de cambiar de nivel';
+    if (!controller.game.stepTestSandbox(1 / 60, { x: 0, y: 0, jump: true })) return 'no se pudo avanzar el juego exportado';
+    if (controller.activeSceneId !== 'scene_2') return `la regla de entrada no cambió al nivel 2: ${controller.activeSceneId}`;
+    if (!controller.update() || !controller.completed) return 'el juego no se completó al visitar todas las escenas';
+    if (completions !== 1) return `el final del juego no avisó una vez: ${completions}`;
+    if (!controller.game.testSandbox.paused) return 'el final no detuvo la simulación del juego exportado';
+    if (!controller.restart()) return 'no se pudo volver a jugar el juego exportado';
+    if (controller.completed || controller.activeSceneId !== 'scene_1' || controller.visited.has('scene_2')) return 'volver a jugar no reinició las escenas';
+    if (engine.paused) return 'volver a jugar dejó el motor en pausa';
+    controller.stop();
+    if (controller.game.testing || controller.game.testSandbox) return 'detener no liberó el juego exportado';
+    return true;
+  });
+
+  test('android: configuración de nombre, identificador, orientación y versión', () => {
+    const defaults = defaultAndroidConfig({ name: 'Isla de Prueba', slug: 'isla-de-prueba' });
+    if (defaults.appName !== 'Isla de Prueba') return 'el nombre por defecto no se tomó del juego';
+    if (defaults.applicationId !== 'com.probon.game.isladeprueba') return `identificador por defecto inesperado: ${defaults.applicationId}`;
+    if (defaults.applicationId === 'com.probon.motor2d') return 'el juego no debe compartir identificador con el editor';
+    for (const id of ['landscape', 'portrait', 'auto']) {
+      if (!ANDROID_ORIENTATIONS.some((entry) => entry.id === id)) return `falta la orientación ${id}`;
+    }
+    if (androidScreenOrientation('portrait') !== 'sensorPortrait' || androidScreenOrientation('landscape') !== 'sensorLandscape' || androidScreenOrientation('auto') !== 'unspecified') return 'las orientaciones no se traducen al manifiesto';
+    const good = normalizeAndroidConfig({
+      appName: '  Mi Juego  ', applicationId: 'com.ejemplo.mijuego', orientation: 'portrait',
+      versionName: '2.3.4-beta', versionCode: '12',
+    }, defaults);
+    if (!good.ok) return `una configuración válida no pasó: ${good.errors.join(' | ')}`;
+    if (good.config.appName !== 'Mi Juego' || good.config.applicationId !== 'com.ejemplo.mijuego' || good.config.orientation !== 'portrait') return 'la configuración válida no se conservó';
+    if (good.config.versionName !== '2.3.4-beta' || good.config.versionCode !== 12) return 'la versión configurable no se conservó';
+    const badId = normalizeAndroidConfig({ applicationId: 'Juego' }, defaults);
+    if (badId.ok || !badId.errors.some((msg) => /identificador/i.test(msg))) return 'no se rechazó un identificador inválido';
+    const badKeyword = normalizeAndroidConfig({ applicationId: 'com.ejemplo.class' }, defaults);
+    if (badKeyword.ok) return 'no se rechazó una palabra reservada en el identificador';
+    const badOrientation = normalizeAndroidConfig({ orientation: 'diagonal' }, defaults);
+    if (badOrientation.ok) return 'no se rechazó una orientación desconocida';
+    const badVersion = normalizeAndroidConfig({ versionName: 'v1', versionCode: 0 }, defaults);
+    if (badVersion.ok || badVersion.errors.length < 2) return 'no se rechazaron versión o código inválidos';
+    const badName = normalizeAndroidConfig({ appName: '   ' }, defaults);
+    if (badName.ok) return 'no se rechazó un nombre vacío';
+    return true;
+  });
+
+  test('android: proyecto con recursos del juego, sin editor, APK de prueba y AAB con firma externa', () => {
+    const webGame = buildWebGameExport(webExportFixture(), {
+      moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), date: new Date('2026-01-02T03:04:06Z'),
+    });
+    const built = buildGameAndroidProject(webGame, {
+      appName: 'Isla de Prueba', applicationId: 'com.ejemplo.isla', orientation: 'portrait',
+      versionName: '2.0.1', versionCode: 12,
+    }, { date: new Date('2026-01-02T03:04:06Z') });
+    if (!built.ok) return `el proyecto Android válido no se generó: ${built.errors.join(' | ')}`;
+    if (built.filename !== 'isla-de-prueba-android.zip') return `nombre de proyecto Android inesperado: ${built.filename}`;
+    if (built.zip[0] !== 0x50 || built.zip[1] !== 0x4b) return 'el proyecto Android descargable no es un ZIP';
+    if (readZipEntries(built.zip).length !== built.files.length) return 'el ZIP Android no lleva todos los archivos';
+    const pkg = createStaticPackage(built.files);
+    const manifest = pkg.get('./android/AndroidManifest.xml');
+    if (!manifest.ok) return 'falta el manifiesto Android';
+    if (!manifest.text.includes('package="com.ejemplo.isla"')) return 'el manifiesto no usa el identificador configurado';
+    if (!manifest.text.includes('android:versionCode="12"') || !manifest.text.includes('android:versionName="2.0.1"')) return 'el manifiesto no usa la versión configurada';
+    if (!manifest.text.includes('android:screenOrientation="sensorPortrait"')) return 'el manifiesto no usa la orientación configurada';
+    if (!manifest.text.includes('@string/app_name') || !manifest.text.includes('@drawable/ic_game')) return 'el manifiesto no usa el nombre e icono del juego';
+    if (manifest.text.includes('android.permission.INTERNET')) return 'el APK del juego no debe pedir permiso INTERNET';
+    if (manifest.text.includes('com.probon.motor2d')) return 'el manifiesto Android parece el del editor';
+    const strings = pkg.get('./android/res/values/strings.xml');
+    if (!strings.ok || !strings.text.includes('>Isla de Prueba<')) return 'strings.xml no lleva el nombre del juego';
+    const javaFile = pkg.get('./android/java/com/ejemplo/isla/MainActivity.java');
+    if (!javaFile.ok) return 'falta MainActivity en la ruta del identificador configurado';
+    const java = javaFile.text;
+    if (!java.includes('package com.ejemplo.isla;') || !java.includes('class MainActivity')) return 'MainActivity no usa el paquete configurado';
+    if (!java.includes('getAssets().open("www" + path)') || !java.includes('https://gameassets.probon.local/index.html')) return 'MainActivity no sirve el juego desde assets/www';
+    if (!java.includes('setJavaScriptEnabled(true)') || !java.includes('setDomStorageEnabled(true)')) return 'MainActivity no activa JavaScript y almacenamiento del WebView';
+    if (!java.includes('setSupportZoom(false)') || !java.includes('webView.requestFocus()')) return 'MainActivity no prepara la respuesta al tacto';
+    if (!java.includes('window.__probonSave') || !java.includes('saveGame()')) return 'MainActivity no guarda la partida al pausar';
+    if (pkg.get('/api/ai').ok) return 'el proyecto Android no debe depender de /api';
+    for (const path of [
+      'android/assets/www/index.html', 'android/assets/www/game.js', 'android/assets/www/game.json',
+      'android/assets/www/runtime/export/standalone-blank.js', 'android/assets/www/runtime/engine.js',
+      'android/assets/www/runtime/core/chunk-worker.js', 'android/assets/www/assets/images/img_hero.png',
+    ]) {
+      if (!pkg.get(`./${path}`).ok) return `falta ${path} en el proyecto Android`;
+    }
+    if (pkg.get('./android/assets/www/assets/images/img_unused.png').ok) return 'el proyecto Android incluyó una imagen sin usar';
+    if (pkg.get('./android/assets/www/studio/studio.js').ok || pkg.get('./android/assets/www/src/studio/studio.js').ok) return 'el proyecto Android incluyó Studio';
+    const gameJson = JSON.parse(pkg.get('./android/assets/www/game.json').text);
+    if (gameJson.persist !== true) return 'game.json Android no activa el guardado persistente';
+    if (JSON.stringify(gameJson).includes('sk-secreto-ia') || JSON.stringify(gameJson).includes('iaBridge')) return 'game.json Android filtró claves o IA';
+    const script = pkg.get('./android/build-game.sh');
+    if (!script.ok) return 'falta el guion de compilación Android';
+    if (!script.text.includes('set -euo pipefail') || !script.text.includes('test-apk') || !script.text.includes('release-aab')) return 'el guion Android no compila APK de prueba y AAB';
+    if (!script.text.includes('APP_SLUG="isla-de-prueba"') || !script.text.includes('-test.apk') || !script.text.includes('-release.aab')) return 'el guion Android no nombra los artefactos del juego';
+    if (!script.text.includes('apksigner') || !script.text.includes('jarsigner') || !script.text.includes('bundletool')) return 'el guion Android no usa apksigner, jarsigner y bundletool';
+    if (!script.text.includes('GAME_KEYSTORE_PATH') || !script.text.includes('GAME_KEYSTORE_BASE64') || !script.text.includes('GAME_KEYSTORE_PASSWORD') || !script.text.includes('GAME_KEY_ALIAS')) return 'el guion Android no acepta firma externa por entorno';
+    if (!script.text.includes('--proto-format') || !script.text.includes('build-bundle')) return 'el guion Android no construye la AAB con manifiesto proto';
+    const workflow = pkg.get('./.github/workflows/android-game.yml');
+    if (!workflow.ok) return 'falta el flujo de GitHub Actions del juego Android';
+    if (!workflow.text.includes('android/build-game.sh test-apk') || !workflow.text.includes('android/build-game.sh release-aab')) return 'el flujo Android no compila APK y AAB';
+    if (!workflow.text.includes('GAME_KEYSTORE_BASE64') || !workflow.text.includes('actions/upload-artifact@v4')) return 'el flujo Android no usa secretos ni guarda artefactos';
+    if (!workflow.text.includes("if: ${{ env.GAME_KEYSTORE_BASE64 != '' }}")) return 'el flujo Android no condiciona la AAB a la firma externa';
+    const readme = pkg.get('./README.md').text;
+    if (!readme.includes('sin conexión') || !readme.includes('tacto') || !readme.includes('partida') || !readme.includes('com.probon.motor2d')) return 'el README Android no explica conexión, tacto, partida ni la diferencia con el editor';
+    const bad = buildGameAndroidProject(webGame, { applicationId: 'malo', orientation: 'vertical' });
+    if (bad.ok || !bad.errors.length || bad.zip) return 'el empaquetador Android no rechaza configuración inválida';
+    const failureFree = buildWebGameExport(webExportFixture(), { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set() });
+    const missing = buildGameAndroidProject({ ...failureFree, ok: false }, {});
+    if (missing.ok || !missing.errors.some((msg) => /referencias faltantes/i.test(msg))) return 'el empaquetador Android no avisa de referencias faltantes';
+    const colonyWeb = buildWebGameExport(webExportColonyFixture(), { moduleSources: webExportModuleStubs('colony'), builtinFrames: new Set() });
+    const colonyBuilt = buildGameAndroidProject(colonyWeb, { appName: 'Colonia Prueba' });
+    if (!colonyBuilt.ok) return `el proyecto Android de colonia falló: ${colonyBuilt.errors.join(' | ')}`;
+    const colonyPkg = createStaticPackage(colonyBuilt.files);
+    if (!colonyPkg.get('./android/assets/www/runtime/export/standalone-colony.js').ok) return 'el proyecto Android de colonia no incluye su runtime';
+    if (!colonyPkg.get('./android/assets/www/runtime/game/sample.js').ok) return 'el proyecto Android de colonia no incluye SampleGame';
+    if (!colonyPkg.get('./android/assets/www/runtime/core/save.js').ok) return 'el proyecto Android de colonia no incluye el guardado local';
+    const colonyData = JSON.parse(colonyPkg.get('./android/assets/www/game.json').text);
+    if (colonyData.persist !== true || colonyData.mode !== 'colony') return 'game.json Android de colonia no activa persistencia';
+    return true;
+  });
+
+  test('android: el juego guarda y recupera la partida al cerrar sin duplicar el script', () => {
+    const built = buildWebGameExport(webExportFixture(), {
+      moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), persist: true,
+    });
+    if (!built.ok || built.data.persist !== true) return 'la exportación con persistencia no marcó el juego';
+    const exportData = normalizeExportedGameData(JSON.parse(JSON.stringify(built.data)));
+    if (exportData.persist !== true) return 'normalizar el juego perdió la persistencia';
+    const storage = memoryStorage();
+    const first = blankExportFakeEngine();
+    const c1 = createExportedGame({
+      data: exportData, engine: first.engine, imageElements: { img_hero: { width: 2, height: 1 } }, storage,
+    });
+    if (!c1.persistent) return 'el juego Android no activó la persistencia';
+    if (!c1.game.stepTestSandbox(1 / 60, { x: 0, y: 0, jump: true })) return 'no se pudo avanzar el juego Android';
+    if (c1.activeSceneId !== 'scene_2') return `el juego Android no cambió de escena antes de guardar: ${c1.activeSceneId}`;
+    c1.game.inventory.berry = 5;
+    if (!c1.save()) return 'no se pudo guardar la partida Android';
+    if (!storage.getItem('probon.webgame.isla-de-prueba.save')) return 'la partida Android no quedó en el almacenamiento local';
+    c1.stop();
+    const second = blankExportFakeEngine();
+    const c2 = createExportedGame({
+      data: exportData, engine: second.engine, imageElements: { img_hero: { width: 2, height: 1 } }, storage,
+    });
+    if (!c2.started || c2.activeSceneId !== 'scene_2') return `al reabrir no se recuperó la escena: ${c2.activeSceneId}`;
+    if (!c2.visited.has('scene_2')) return 'al reabrir no se recuperó el progreso de escenas';
+    if (c2.game.countItem('berry') !== 5) return `al reabrir el inventario no se recuperó sin duplicar el script: ${c2.game.countItem('berry')}`;
+    if (c2.completed) return 'al reabrir se marcó completado antes de tiempo';
+    if (!c2.update() || !c2.completed) return 'el juego recuperado no terminó al visitar todas las escenas';
+    if (!c2.save()) return 'no se pudo guardar el final del juego Android';
+    c2.stop();
+    const third = blankExportFakeEngine();
+    const c3 = createExportedGame({
+      data: exportData, engine: third.engine, imageElements: { img_hero: { width: 2, height: 1 } }, storage,
+    });
+    if (!c3.completed || c3.activeSceneId !== 'scene_2') return 'al reabrir no se recuperó el juego terminado';
+    if (!c3.game.testSandbox.paused) return 'al reabrir el juego terminado no quedó en pausa';
+    if (!c3.restart()) return 'no se pudo volver a jugar tras reabrir';
+    if (c3.completed || c3.activeSceneId !== 'scene_1') return 'volver a jugar no reinició la partida recuperada';
+    c3.stop();
+    return true;
+  });
+
+  test('studio: Exportar juego ofrece el proyecto Android configurable', () => {
+    if (typeof document === 'undefined') return true;
+    const studio = Object.assign(Object.create(Studio.prototype), {
+      projectName: 'Isla de Prueba',
+      root: null,
+      _androidExportDialog: null,
+      _webExportDialog: null,
+      _androidExportBusy: false,
+      _webExportBusy: false,
+      buildProject: () => webExportFixture(),
+      onToast() {}, onLive() {}, onApplied() {}, log() {}, showRight() {},
+    });
+    try {
+      const report = Studio.prototype.openAndroidGameExport.call(studio);
+      if (!report || !report.ok) return 'el diálogo Android no analizó el juego';
+      const dialog = studio._androidExportDialog;
+      if (!dialog) return 'no se creó el diálogo de proyecto Android';
+      for (const selector of ['#androidExportAppName', '#androidExportApplicationId', '#androidExportOrientation', '#androidExportVersionName', '#androidExportVersionCode']) {
+        if (!dialog.querySelector(selector)) return `falta el campo ${selector} en el diálogo Android`;
+      }
+      if (dialog.querySelectorAll('#androidExportOrientation option').length !== 3) return 'el diálogo Android no ofrece las tres orientaciones';
+      if (dialog.querySelector('#androidExportApplicationId').value !== 'com.probon.game.isladeprueba') return 'el diálogo Android no propone el identificador del juego';
+      const download = dialog.querySelector('#androidExportDownload');
+      if (!download || download.disabled) return 'la descarga del proyecto Android debería estar activa';
+      const appIdInput = dialog.querySelector('#androidExportApplicationId');
+      appIdInput.value = 'malo';
+      appIdInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (!download.disabled) return 'la descarga Android no se desactiva con un identificador inválido';
+      if (!dialog.querySelector('#androidExportErrors').textContent.includes('identificador')) return 'el diálogo Android no muestra el error de identificador';
+      appIdInput.value = 'com.ejemplo.juego';
+      appIdInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (download.disabled) return 'la descarga Android no se reactiva con configuración válida';
+      const webDialog = Studio.prototype._webExportDialogEl.call(studio);
+      if (!webDialog?.querySelector('#webExportAndroid')) return 'Exportar juego no ofrece el proyecto Android';
+      Studio.prototype.openWebGameExport.call(studio);
+      if (studio._webExportDialog.classList.contains('hidden')) return 'el diálogo de exportar juego no se abrió';
+      return true;
+    } finally {
+      studio._androidExportDialog?.remove();
+      studio._webExportDialog?.remove();
+    }
+  });
+
+  test('ios: configuración de nombre, bundle ID, orientación, zonas seguras, versión y firma', () => {
+    const defaults = defaultIosConfig({ name: 'Isla de Prueba', slug: 'isla-de-prueba' });
+    if (defaults.appName !== 'Isla de Prueba') return 'el nombre por defecto no se tomó del juego';
+    if (defaults.bundleId !== 'com.probon.game.isladeprueba') return `bundle ID por defecto inesperado: ${defaults.bundleId}`;
+    if (defaults.orientation !== 'landscape' || defaults.safeAreas !== 'respect') return 'los valores por defecto de orientación o zonas seguras no son los esperados';
+    if (defaults.versionName !== '1.0.0' || defaults.buildNumber !== 1) return 'la versión por defecto no es la esperada';
+    if (defaults.signingStyle !== 'automatic') return 'el estilo de firma por defecto debe ser automático';
+    for (const id of ['landscape', 'portrait', 'auto']) {
+      if (!IOS_ORIENTATIONS.some((entry) => entry.id === id)) return `falta la orientación ${id}`;
+    }
+    for (const id of ['respect', 'full']) {
+      if (!IOS_SAFE_AREAS.some((entry) => entry.id === id)) return `falta la zona segura ${id}`;
+    }
+    for (const id of ['automatic', 'manual']) {
+      if (!IOS_SIGNING_STYLES.some((entry) => entry.id === id)) return `falta el estilo de firma ${id}`;
+    }
+    const good = normalizeIosConfig({
+      appName: '  Mi Juego  ', bundleId: 'com.ejemplo.mijuego', orientation: 'portrait', safeAreas: 'full',
+      versionName: '2.4.1', buildNumber: '9', teamId: 'abcde12345', signingStyle: 'manual',
+      provisioningProfile: 'Perfil App Store', signingIdentity: 'Apple Distribution',
+    }, defaults);
+    if (!good.ok) return `una configuración iOS válida no pasó: ${good.errors.join(' | ')}`;
+    if (good.config.appName !== 'Mi Juego' || good.config.bundleId !== 'com.ejemplo.mijuego') return 'la configuración iOS no conservó nombre o bundle ID';
+    if (good.config.orientation !== 'portrait' || good.config.safeAreas !== 'full') return 'la orientación o zonas seguras no se conservaron';
+    if (good.config.versionName !== '2.4.1' || good.config.buildNumber !== 9) return 'la versión o compilación no se conservaron';
+    if (good.config.teamId !== 'ABCDE12345' || good.config.signingStyle !== 'manual') return 'los ajustes de firma no se conservaron';
+    if (good.config.provisioningProfile !== 'Perfil App Store' || good.config.signingIdentity !== 'Apple Distribution') return 'el perfil o la identidad de firma no se conservaron';
+    const badId = normalizeIosConfig({ bundleId: 'Juego' }, defaults);
+    if (badId.ok || !badId.errors.some((msg) => /bundle ID/i.test(msg))) return 'no se rechazó un bundle ID inválido';
+    const badId2 = normalizeIosConfig({ bundleId: 'com.ejemplo.juego_' }, defaults);
+    if (badId2.ok) return 'no se rechazó un guion bajo en el bundle ID';
+    const badOrientation = normalizeIosConfig({ orientation: 'diagonal' }, defaults);
+    if (badOrientation.ok) return 'no se rechazó una orientación iOS desconocida';
+    const badSafe = normalizeIosConfig({ safeAreas: 'recortar' }, defaults);
+    if (badSafe.ok) return 'no se rechazaron unas zonas seguras desconocidas';
+    const badVersion = normalizeIosConfig({ versionName: '1.2.3.4', buildNumber: 0 }, defaults);
+    if (badVersion.ok || badVersion.errors.length < 2) return 'no se rechazaron versión o compilación inválidas';
+    const badTeam = normalizeIosConfig({ teamId: 'ABC' }, defaults);
+    if (badTeam.ok) return 'no se rechazó un Team ID inválido';
+    const badSigning = normalizeIosConfig({ signingStyle: 'rara' }, defaults);
+    if (badSigning.ok) return 'no se rechazó un estilo de firma desconocido';
+    const badName = normalizeIosConfig({ appName: '   ' }, defaults);
+    if (badName.ok) return 'no se rechazó un nombre vacío';
+    return true;
+  });
+
+  test('ios: proyecto Xcode con recursos locales, zonas seguras, pausa/reanudación y simulador', () => {
+    const webGame = buildWebGameExport(webExportFixture(), {
+      moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), date: new Date('2026-01-02T03:04:06Z'),
+    });
+    const built = buildGameIosProject(webGame, {
+      appName: 'Isla de Prueba', bundleId: 'com.ejemplo.isla', orientation: 'portrait', safeAreas: 'respect',
+      versionName: '2.0.1', buildNumber: 12, teamId: 'ABCDE12345', signingStyle: 'manual',
+      provisioningProfile: 'Perfil App Store', signingIdentity: 'Apple Distribution',
+    }, { date: new Date('2026-01-02T03:04:06Z') });
+    if (!built.ok) return `el proyecto iOS válido no se generó: ${built.errors.join(' | ')}`;
+    if (built.filename !== 'isla-de-prueba-ios.zip') return `nombre de proyecto iOS inesperado: ${built.filename}`;
+    if (built.zip[0] !== 0x50 || built.zip[1] !== 0x4b) return 'el proyecto iOS descargable no es un ZIP';
+    if (readZipEntries(built.zip).length !== built.files.length) return 'el ZIP iOS no lleva todos los archivos';
+    if (built.summary.safeAreas !== 'respect' || built.summary.swiftMask !== '.portrait' || built.summary.simulatorZip !== 'ios/build/dist/isla-de-prueba-simulator.zip') return 'el resumen iOS no refleja la configuración';
+    const pkg = createStaticPackage(built.files);
+    const pbx = pkg.get('./ios/ProbonGame.xcodeproj/project.pbxproj');
+    if (!pbx.ok) return 'falta el proyecto Xcode project.pbxproj';
+    for (const expected of [
+      'PRODUCT_BUNDLE_IDENTIFIER = "com.ejemplo.isla";',
+      'MARKETING_VERSION = 2.0.1;',
+      'CURRENT_PROJECT_VERSION = 12;',
+      'DEVELOPMENT_TEAM = ABCDE12345;',
+      'CODE_SIGN_STYLE = Manual;',
+      'PROVISIONING_PROFILE_SPECIFIER = "Perfil App Store";',
+      'CODE_SIGN_IDENTITY = "Apple Distribution";',
+      'INFOPLIST_FILE = ProbonGame/Info.plist;',
+      'IPHONEOS_DEPLOYMENT_TARGET = 14.0;',
+      'TARGETED_DEVICE_FAMILY = "1,2";',
+      'ProvisioningStyle = Manual;',
+      'DevelopmentTeam = ABCDE12345;',
+      'path = www;',
+      'Class = ProbonGame.app;',
+    ]) {
+      if (expected === 'Class = ProbonGame.app;') {
+        if (!pbx.text.includes('/* ProbonGame.app */')) return 'el proyecto Xcode no referencia la app ProbonGame';
+        continue;
+      }
+      if (!pbx.text.includes(expected)) return `el project.pbxproj no contiene ${expected}`;
+    }
+    if (!pbx.text.includes('GameViewController.swift in Sources') || !pbx.text.includes('GameSchemeHandler.swift in Sources')) return 'el proyecto Xcode no compila las fuentes Swift del juego';
+    if (!pbx.text.includes('Assets.xcassets in Resources') || !pbx.text.includes('www in Resources')) return 'el proyecto Xcode no incluye los recursos del juego';
+    const scheme = pkg.get('./ios/ProbonGame.xcodeproj/xcshareddata/xcschemes/ProbonGame.xcscheme');
+    if (!scheme.ok || !scheme.text.includes('BlueprintName="ProbonGame"') || !scheme.text.includes('container:ProbonGame.xcodeproj')) return 'falta el esquema compartido de Xcode';
+    const plist = pkg.get('./ios/ProbonGame/Info.plist');
+    if (!plist.ok) return 'falta Info.plist del juego iOS';
+    for (const expected of [
+      '<string>Isla de Prueba</string>',
+      '<key>CFBundleDisplayName</key>',
+      '<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>',
+      '<string>$(MARKETING_VERSION)</string>',
+      '<string>$(CURRENT_PROJECT_VERSION)</string>',
+      '<key>UIRequiresFullScreen</key>',
+      '<key>UIStatusBarHidden</key>',
+      '<key>UIApplicationSceneManifest</key>',
+      '<key>UISupportedInterfaceOrientations~ipad</key>',
+      '<string>UIInterfaceOrientationPortrait</string>',
+    ]) {
+      if (!plist.text.includes(expected)) return `el Info.plist no contiene ${expected}`;
+    }
+    if (plist.text.includes('UIInterfaceOrientationLandscape')) return 'el Info.plist incluye orientaciones no configuradas';
+    const appDelegate = pkg.get('./ios/ProbonGame/AppDelegate.swift');
+    if (!appDelegate.ok || !appDelegate.text.includes('@main') || !appDelegate.text.includes('AVAudioSession') || !appDelegate.text.includes('.playback') || !appDelegate.text.includes('.mixWithOthers')) return 'AppDelegate no prepara la app ni la sesión de audio';
+    const sceneDelegate = pkg.get('./ios/ProbonGame/SceneDelegate.swift');
+    if (!sceneDelegate.ok || !sceneDelegate.text.includes('GameViewController()')) return 'SceneDelegate no abre el juego';
+    const viewController = pkg.get('./ios/ProbonGame/GameViewController.swift');
+    if (!viewController.ok) return 'falta GameViewController.swift';
+    for (const expected of [
+      'respectSafeAreas = true',
+      'view.safeAreaLayoutGuide.topAnchor',
+      'orientationMask: UIInterfaceOrientationMask = .portrait',
+      'setURLSchemeHandler(schemeHandler, forURLScheme: GameSchemeHandler.scheme)',
+      'allowsInlineMediaPlayback = true',
+      'mediaTypesRequiringUserActionForPlayback = []',
+      'AVAudioSession.sharedInstance().setActive(true)',
+      'isUserInteractionEnabled = true',
+      'contentInsetAdjustmentBehavior = .never',
+      'isScrollEnabled = false',
+      'pinchGestureRecognizer?.isEnabled = false',
+      'probon-game://game/index.html',
+      'window.__probonPause',
+      'window.__probonSave',
+      'window.__probonResume',
+      'willResignActiveNotification',
+      'didEnterBackgroundNotification',
+      'didBecomeActiveNotification',
+      'supportedInterfaceOrientations',
+      'prefersStatusBarHidden',
+      'prefersHomeIndicatorAutoHidden',
+    ]) {
+      if (!viewController.text.includes(expected)) return `GameViewController no contiene ${expected}`;
+    }
+    const handler = pkg.get('./ios/ProbonGame/GameSchemeHandler.swift');
+    if (!handler.ok) return 'falta GameSchemeHandler.swift';
+    for (const expected of ['WKURLSchemeHandler', 'static let scheme = "probon-game"', 'Bundle.main.resourceURL', 'appendingPathComponent(rootName)', 'private let rootName = "www"', 'text/javascript', '404 · Juego', 'Data(contentsOf: fileURL)']) {
+      if (!handler.text.includes(expected)) return `GameSchemeHandler no contiene ${expected}`;
+    }
+    if (handler.text.includes('URLSession') || handler.text.includes('http://') || handler.text.includes('https://')) return 'el juego iOS no debe depender de la red para servir sus archivos';
+    for (const path of [
+      'ios/ProbonGame/www/index.html', 'ios/ProbonGame/www/game.js', 'ios/ProbonGame/www/game.json',
+      'ios/ProbonGame/www/runtime/export/standalone-blank.js', 'ios/ProbonGame/www/runtime/engine.js',
+      'ios/ProbonGame/www/runtime/core/chunk-worker.js', 'ios/ProbonGame/www/assets/images/img_hero.png',
+    ]) {
+      if (!pkg.get(`./${path}`).ok) return `falta ${path} en el proyecto iOS`;
+    }
+    if (pkg.get('./ios/ProbonGame/www/assets/images/img_unused.png').ok) return 'el proyecto iOS incluyó una imagen sin usar';
+    if (pkg.get('./ios/ProbonGame/www/studio/studio.js').ok || pkg.get('./ios/ProbonGame/www/src/studio/studio.js').ok) return 'el proyecto iOS incluyó Studio';
+    const gameJson = JSON.parse(pkg.get('./ios/ProbonGame/www/game.json').text);
+    if (gameJson.persist !== true) return 'game.json iOS no activa el guardado persistente';
+    if (JSON.stringify(gameJson).includes('sk-secreto-ia') || JSON.stringify(gameJson).includes('iaBridge')) return 'game.json iOS filtró claves o IA';
+    const script = pkg.get('./ios/scripts/build-simulator.sh');
+    if (!script.ok) return 'falta el guion de compilación para Simulador';
+    for (const expected of ['Darwin', 'xcodebuild', '-scheme "$SCHEME"', '-destination "generic/platform=iOS Simulator"', 'CODE_SIGNING_ALLOWED=NO', 'ditto', 'simulator.zip', 'simctl install booted', 'BUNDLE_ID="com.ejemplo.isla"', 'APP_SLUG="isla-de-prueba"']) {
+      if (!script.text.includes(expected)) return `el guion del simulador no contiene ${expected}`;
+    }
+    const workflow = pkg.get('./.github/workflows/ios-game.yml');
+    if (!workflow.ok || !workflow.text.includes('runs-on: macos-latest') || !workflow.text.includes('bash ios/scripts/build-simulator.sh') || !workflow.text.includes('actions/upload-artifact@v4') || !workflow.text.includes('ios/build/dist/*-simulator.zip')) return 'el flujo iOS no compila en macOS ni guarda el simulador';
+    const readme = pkg.get('./README.md').text;
+    for (const expected of ['Simulador', 'macOS', 'Apple Developer', 'Team ID', 'certificado', 'perfil de aprovisionamiento', 'App Store Connect', 'firmada', 'sin conexión', 'pausa', 'sonido', 'táctiles', 'partida', 'no la app del editor']) {
+      if (!readme.includes(expected)) return `el README iOS no explica ${expected}`;
+    }
+    if (!readme.includes('com.ejemplo.isla')) return 'el README iOS no muestra el bundle ID configurado';
+    const fullSafe = buildGameIosProject(webGame, { appName: 'Pantalla Completa', safeAreas: 'full' });
+    if (!fullSafe.ok) return `el proyecto iOS a pantalla completa falló: ${fullSafe.errors.join(' | ')}`;
+    const fullPkg = createStaticPackage(fullSafe.files);
+    if (!fullPkg.get('./ios/ProbonGame/GameViewController.swift').text.includes('respectSafeAreas = false')) return 'la opción de pantalla completa no se aplica al WebView';
+    const bad = buildGameIosProject(webGame, { bundleId: 'malo', teamId: 'ABC', signingStyle: 'rara' });
+    if (bad.ok || !bad.errors.length || bad.zip) return 'el empaquetador iOS no rechaza configuración inválida';
+    const missing = buildGameIosProject({ ...webGame, ok: false }, {});
+    if (missing.ok || !missing.errors.some((msg) => /referencias faltantes/i.test(msg))) return 'el empaquetador iOS no avisa de referencias faltantes';
+    const colonyWeb = buildWebGameExport(webExportColonyFixture(), { moduleSources: webExportModuleStubs('colony'), builtinFrames: new Set() });
+    const colonyBuilt = buildGameIosProject(colonyWeb, { appName: 'Colonia Prueba' });
+    if (!colonyBuilt.ok) return `el proyecto iOS de colonia falló: ${colonyBuilt.errors.join(' | ')}`;
+    const colonyPkg = createStaticPackage(colonyBuilt.files);
+    if (!colonyPkg.get('./ios/ProbonGame/www/runtime/export/standalone-colony.js').ok || !colonyPkg.get('./ios/ProbonGame/www/runtime/game/sample.js').ok || !colonyPkg.get('./ios/ProbonGame/www/runtime/core/save.js').ok) return 'el proyecto iOS de colonia no incluye su runtime y guardado';
+    const colonyData = JSON.parse(colonyPkg.get('./ios/ProbonGame/www/game.json').text);
+    if (colonyData.persist !== true || colonyData.mode !== 'colony') return 'game.json iOS de colonia no activa persistencia';
+    return true;
+  });
+
+  test('ios: el juego local pausa, reanuda y guarda la partida sin Studio', () => {
+    const built = buildWebGameExport(webExportFixture(), {
+      moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), persist: true,
+    });
+    if (!built.ok) return 'no se generó el paquete con persistencia para iOS';
+    const exportData = normalizeExportedGameData(JSON.parse(JSON.stringify(built.data)));
+    const storage = memoryStorage();
+    const fake = blankExportFakeEngine();
+    const controller = createExportedGame({
+      data: exportData, engine: fake.engine, imageElements: { img_hero: { width: 2, height: 1 } }, storage,
+    });
+    if (typeof controller.pause !== 'function' || typeof controller.resume !== 'function') return 'el runtime exportado no expone pausa y reanudación';
+    if (fake.engine.paused) return 'el juego debía arrancar despierto';
+    if (controller.pause() !== true) return 'pausar el juego local falló';
+    if (!fake.engine.paused) return 'pausar no detuvo el motor del juego';
+    if (!storage.getItem('probon.webgame.isla-de-prueba.save')) return 'pausar no guardó la partida local';
+    if (controller.resume() !== true) return 'reanudar el juego local falló';
+    if (fake.engine.paused) return 'reanudar no despertó el motor del juego';
+    if (controller.game.countItem('berry') !== 2) return 'el script del juego no corrió en local';
+    controller.stop();
+    return true;
+  });
+
+  test('studio: Exportar juego ofrece el proyecto iOS configurable', () => {
+    if (typeof document === 'undefined') return true;
+    const studio = Object.assign(Object.create(Studio.prototype), {
+      projectName: 'Isla de Prueba',
+      root: null,
+      _iosExportDialog: null,
+      _androidExportDialog: null,
+      _webExportDialog: null,
+      _iosExportBusy: false,
+      _androidExportBusy: false,
+      _webExportBusy: false,
+      buildProject: () => webExportFixture(),
+      onToast() {}, onLive() {}, onApplied() {}, log() {}, showRight() {},
+    });
+    try {
+      const report = Studio.prototype.openIosGameExport.call(studio);
+      if (!report || !report.ok) return 'el diálogo iOS no analizó el juego';
+      const dialog = studio._iosExportDialog;
+      if (!dialog) return 'no se creó el diálogo de proyecto iOS';
+      for (const selector of [
+        '#iosExportAppName', '#iosExportBundleId', '#iosExportOrientation', '#iosExportSafeAreas',
+        '#iosExportVersionName', '#iosExportBuildNumber', '#iosExportTeamId', '#iosExportSigningStyle',
+        '#iosExportProvisioningProfile', '#iosExportSigningIdentity',
+      ]) {
+        if (!dialog.querySelector(selector)) return `falta el campo ${selector} en el diálogo iOS`;
+      }
+      if (dialog.querySelectorAll('#iosExportOrientation option').length !== 3) return 'el diálogo iOS no ofrece las tres orientaciones';
+      if (dialog.querySelectorAll('#iosExportSafeAreas option').length !== 2) return 'el diálogo iOS no ofrece las opciones de zonas seguras';
+      if (dialog.querySelectorAll('#iosExportSigningStyle option').length !== 2) return 'el diálogo iOS no ofrece los estilos de firma';
+      if (dialog.querySelector('#iosExportBundleId').value !== 'com.probon.game.isladeprueba') return 'el diálogo iOS no propone el bundle ID del juego';
+      const download = dialog.querySelector('#iosExportDownload');
+      if (!download || download.disabled) return 'la descarga del proyecto iOS debería estar activa';
+      const bundleInput = dialog.querySelector('#iosExportBundleId');
+      bundleInput.value = 'malo';
+      bundleInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (!download.disabled) return 'la descarga iOS no se desactiva con un bundle ID inválido';
+      if (!dialog.querySelector('#iosExportErrors').textContent.includes('bundle ID')) return 'el diálogo iOS no muestra el error de bundle ID';
+      bundleInput.value = 'com.ejemplo.juego';
+      bundleInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (download.disabled) return 'la descarga iOS no se reactiva con configuración válida';
+      const teamInput = dialog.querySelector('#iosExportTeamId');
+      teamInput.value = 'ABC';
+      teamInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (!download.disabled) return 'la descarga iOS no se desactiva con un Team ID inválido';
+      teamInput.value = '';
+      teamInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (download.disabled) return 'la descarga iOS no acepta un Team ID vacío';
+      const webDialog = Studio.prototype._webExportDialogEl.call(studio);
+      if (!webDialog?.querySelector('#webExportIos')) return 'Exportar juego no ofrece el proyecto iOS';
+      Studio.prototype.openWebGameExport.call(studio);
+      if (studio._webExportDialog.classList.contains('hidden')) return 'el diálogo de exportar juego no se abrió';
+      return true;
+    } finally {
+      studio._iosExportDialog?.remove();
+      studio._androidExportDialog?.remove();
+      studio._webExportDialog?.remove();
+    }
+  });
+
+  test('escritorio: configuración de nombre, identificador, versión y ventana', () => {
+    const defaults = defaultDesktopConfig({ name: 'Isla de Prueba', slug: 'isla-de-prueba' });
+    if (defaults.appName !== 'Isla de Prueba') return 'el nombre por defecto no se tomó del juego';
+    if (defaults.appId !== 'com.probon.game.isladeprueba') return `appId por defecto inesperado: ${defaults.appId}`;
+    if (defaults.versionName !== '1.0.0' || defaults.windowWidth !== 1280 || defaults.windowHeight !== 720) return 'la versión o ventana por defecto no son las esperadas';
+    if (defaults.dataFolder !== 'isla-de-prueba') return 'la carpeta de datos por defecto no es la esperada';
+    for (const id of ['windows', 'macos', 'linux']) {
+      const profile = DESKTOP_PROFILES.find((entry) => entry.id === id);
+      if (!profile) return `falta el perfil ${id}`;
+      if (!profile.host || !profile.targets?.test?.length || !profile.targets?.signed?.length) return `el perfil ${id} no define sistema y compilaciones`;
+      if (!profile.signing?.env?.length) return `el perfil ${id} no declara variables de firma`;
+      if (!profile.userDataTemplate.includes('{dataFolder}')) return `el perfil ${id} no declara la carpeta de usuario`;
+    }
+    const good = normalizeDesktopConfig({
+      appName: '  Mi Juego  ', appId: 'com.ejemplo.juego', versionName: '2.3.4-beta',
+      windowWidth: '1440', windowHeight: '900',
+    }, defaults);
+    if (!good.ok) return `una configuración de escritorio válida no pasó: ${good.errors.join(' | ')}`;
+    if (good.config.appName !== 'Mi Juego' || good.config.appId !== 'com.ejemplo.juego') return 'la configuración de escritorio no conservó nombre o appId';
+    if (good.config.versionName !== '2.3.4-beta' || good.config.windowWidth !== 1440 || good.config.windowHeight !== 900) return 'la versión o tamaño de ventana no se conservaron';
+    if (good.config.dataFolder !== 'mi-juego') return `la carpeta de datos no se derivó del nombre: ${good.config.dataFolder}`;
+    const badId = normalizeDesktopConfig({ appId: 'Juego' }, defaults);
+    if (badId.ok || !badId.errors.some((msg) => /identificador/i.test(msg))) return 'no se rechazó un appId inválido';
+    const badId2 = normalizeDesktopConfig({ appId: 'com.ejemplo.juego_' }, defaults);
+    if (badId2.ok) return 'no se rechazó un guion bajo en el appId';
+    const badVersion = normalizeDesktopConfig({ versionName: '1.2' }, defaults);
+    if (badVersion.ok) return 'no se rechazó una versión no semver';
+    const badWindow = normalizeDesktopConfig({ windowWidth: 100, windowHeight: 'alto' }, defaults);
+    if (badWindow.ok || badWindow.errors.length < 2) return 'no se rechazaron tamaño de ventana inválidos';
+    const badName = normalizeDesktopConfig({ appName: '   ' }, defaults);
+    if (badName.ok) return 'no se rechazó un nombre vacío';
+    return true;
+  });
+
+  test('escritorio: proyecto Electron con perfiles Windows/macOS/Linux, recursos, ventana y guardado', () => {
+    const webGame = buildWebGameExport(webExportFixture(), {
+      moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), date: new Date('2026-01-02T03:04:06Z'),
+    });
+    const built = buildGameDesktopProject(webGame, {
+      appName: 'Isla de Prueba', appId: 'com.ejemplo.isla', versionName: '2.0.1',
+      windowWidth: 1366, windowHeight: 768,
+    }, { date: new Date('2026-01-02T03:04:06Z') });
+    if (!built.ok) return `el proyecto de escritorio válido no se generó: ${built.errors.join(' | ')}`;
+    if (built.filename !== 'isla-de-prueba-desktop.zip') return `nombre de proyecto de escritorio inesperado: ${built.filename}`;
+    if (built.zip[0] !== 0x50 || built.zip[1] !== 0x4b) return 'el proyecto de escritorio descargable no es un ZIP';
+    if (readZipEntries(built.zip).length !== built.files.length) return 'el ZIP de escritorio no lleva todos los archivos';
+    if (built.summary.platforms.join(',') !== 'windows,macos,linux') return 'el resumen de escritorio no incluye los tres perfiles';
+    if (built.summary.windowWidth !== 1366 || built.summary.windowHeight !== 768) return 'el resumen no refleja la ventana configurada';
+    const pkg = createStaticPackage(built.files);
+    const pkgJson = JSON.parse(pkg.get('./desktop/package.json').text);
+    if (pkgJson.version !== '2.0.1' || pkgJson.main !== 'main.js') return 'package.json de escritorio no usa la versión o el arranque';
+    if (!pkgJson.devDependencies?.electron || !pkgJson.devDependencies?.['electron-builder']) return 'package.json no fija Electron y electron-builder';
+    if (!pkgJson.scripts?.['build:test'] || !pkgJson.scripts?.['build:signed'] || !pkgJson.scripts?.verify) return 'package.json no ofrece compilaciones test, signed y validación';
+    const config = JSON.parse(pkg.get('./desktop/desktop.config.json').text);
+    if (config.appName !== 'Isla de Prueba' || config.appId !== 'com.ejemplo.isla' || config.version !== '2.0.1') return 'desktop.config.json no conserva la configuración';
+    if (config.windowWidth !== 1366 || config.windowHeight !== 768 || config.dataFolder !== 'isla-de-prueba') return 'desktop.config.json no conserva ventana o carpeta de datos';
+    for (const id of ['windows', 'macos', 'linux']) {
+      const profile = JSON.parse(pkg.get(`./desktop/profiles/${id}.json`).text);
+      if (profile.profile !== id) return `el perfil ${id} no se identifica`;
+      if (!profile.targets.test.length || !profile.targets.signed.length) return `el perfil ${id} no distingue test y signed`;
+      if (profile.targets.test.join(',') === profile.targets.signed.join(',')) return `el perfil ${id} no separa los paquetes de prueba y firmados`;
+      if (!profile.artifactName.includes('isla-de-prueba') || !profile.artifactName.includes('${arch}')) return `el perfil ${id} no nombra los artefactos`;
+      if (!profile.userData.includes('ProbonGames') || !profile.userData.includes('isla-de-prueba')) return `el perfil ${id} no declara la carpeta de usuario`;
+      if (!profile.signing?.env?.length) return `el perfil ${id} no declara ajustes de firma`;
+      if (!profile.capabilities?.ownWindow || !profile.capabilities?.keyboard || !profile.capabilities?.gamepad || !profile.capabilities?.userFolderSave || !profile.capabilities?.offline) return `el perfil ${id} no declara ventana, teclado, mando, guardado y modo local`;
+    }
+    const winProfile = JSON.parse(pkg.get('./desktop/profiles/windows.json').text);
+    const macProfile = JSON.parse(pkg.get('./desktop/profiles/macos.json').text);
+    const linuxProfile = JSON.parse(pkg.get('./desktop/profiles/linux.json').text);
+    if (!winProfile.targets.signed.includes('nsis') || !macProfile.targets.signed.includes('dmg') || !linuxProfile.targets.signed.includes('AppImage')) return 'los perfiles firmados no generan instaladores por plataforma';
+    const main = pkg.get('./desktop/main.js');
+    if (!main.ok) return 'falta desktop/main.js';
+    for (const expected of [
+      'BrowserWindow', 'config.windowWidth', 'config.windowHeight', 'title: config.appName',
+      'contextIsolation: true', 'nodeIntegration: false', 'sandbox: true', 'backgroundThrottling: false',
+      'registerSchemesAsPrivileged', 'protocol.handle', 'probon-game', 'Menu.setApplicationMenu(null)',
+      'app.getPath("appData")', 'ProbonGames', 'config.dataFolder', 'app.setPath("userData"',
+      'setWindowOpenHandler', 'will-navigate', 'SCHEME + "://" + HOST + "/index.html"',
+      'window.__probonPause', 'window.__probonSave', 'window.__probonResume',
+    ]) {
+      if (!main.text.includes(expected)) return `main.js no contiene ${expected}`;
+    }
+    if (main.text.includes('http://') || main.text.includes('https://')) return 'main.js no debe depender de la red';
+    const buildScript = pkg.get('./desktop/scripts/build.mjs');
+    if (!buildScript.ok) return 'falta scripts/build.mjs';
+    for (const expected of [
+      'node scripts/build.mjs <test|signed>', 'Error de empaquetado', 'build-report.json',
+      'CSC_LINK', 'CSC_KEY_PASSWORD', 'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID',
+      'APPLE_API_KEY', 'GPG_KEY_ID', 'GPG_PRIVATE_KEY_BASE64', 'SHA256SUMS.asc', 'SHA256SUMS',
+      'forceCodeSigning', 'notarize: true', 'entitlements.mac.plist',
+      'CSC_IDENTITY_AUTO_DISCOVERY', 'electron-builder', 'Electron instalado', 'npm install',
+      'process.platform !== profile.host', 'profile.targets[mode]', 'publish", "never', 'app/game.json',
+      'persist', 'electron-builder no generó ningún paquete', 'no se pudo ejecutar electron-builder',
+    ]) {
+      if (!buildScript.text.includes(expected)) return `build.mjs no contiene ${expected}`;
+    }
+    const verifyScript = pkg.get('./desktop/scripts/verify.mjs');
+    if (!verifyScript.ok) return 'falta scripts/verify.mjs';
+    for (const expected of [
+      'Error de validación de escritorio', 'app/game.json', 'persist', 'getGamepads', 'gamepadconnected', 'keydown',
+      'BrowserWindow', 'app.setPath', 'ProbonGames', 'protocol.handle', 'probon-game',
+      'window.__probonSave', 'window.__probonPause', 'window.__probonResume', 'profiles', 'userFolderSave',
+      'targets.test', 'targets.signed', 'electron-builder',
+    ]) {
+      if (!verifyScript.text.includes(expected)) return `verify.mjs no contiene ${expected}`;
+    }
+    const workflow = pkg.get('./.github/workflows/desktop-game.yml');
+    if (!workflow.ok) return 'falta el flujo de escritorio';
+    for (const expected of [
+      'runs-on: windows-latest', 'runs-on: macos-latest', 'runs-on: ubuntu-latest',
+      'node-version: "20"', 'npm install', 'node scripts/verify.mjs',
+      'node scripts/build.mjs test --platform windows', 'node scripts/build.mjs test --platform macos', 'node scripts/build.mjs test --platform linux',
+      'node scripts/build.mjs signed --platform windows', 'node scripts/build.mjs signed --platform macos', 'node scripts/build.mjs signed --platform linux',
+      'WINDOWS_CERT_PFX_BASE64', 'WINDOWS_CERT_PASSWORD', 'MACOS_CERT_P12_BASE64', 'MACOS_CERT_PASSWORD',
+      'APPLE_ID', 'APPLE_APP_SPECIFIC_PASSWORD', 'APPLE_TEAM_ID', 'LINUX_GPG_KEY_ID', 'LINUX_GPG_PRIVATE_KEY_BASE64',
+      'actions/upload-artifact@v4', 'desktop/dist/windows/test', 'desktop/dist/macos/signed', 'desktop/dist/linux/test',
+      'workflow_dispatch', 'inputs.mode',
+    ]) {
+      if (!workflow.text.includes(expected)) return `el flujo de escritorio no contiene ${expected}`;
+    }
+    const entitlements = pkg.get('./desktop/build/entitlements.mac.plist');
+    if (!entitlements.ok || !entitlements.text.includes('com.apple.security.cs.allow-jit')) return 'faltan los permisos de macOS para hardened runtime';
+    for (const path of [
+      'desktop/app/index.html', 'desktop/app/game.js', 'desktop/app/game.json',
+      'desktop/app/runtime/export/standalone-blank.js', 'desktop/app/runtime/engine.js',
+      'desktop/app/runtime/core/input.js', 'desktop/app/runtime/core/chunk-worker.js',
+      'desktop/app/assets/images/img_hero.png',
+    ]) {
+      if (!pkg.get(`./${path}`).ok) return `falta ${path} en el proyecto de escritorio`;
+    }
+    if (pkg.get('./desktop/app/assets/images/img_unused.png').ok) return 'el proyecto de escritorio incluyó una imagen sin usar';
+    if (pkg.get('./desktop/app/studio/studio.js').ok || pkg.get('./desktop/app/src/studio/studio.js').ok) return 'el proyecto de escritorio incluyó Studio';
+    const gameJson = JSON.parse(pkg.get('./desktop/app/game.json').text);
+    if (gameJson.persist !== true) return 'game.json de escritorio no activa el guardado persistente';
+    const inputSource = pkg.get('./desktop/app/runtime/core/input.js').text;
+    if (!inputSource.includes('getGamepads') || !inputSource.includes('gamepadconnected')) return 'el juego de escritorio no incluye soporte de mando';
+    if (JSON.stringify(gameJson).includes('sk-secreto-ia') || JSON.stringify(gameJson).includes('iaBridge')) return 'game.json de escritorio filtró claves o IA';
+    const readme = pkg.get('./README.md').text;
+    for (const expected of [
+      'Windows, macOS y Linux', 'ventana propia', 'teclado', 'mando', 'Gamepad API', 'carpeta de usuario',
+      'ProbonGames/isla-de-prueba', 'test', 'signed', 'firma', 'Errores de empaquetado',
+      'build-report.json', 'no necesita tener Probon instalado', 'sin red',
+      '2D con escenas', 'no incluye Studio',
+    ]) {
+      if (!readme.includes(expected)) return `el README de escritorio no explica ${expected}`;
+    }
+    const bad = buildGameDesktopProject(webGame, { appId: 'malo', versionName: '1.2', windowWidth: 0 });
+    if (bad.ok || bad.errors.length < 3 || bad.zip) return 'el empaquetador de escritorio no rechaza configuración inválida';
+    const missing = buildGameDesktopProject({ ...webGame, ok: false }, {});
+    if (missing.ok || !missing.errors.some((msg) => /referencias faltantes/i.test(msg))) return 'el empaquetador de escritorio no avisa de referencias faltantes';
+    const colonyWeb = buildWebGameExport(webExportColonyFixture(), { moduleSources: webExportModuleStubs('colony'), builtinFrames: new Set() });
+    const colonyBuilt = buildGameDesktopProject(colonyWeb, { appName: 'Colonia Prueba' });
+    if (!colonyBuilt.ok) return `el proyecto de escritorio de colonia falló: ${colonyBuilt.errors.join(' | ')}`;
+    const colonyPkg = createStaticPackage(colonyBuilt.files);
+    if (!colonyPkg.get('./desktop/app/runtime/export/standalone-colony.js').ok || !colonyPkg.get('./desktop/app/runtime/game/sample.js').ok || !colonyPkg.get('./desktop/app/runtime/core/save.js').ok) return 'el proyecto de escritorio de colonia no incluye su runtime y guardado';
+    const colonyData = JSON.parse(colonyPkg.get('./desktop/app/game.json').text);
+    if (colonyData.persist !== true || colonyData.mode !== 'colony') return 'game.json de escritorio de colonia no activa persistencia';
+    return true;
+  });
+
+  test('studio: Exportar juego ofrece el proyecto de escritorio configurable', () => {
+    if (typeof document === 'undefined') return true;
+    const studio = Object.assign(Object.create(Studio.prototype), {
+      projectName: 'Isla de Prueba',
+      root: null,
+      _desktopExportDialog: null,
+      _iosExportDialog: null,
+      _androidExportDialog: null,
+      _webExportDialog: null,
+      _desktopExportBusy: false,
+      _iosExportBusy: false,
+      _androidExportBusy: false,
+      _webExportBusy: false,
+      buildProject: () => webExportFixture(),
+      onToast() {}, onLive() {}, onApplied() {}, log() {}, showRight() {},
+    });
+    try {
+      const report = Studio.prototype.openDesktopGameExport.call(studio);
+      if (!report || !report.ok) return 'el diálogo de escritorio no analizó el juego';
+      const dialog = studio._desktopExportDialog;
+      if (!dialog) return 'no se creó el diálogo de proyecto de escritorio';
+      for (const selector of [
+        '#desktopExportAppName', '#desktopExportAppId', '#desktopExportVersionName',
+        '#desktopExportWindowWidth', '#desktopExportWindowHeight',
+      ]) {
+        if (!dialog.querySelector(selector)) return `falta el campo ${selector} en el diálogo de escritorio`;
+      }
+      if (dialog.querySelector('#desktopExportAppId').value !== 'com.probon.game.isladeprueba') return 'el diálogo de escritorio no propone el appId del juego';
+      if (dialog.querySelector('#desktopExportWindowWidth').value !== '1280' || dialog.querySelector('#desktopExportWindowHeight').value !== '720') return 'el diálogo de escritorio no propone el tamaño de ventana';
+      const download = dialog.querySelector('#desktopExportDownload');
+      if (!download || download.disabled) return 'la descarga del proyecto de escritorio debería estar activa';
+      const appIdInput = dialog.querySelector('#desktopExportAppId');
+      appIdInput.value = 'malo';
+      appIdInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (!download.disabled) return 'la descarga de escritorio no se desactiva con un appId inválido';
+      if (!dialog.querySelector('#desktopExportErrors').textContent.includes('identificador')) return 'el diálogo de escritorio no muestra el error de identificador';
+      appIdInput.value = 'com.ejemplo.juego';
+      appIdInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (download.disabled) return 'la descarga de escritorio no se reactiva con configuración válida';
+      const widthInput = dialog.querySelector('#desktopExportWindowWidth');
+      widthInput.value = '0';
+      widthInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (!download.disabled) return 'la descarga de escritorio no se desactiva con un ancho inválido';
+      if (!dialog.querySelector('#desktopExportErrors').textContent.includes('ancho')) return 'el diálogo de escritorio no muestra el error de ancho';
+      widthInput.value = '1440';
+      widthInput.dispatchEvent(new Event('input', { bubbles: true }));
+      if (download.disabled) return 'la descarga de escritorio no se reactiva con una ventana válida';
+      const webDialog = Studio.prototype._webExportDialogEl.call(studio);
+      if (!webDialog?.querySelector('#webExportDesktop')) return 'Exportar juego no ofrece el proyecto de escritorio';
+      Studio.prototype.openWebGameExport.call(studio);
+      if (studio._webExportDialog.classList.contains('hidden')) return 'el diálogo de exportar juego no se abrió';
+      return true;
+    } finally {
+      studio._desktopExportDialog?.remove();
+      studio._iosExportDialog?.remove();
+      studio._androidExportDialog?.remove();
+      studio._webExportDialog?.remove();
+    }
+  });
+
+  test('perfilador: sesión reproducible con semilla fija, calentamiento, fases y presupuesto', () => {
+    const a = perfSpritePositions(16, 1337, { x: 2, y: -1 });
+    const b = perfSpritePositions(16, 1337, { x: 2, y: -1 });
+    if (JSON.stringify(a) !== JSON.stringify(b)) return 'la misma semilla no produce las mismas posiciones';
+    const c = perfSpritePositions(16, 4242, { x: 2, y: -1 });
+    if (JSON.stringify(a) === JSON.stringify(c)) return 'otra semilla produjo la misma escena';
+    const summary = summarizeFrameSamples([
+      { frameMs: 10, drawCalls: 2, memoryMB: null },
+      { frameMs: 20, drawCalls: 4, memoryMB: null },
+      { frameMs: 30, drawCalls: 3, memoryMB: null },
+    ]);
+    if (summary.fps !== 50) return `fps medio incorrecto (${summary.fps})`;
+    if (summary.frameMedianMs !== 20) return `mediana incorrecta (${summary.frameMedianMs})`;
+    if (summary.frameP95Ms !== 30) return `p95 incorrecto (${summary.frameP95Ms})`;
+    if (summary.drawCalls !== 4) return 'no se registró el máximo de draw calls';
+    if (summary.memoryMB !== null) return 'la memoria ausente no quedó sin medir';
+    if (perfSpriteBudget({ measured: true, fps: 60, frameMedianMs: 16.6, drawCalls: 30 }).pass !== true) return 'el presupuesto de 60 FPS y 30 draw calls no se cumple';
+    if (perfSpriteBudget({ measured: true, fps: 50, frameMedianMs: 20, drawCalls: 10 }).pass !== false) return 'no se marca fuera de presupuesto con 50 FPS';
+    if (perfSpriteBudget({ measured: true, fps: 60, frameMedianMs: 16.6, drawCalls: 31 }).pass !== false) return 'no se marca fuera de presupuesto con 31 draw calls';
+    if (perfSpriteBudget({ measured: false }).pass !== null) return 'un dato ausente debería quedar sin medir';
+
+    const alive = new Uint8Array(4096);
+    let nextId = 1;
+    let aliveCount = 0;
+    const ecs = {
+      alive,
+      create() { const id = nextId++; if (id < alive.length) { alive[id] = 1; aliveCount++; } return id; },
+      destroy(id) { if (!alive[id]) return false; alive[id] = 0; aliveCount--; return true; },
+    };
+    const engine = {
+      ecs,
+      camera: { x: 0, y: 0 },
+      renderer: { drawCalls: 1, cssWidth: 412, cssHeight: 915, dpr: 2, quality: 'high' },
+      frameMs: 16.7,
+      errorCount: 0,
+      lastError: null,
+      spawnSprite() { return ecs.create(); },
+    };
+    let clock = 0;
+    let report = null;
+    const session = new PerfSession({
+      engine,
+      seed: PERF_SESSION_SEED,
+      spriteCount: 24,
+      sceneSprites: 8,
+      warmupSec: 0.04,
+      durationSec: 0.05,
+      sceneChangeInterval: 0.01,
+      loadInterval: 0.01,
+      readMemory: () => null,
+      now: () => { clock += 1; return clock; },
+      navigator: { userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8)', platform: 'Linux armv8l' },
+      window: null,
+      onDone: (r) => { report = r; },
+    });
+    if (!session.start()) return 'la sesión no arrancó';
+    if (session.state !== 'warmup') return 'la sesión no pasó por el calentamiento';
+    if (aliveCount !== 24) return `no se crearon los 24 sprites (${aliveCount})`;
+    for (let i = 0; i < 60 && session.state !== 'done'; i++) session.advance(0.02);
+    if (session.state !== 'done' || !report) return `la sesión no terminó (${session.state})`;
+    if (aliveCount !== 0) return `quedaron ${aliveCount} entidades de la sesión sin limpiar`;
+    if (report.format !== PERF_SESSION_FORMAT || report.version !== PERF_SESSION_VERSION) return 'el informe no tiene formato versionado';
+    if (report.seed !== PERF_SESSION_SEED) return 'el informe no conserva la semilla fija';
+    if (report.device?.id !== 'android' || report.device?.label !== 'Android') return 'no se detectó el dispositivo Android';
+    if (report.resolution?.width !== 412 || report.resolution?.height !== 915 || report.resolution?.dpr !== 2) return 'no se guardó la resolución';
+    if (report.appVersion !== APP_VERSION) return 'no se guardó la versión de la app';
+    const sp = report.stages.sprites;
+    if (!sp?.measured || sp.spriteCount !== 24 || sp.requestedSprites !== 24) return 'no se midió la escena de sprites';
+    if (sp.frameMedianMs !== 16.7 || sp.frameP95Ms !== 16.7) return `mediana/p95 incorrectos (${sp.frameMedianMs}/${sp.frameP95Ms})`;
+    if (sp.drawCalls !== 1) return 'no se guardaron las llamadas de dibujo';
+    if (sp.memoryMB !== null) return 'la memoria no disponible debería quedar sin medir';
+    if (sp.exceptions !== 0) return 'no debería haber excepciones';
+    const sc = report.stages.scenes;
+    if (!sc?.measured || sc.sceneChanges < 1 || sc.sceneSprites !== 8) return 'no se midieron los cambios de escena';
+    if (!(sc.sceneChangeMaxMs > 0) || !(sc.sceneChangeAvgMs > 0)) return 'no se guardó el tiempo de cambio de escena';
+    const ld = report.stages.loads;
+    if (!ld?.measured || ld.cycles < 1 || ld.chunksPerCycle !== 9) return 'no se midieron los ciclos de carga';
+    if (!(ld.loadAvgMs > 0) || !(ld.loadMaxMs > 0)) return 'no se guardó el tiempo de carga';
+    if (report.exceptionCount !== 0 || report.exceptions.length !== 0) return 'la sesión limpia registró excepciones';
+    if (report.spriteBudget.pass !== true) return 'la escena de sprites reducida debería estar dentro de presupuesto';
+    const lines = perfReportToLines(report).join('\n');
+    if (!lines.includes('Android') || !lines.includes('sin medir')) return 'el informe no muestra dispositivo o datos sin medir';
+
+    engine.errorCount = 1;
+    engine.lastError = 'fallo de prueba del motor';
+    let reportEx = null;
+    const sessionEx = new PerfSession({
+      engine, spriteCount: 2, sceneSprites: 1, warmupSec: 0, durationSec: 0.05,
+      sceneChangeInterval: 0.05, loadInterval: 0.05, readMemory: () => null,
+      now: () => { clock += 1; return clock; },
+      navigator: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)', platform: 'iPhone' },
+      window: null,
+      onDone: (r) => { reportEx = r; },
+    });
+    if (!sessionEx.start()) return 'la segunda sesión no arrancó';
+    engine.errorCount = 2;
+    for (let i = 0; i < 60 && sessionEx.state !== 'done'; i++) sessionEx.advance(0.02);
+    if (sessionEx.state !== 'done' || !reportEx) return 'la sesión con excepción no terminó';
+    if (reportEx.exceptionCount !== 1) return `no se registró la excepción (${reportEx.exceptionCount})`;
+    if (!reportEx.exceptions[0].message.includes('fallo de prueba')) return 'la excepción no guardó su mensaje';
+    if (reportEx.stages.sprites.exceptions !== 1) return 'la fase de sprites no contó la excepción';
+    if (reportEx.device?.id !== 'ios') return 'no se detectó el dispositivo iPhone';
+    if (collectPerfContext(engine, { navigator: { userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' } }).device.label !== 'Portátil') return 'no se detectó el portátil';
+    return true;
+  });
+
+  test('perfilador: informes por dispositivo, resolución y versión; los datos ausentes quedan sin medir', () => {
+    const makeReport = (device, version, fps, median, drawCalls, memoryMB, extra = {}) => ({
+      format: PERF_SESSION_FORMAT,
+      version: PERF_SESSION_VERSION,
+      createdAt: extra.createdAt || '2025-02-01T10:00:00.000Z',
+      appVersion: version,
+      device,
+      resolution: extra.resolution || { width: 412, height: 915, dpr: 2 },
+      quality: 'high',
+      seed: PERF_SESSION_SEED,
+      warmupSec: 2,
+      durationSec: 4,
+      thresholds: { fps: 60, drawCalls: 30 },
+      stages: {
+        sprites: {
+          measured: true, spriteCount: 10000, fps, frameMedianMs: median, frameP95Ms: median + 2,
+          drawCalls, memoryMB, exceptions: extra.exceptions ?? 0, samples: 240,
+        },
+        scenes: {
+          measured: true, sceneChanges: 8, sceneSprites: 2000, sceneChangeAvgMs: 9, sceneChangeMaxMs: 18,
+          fps: 60, frameMedianMs: 16.6, frameP95Ms: 18, drawCalls: 1, memoryMB, exceptions: 0,
+        },
+        loads: {
+          measured: true, cycles: 16, chunksPerCycle: 9, loadAvgMs: 4, loadMaxMs: 7,
+          fps: 60, frameMedianMs: 16.6, frameP95Ms: 17, drawCalls: 1, memoryMB, exceptions: 0,
+        },
+      },
+      exceptions: [],
+      exceptionCount: 0,
+    });
+    const android = makeReport({ id: 'android', label: 'Android' }, '0.1.0', 59.9, 16.7, 2, 118.4);
+    const ios = makeReport({ id: 'ios', label: 'iPhone' }, '0.1.0', 48, 20.8, 34, null, {
+      createdAt: '2025-02-02T10:00:00.000Z',
+      resolution: { width: 390, height: 844, dpr: 3 },
+    });
+    const parsed = parsePerfReports(serializePerfReport(android));
+    if (!parsed.ok || parsed.reports.length !== 1) return `no se pudo reimportar el informe: ${parsed.error}`;
+    if (parsed.reports[0].stages.sprites.fps !== 59.9) return 'el informe reimportado perdió datos';
+    if (parsePerfReports('{malo').ok) return 'el JSON inválido debería fallar';
+    if (parsePerfReports(JSON.stringify({ format: 'otro' })).ok) return 'un formato ajeno debería fallar';
+    const missingStage = normalizePerfReport({
+      format: PERF_SESSION_FORMAT, version: 1, appVersion: '0.1.0',
+      device: { id: 'laptop', label: 'Portátil' }, resolution: {}, stages: {},
+    });
+    if (!missingStage.ok) return 'no se normalizó un informe incompleto';
+    if (missingStage.report.stages.sprites.measured !== false || missingStage.report.stages.sprites.fps !== null) return 'una fase ausente no quedó sin medir';
+    if (resolutionText(missingStage.report.resolution) !== 'resolución sin medir') return 'una resolución ausente no quedó sin medir';
+    const comparison = comparePerfReports([android, ios]);
+    const androidRow = comparison.matrix.find((r) => r.device === 'android');
+    const iosRow = comparison.matrix.find((r) => r.device === 'ios');
+    const laptopRow = comparison.matrix.find((r) => r.device === 'laptop');
+    if (!androidRow?.found || androidRow.pass !== true) return 'Android no quedó dentro de presupuesto';
+    if (!iosRow?.found || iosRow.pass !== false) return 'iPhone debería quedar fuera de presupuesto';
+    if (laptopRow?.found || laptopRow.pass !== null) return 'el portátil sin informe debería quedar sin medir';
+    if (androidRow.resolutionText !== '412×915 @2x' || androidRow.versionText !== '0.1.0') return 'la comparación no conserva resolución y versión';
+    if (iosRow.memoryMB !== null) return 'la memoria ausente de iPhone debería quedar sin medir';
+    if (!iosRow.resolutionText.includes('390×844')) return 'la comparación no muestra la resolución de iPhone';
+    const rows = perfCompareToLines(comparison).join('\n');
+    if (!rows.includes('60 FPS') || !rows.includes('30')) return 'la comparación no contrasta con 60 FPS y 30 draw calls';
+    if (!rows.includes('Android') || !rows.includes('iPhone') || !rows.includes('Portátil')) return 'la comparación no cubre Android, iPhone y portátil';
+    if (!rows.includes('sin medir')) return 'la comparación no marca sin medir los datos ausentes';
+    if (!rows.includes('fuera de presupuesto') || !rows.includes('dentro de presupuesto')) return 'la comparación no distingue dentro y fuera de presupuesto';
+    const iosLines = perfReportToLines(parsePerfReports(serializePerfReport(ios)).reports[0]).join('\n');
+    if (!iosLines.includes('memoria sin medir')) return 'el informe no marca la memoria ausente como sin medir';
+    if (!perfReportFilename(android).includes('android') || !perfReportFilename(android).includes('412x915') || !perfReportFilename(android).includes('0.1.0')) return 'el nombre del informe no incluye dispositivo, resolución y versión';
+    if (perfReportKey(android) === perfReportKey(ios)) return 'informes distintos comparten clave';
+    if (formatPerfValue(null, 1, 'ms') !== 'sin medir') return 'un dato ausente no se formatea como sin medir';
+    if (detectPerfDevice({ userAgent: 'Mozilla/5.0 (iPad; CPU OS 17_0 like Mac OS X)' }).label !== 'iPhone') return 'el iPad no se agrupa como iPhone';
+    return true;
+  });
+
+  test('perfil del editor: sesión de rendimiento, exportar y comparar informes por dispositivo', () => {
+    if (typeof document === 'undefined') return true;
+    const host = document.createElement('div');
+    host.style.display = 'none';
+    document.body.appendChild(host);
+    try {
+      const alive = new Uint8Array(2048);
+      let nextId = 1;
+      let aliveCount = 0;
+      const ecs = {
+        alive,
+        aliveCount: 1,
+        create() { const id = nextId++; if (id < alive.length) { alive[id] = 1; aliveCount++; } return id; },
+        destroy(id) { if (!alive[id]) return false; alive[id] = 0; aliveCount--; return true; },
+      };
+      const engine = {
+        fps: 60,
+        frameMs: 16.7,
+        errorCount: 0,
+        lastError: null,
+        camera: { x: 0, y: 0 },
+        profiler: { report: () => ({ fps: 60, frameAvg: 16.7, frameP95: 18, frameMax: 19, entities: 1, drawCalls: 1, visibleSprites: 1, chunks: 1, memoryMB: 10, chunkMs: 1, systems: [] }) },
+        renderer: { drawCalls: 1, visibleSpriteCount: 1, cssWidth: 412, cssHeight: 915, dpr: 2, quality: 'high' },
+        ecs,
+        stream: { stats: { loaded: 1 } },
+        world: { lastChunkMs: 1, maxChunkMs: 1 },
+        spawnSprite() { return ecs.create(); },
+      };
+      const ed = Object.create(Editor.prototype);
+      ed.bodyEl = document.createElement('div');
+      host.appendChild(ed.bodyEl);
+      ed.engine = engine;
+      ed.game = {
+        getTelemetry: () => ({ playSeconds: 125, counters: { harvested: 5, crafted: 4, placed: 1, deaths: 0, kills: 3, chunksLoaded: 1, daysSurvived: 2 } }),
+      };
+      ed.openState = true;
+      ed.tab = 'perfil';
+      ed.profileTimer = 0;
+      ed.onToast = () => {};
+      ed.getStats = () => ({
+        session: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
+        record: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
+      });
+      ed.runSpriteStress = () => {};
+      ed.clearStress = () => {};
+      Editor.prototype._buildProfileTab.call(ed);
+      for (const selector of ['#perfRun', '#perfStop', '#perfExport', '#perfImport', '#perfSessionStatus', '#perfCompare']) {
+        if (!ed.bodyEl.querySelector(selector)) return `falta ${selector} en el perfil`;
+      }
+      if (!ed.bodyEl.querySelector('#perfExport').disabled) return 'exportar debería estar desactivado sin informe';
+      const session = Editor.prototype.startPerfSession.call(ed, {
+        warmupSec: 0, durationSec: 0.02, sceneChangeInterval: 0.01, loadInterval: 0.01,
+        spriteCount: 4, sceneSprites: 2,
+      });
+      if (!session) return 'la sesión de rendimiento no arrancó desde el editor';
+      if (!ed.bodyEl.querySelector('#perfRun').disabled) return 'medir debería desactivarse mientras corre la sesión';
+      if (ed.bodyEl.querySelector('#perfStop').disabled) return 'detener debería activarse mientras corre la sesión';
+      for (let i = 0; i < 30 && ed.perfSession; i++) Editor.prototype.frame.call(ed, 0.02);
+      if (ed.perfSession) return 'la sesión no terminó desde el bucle del editor';
+      if (!ed.perfLastReport) return 'el editor no guardó el informe de la sesión';
+      if (ed.bodyEl.querySelector('#perfExport').disabled) return 'exportar debería activarse al terminar la sesión';
+      const statusText = ed.bodyEl.querySelector('#perfSessionStatus').textContent;
+      if (!statusText.includes('FPS') || !statusText.includes('draw calls')) return 'el perfil no muestra el informe de la sesión';
+      if (aliveCount !== 0) return 'la sesión dejó entidades sin limpiar';
+      const compareText = ed.bodyEl.querySelector('#perfCompare').textContent;
+      if (!compareText.includes('Android') || !compareText.includes('iPhone') || !compareText.includes('Portátil')) return 'la comparación no cubre los tres dispositivos';
+      if (!compareText.includes('sin medir')) return 'la comparación no marca sin medir los dispositivos sin informe';
+      const androidReport = {
+        format: PERF_SESSION_FORMAT, version: PERF_SESSION_VERSION, createdAt: '2025-03-01T10:00:00.000Z',
+        appVersion: APP_VERSION, device: { id: 'android', label: 'Android' },
+        resolution: { width: 412, height: 915, dpr: 2 },
+        seed: PERF_SESSION_SEED, warmupSec: 2, durationSec: 4,
+        thresholds: { fps: 60, drawCalls: 30 },
+        stages: {
+          sprites: { measured: true, spriteCount: 10000, fps: 60, frameMedianMs: 16.6, frameP95Ms: 17.5, drawCalls: 2, memoryMB: 110, exceptions: 0 },
+          scenes: { measured: true, sceneChanges: 8, sceneSprites: 2000, sceneChangeAvgMs: 9, sceneChangeMaxMs: 15, fps: 60, frameMedianMs: 16.6, frameP95Ms: 17, drawCalls: 1, exceptions: 0 },
+          loads: { measured: true, cycles: 16, chunksPerCycle: 9, loadAvgMs: 4, loadMaxMs: 6, fps: 60, frameMedianMs: 16.6, frameP95Ms: 17, drawCalls: 1, exceptions: 0 },
+        },
+        exceptions: [], exceptionCount: 0,
+      };
+      const imported = Editor.prototype._importPerfReportsText.call(ed, JSON.stringify(androidReport));
+      if (!imported.ok) return `no se importó el informe: ${imported.error}`;
+      const afterImport = ed.bodyEl.querySelector('#perfCompare').textContent;
+      if (!afterImport.includes('Android') || !afterImport.includes('412×915') || !afterImport.includes('0.1.0')) return 'la comparación no muestra dispositivo, resolución y versión';
+      if (!afterImport.includes('dentro de presupuesto')) return 'la comparación no contrasta el presupuesto de Android';
+      const bad = Editor.prototype._importPerfReportsText.call(ed, 'no es json');
+      if (bad.ok) return 'un informe inválido no debería importarse';
+      if (!ed.bodyEl.querySelector('#perfSessionStatus').textContent.includes('Importación')) return 'el perfil no avisa del informe inválido';
+      const again = Editor.prototype.startPerfSession.call(ed, {
+        warmupSec: 5, durationSec: 1, spriteCount: 3, sceneSprites: 1,
+        navigator: { userAgent: '' },
+      });
+      if (!again) return 'la segunda sesión no arrancó';
+      Editor.prototype.frame.call(ed, 0.02);
+      ed.bodyEl.querySelector('#perfStop').click();
+      if (ed.perfSession) return 'detener no paró la sesión';
+      if (aliveCount !== 0) return 'detener la sesión no liberó sus entidades';
+      return true;
+    } finally {
+      host.remove();
+    }
+  });
+
+  test('aprender: dos juegos completos con inicio, dos niveles, victoria y reinicio', () => {
+    if (LEARN_GAME_IDS.length !== 2 || LEARN_GAME_LIST.length !== 2 || !LEARN_GAMES.platformer || !LEARN_GAMES.puzzle) return 'deben existir dos juegos para aprender';
+    const expectedNames = { platformer: 'Saltos de Ámbar', puzzle: 'Cristales de Lunaria' };
+    for (const id of LEARN_GAME_IDS) {
+      const meta = learnGameMeta(id);
+      if (!meta || meta.title !== expectedNames[id]) return `faltan datos de ${id}`;
+      if (!isLearnGameId(id) || normalizeLearnGameId('otro') !== '') return 'el identificador del juego no se normaliza';
+      const content = buildLearnGameContent(id, { name: meta.title, mode: PROJECT_MODE_BLANK });
+      if (content.mode !== PROJECT_MODE_BLANK || content.learnGame !== id) return `${id} no es un proyecto 2D vacío editable`;
+      const items = content.resources?.items || [];
+      if (items.length !== 2 || !items.every((item) => item.type === 'image')) return `${id} no trae sus dos imágenes de recursos`;
+      if (items[0].name !== 'Gráficos del juego' || items[1].name !== 'Gráficos alternativos') return `${id} no nombra los recursos de la guía`;
+      if (items[0].frameNames.length !== 6 || items[1].frameNames.length !== 6) return `${id} no tiene seis fotogramas por hoja`;
+      if (!items[0].dataUrl.startsWith('data:image/png;base64,') || !items[1].dataUrl.startsWith('data:image/png;base64,')) return `${id} no genera PNG para sus hojas`;
+      const bytes = atob(items[0].dataUrl.split(',')[1]);
+      if (bytes.charCodeAt(0) !== 137 || bytes.charCodeAt(1) !== 80 || bytes.charCodeAt(2) !== 78 || bytes.charCodeAt(3) !== 71) return `${id} no genera un PNG válido`;
+      const sheetJson = JSON.parse(items[0].jsonText);
+      if (!Array.isArray(sheetJson.frames) || sheetJson.frames.length !== 6 || sheetJson.frames[0].frame.w !== 32) return `${id} no describe los fotogramas del PNG`;
+      const scene = content.blankScene;
+      const names = scene.scenes.map((s) => s.name);
+      for (const name of ['Inicio', 'Nivel 1', 'Nivel 2', 'Victoria']) {
+        if (!names.includes(name)) return `${id} no tiene la escena ${name}`;
+      }
+      if (scene.scenes.length !== 4 || scene.initialSceneId !== 'inicio') return `${id} no tiene cuatro escenas con Inicio como inicial`;
+      const mainFrames = new Set(items[0].frameNames);
+      for (const sc of scene.scenes) {
+        if (!sc.controlledId || !sc.objects.some((o) => o.id === sc.controlledId)) return `${id} · ${sc.name} no tiene objeto controlado`;
+        if (!sc.objects.length || !sc.objects.every((o) => mainFrames.has(o.frame))) return `${id} · ${sc.name} usa fotogramas fuera del recurso principal`;
+      }
+      const level1 = scene.scenes.find((s) => s.id === 'nivel_1');
+      const level2 = scene.scenes.find((s) => s.id === 'nivel_2');
+      const player1 = level1.objects.find((o) => o.id === level1.controlledId);
+      if (id === 'platformer') {
+        if (player1.character.mode !== 'platformer' || !level1.objects.some((o) => o.collider.solid)) return 'el nivel de plataformas no tiene personaje de plataformas y suelos sólidos';
+      } else if (player1.character.mode !== 'topdown' || !level1.objects.some((o) => o.collider.solid)) {
+        return 'el nivel de puzles no tiene personaje cenital y muros sólidos';
+      }
+      if (!level2.objects.length) return `${id} no tiene nivel 2`;
+      const validation = validateRuleGraph(content.graph, {
+        scenes: scene.scenes.map((s) => ({ id: s.id, name: s.name })),
+        prefabs: [],
+        allObjects: scene.scenes.flatMap((s) => s.objects.map((o) => ({ id: o.id, name: o.name, sceneId: s.id }))),
+      });
+      if (!validation.valid || validation.issues.length) return `${id} tiene reglas con problemas: ${validation.issues.map((i) => i.message).join(' | ')}`;
+      const sceneTargets = new Set(content.graph.nodes.filter((n) => n.kind === 'action_change_scene').map((n) => n.config.scene));
+      for (const target of ['inicio', 'nivel_1', 'nivel_2', 'victoria']) {
+        if (!sceneTargets.has(target)) return `${id} no tiene una regla de cambio a ${target}`;
+      }
+      const guide = learnGameGuide(id);
+      if (!guide?.rule || !guide?.resource || !guide?.export) return `${id} no tiene la guía de regla, recurso y exportación`;
+      if (!content.graph.nodes.some((n) => n.id === guide.rule.nodeId)) return `${id} no tiene el nodo de regla de la guía`;
+      if (learnRuleSatisfied(id, content.graph)) return `${id} no debería empezar con la regla de la guía modificada`;
+      if (learnResourceReplaced(id, items, scene)) return `${id} no debería empezar con el recurso sustituido`;
+      if (!content.actions?.jump?.keys?.includes('Space') || !content.actions.left.keys.length) return `${id} no trae las acciones del proyecto`;
+      if (learnGameCopyName(meta.title).length > 40 || !learnGameCopyName(meta.title).includes('(práctica)')) return 'el nombre de la copia de práctica no es válido';
+    }
+    return true;
+  });
+
+  test('aprender: los juegos se completan de inicio a victoria y reinicio con las funciones públicas del 2D vacío', () => {
+    const makeEngine = () => {
+      const ecs = new ECS(128);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { missing: { id: 1 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : frames.missing.id) };
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: {
+          down: new Set(), vec: { x: 0, y: 0 }, blockGameInput: true,
+          touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+          setActionBindings() {},
+          moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+          isDown() { return false; },
+          clearClicks() {},
+        },
+        setPaused(v) { this.paused = !!v; },
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+        addSystem() { return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({
+            transform: { x, y, rot: opts.rot ?? 0 },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          });
+        },
+      };
+      return engine;
+    };
+    const newGame = (content) => {
+      const blank = new BlankGame({ saveKey: 'probon.test.learn' });
+      blank.saveManager = { load: () => null, save: () => true, lastError: null };
+      blank.setup(makeEngine());
+      blank.applyScene(content.blankScene);
+      blank.setRuleGraph(content.graph);
+      blank.setActionBindings(content.actions);
+      return blank;
+    };
+    const activeId = (blank) => blank.testScene()?.activeSceneId || '';
+    const variables = (blank) => blank.getRuleState().variables || {};
+    const moveTo = (blank, x, y) => {
+      const sb = blank.testSandbox;
+      const scene = blank.testScene();
+      if (!sb || !scene) return false;
+      sb.positions.set(scene.controlledId, { x, y });
+      return blank.stepTestSandbox(1 / 60, { x: 0, y: 0, jump: false });
+    };
+    const placeAndStep = (blank, objectId) => {
+      const scene = blank.testScene();
+      const target = (scene?.sprites || []).find((s) => s.id === objectId);
+      if (!target) return false;
+      return moveTo(blank, target.x, target.y);
+    };
+
+    const platformer = newGame(buildLearnGameContent('platformer', { name: 'Saltos de Ámbar', mode: PROJECT_MODE_BLANK }));
+    if (!platformer.startTest()) return 'no arrancó la prueba del juego de plataformas';
+    if (activeId(platformer) !== 'inicio') return 'el juego de plataformas no empieza en Inicio';
+    if (!placeAndStep(platformer, 'inicio_portal') || activeId(platformer) !== 'nivel_1') return 'el portal de inicio no abre el nivel 1 de plataformas';
+    if (!placeAndStep(platformer, 'l1_moneda_1')) return 'no se pudo tocar la moneda del nivel 1';
+    if (Number(variables(platformer).puntos) !== 1) return `la moneda no sumó 1 punto (${variables(platformer).puntos})`;
+    placeAndStep(platformer, 'l1_moneda_2');
+    placeAndStep(platformer, 'l1_moneda_3');
+    if (Number(variables(platformer).puntos) !== 3) return 'las tres monedas del nivel 1 no sumaron 3 puntos';
+    if (!placeAndStep(platformer, 'l1_meta') || activeId(platformer) !== 'nivel_2') return 'la meta del nivel 1 no lleva al nivel 2';
+    if (!placeAndStep(platformer, 'l2_moneda_1') || Number(variables(platformer).puntos) !== 4) return 'la moneda del nivel 2 no suma puntos';
+    if (!placeAndStep(platformer, 'l2_meta') || activeId(platformer) !== 'victoria') return 'la meta del nivel 2 no lleva a la victoria';
+    if (!placeAndStep(platformer, 'victoria_portal') || activeId(platformer) !== 'inicio') return 'el portal de victoria no reinicia el juego de plataformas';
+    platformer.stopTest();
+
+    const puzzle = newGame(buildLearnGameContent('puzzle', { name: 'Cristales de Lunaria', mode: PROJECT_MODE_BLANK }));
+    if (!puzzle.startTest()) return 'no arrancó la prueba del juego de puzles';
+    if (activeId(puzzle) !== 'inicio') return 'el juego de puzles no empieza en Inicio';
+    if (!placeAndStep(puzzle, 'inicio_portal') || activeId(puzzle) !== 'nivel_1') return 'el portal de inicio no abre el nivel 1 del puzle';
+    if (!placeAndStep(puzzle, 'n1_salida') || activeId(puzzle) !== 'nivel_1') return 'la salida del nivel 1 se abrió sin cristales';
+    moveTo(puzzle, 2, 5);
+    placeAndStep(puzzle, 'n1_cristal_1');
+    placeAndStep(puzzle, 'n1_cristal_2');
+    placeAndStep(puzzle, 'n1_cristal_3');
+    let vars = variables(puzzle);
+    if (Number(vars.n1_c1) !== 1 || Number(vars.n1_c2) !== 1 || Number(vars.n1_c3) !== 1) return 'los cristales del nivel 1 no marcaron sus variables';
+    const gateBefore = puzzle.testScene().scenes.find((s) => s.id === 'nivel_1').objects.find((o) => o.id === 'n1_puerta').y;
+    if (!placeAndStep(puzzle, 'n1_palanca')) return 'no se pudo tocar la palanca del nivel 1';
+    const gateAfter = puzzle.testScene().scenes.find((s) => s.id === 'nivel_1').objects.find((o) => o.id === 'n1_puerta').y;
+    if (!(gateAfter < gateBefore)) return 'la palanca no apartó la puerta del nivel 1';
+    if (!placeAndStep(puzzle, 'n1_salida') || activeId(puzzle) !== 'nivel_2') return 'la salida del nivel 1 no abre el nivel 2 con sus cristales';
+    if (!placeAndStep(puzzle, 'n2_salida') || activeId(puzzle) !== 'nivel_2') return 'la salida del nivel 2 se abrió sin cristales';
+    moveTo(puzzle, 2, 6);
+    placeAndStep(puzzle, 'n2_cristal_1');
+    placeAndStep(puzzle, 'n2_cristal_2');
+    placeAndStep(puzzle, 'n2_cristal_3');
+    vars = variables(puzzle);
+    if (Number(vars.n2_c1) !== 1 || Number(vars.n2_c2) !== 1 || Number(vars.n2_c3) !== 1) return 'los cristales del nivel 2 no marcaron sus variables';
+    if (!placeAndStep(puzzle, 'n2_palanca_1') || !placeAndStep(puzzle, 'n2_palanca_2')) return 'no se pudieron tocar las palancas del nivel 2';
+    if (!placeAndStep(puzzle, 'n2_salida') || activeId(puzzle) !== 'victoria') return 'la salida del nivel 2 no lleva a la victoria';
+    if (!placeAndStep(puzzle, 'victoria_portal') || activeId(puzzle) !== 'inicio') return 'el portal de victoria no reinicia el juego de puzles';
+    vars = variables(puzzle);
+    for (const name of ['n1_c1', 'n1_c2', 'n1_c3', 'n2_c1', 'n2_c2', 'n2_c3']) {
+      if (Number(vars[name]) !== 0) return `el reinicio no puso ${name} a cero`;
+    }
+    puzzle.stopTest();
+
+    const modified = buildLearnGameContent('platformer', { name: 'Regla cambiada', mode: PROJECT_MODE_BLANK });
+    const rule = learnGameGuide('platformer').rule;
+    const node = modified.graph.nodes.find((n) => n.id === rule.nodeId);
+    if (!node) return 'no se encontró la regla de puntos para la guía';
+    node.config.amount = rule.expected;
+    if (!learnRuleSatisfied('platformer', modified.graph)) return 'la comprobación de la guía no detecta la regla modificada';
+    const changedGame = newGame(modified);
+    if (!changedGame.startTest()) return 'no arrancó la prueba con la regla modificada';
+    placeAndStep(changedGame, 'inicio_portal');
+    placeAndStep(changedGame, 'l1_moneda_1');
+    if (Number(variables(changedGame).puntos) !== rule.expected) return 'la regla modificada no cambió los puntos de las monedas';
+    changedGame.stopTest();
+    return true;
+  });
+
+  test('aprender: guía interactiva comprueba regla, recurso y copia sin alterar el original', () => {
+    const content = buildLearnGameContent('puzzle', { name: 'Cristales de Lunaria', mode: PROJECT_MODE_BLANK });
+    const items = content.resources.items;
+    const oldItem = items[0];
+    const newItem = items[1];
+    const scene = JSON.parse(JSON.stringify(content.blankScene));
+    if (learnResourceReplaced('puzzle', items, scene)) return 'el recurso se marca sustituido antes de cambiarlo';
+    const changed = replaceSceneResourceReferences(scene, oldItem, newItem);
+    if (!changed) return 'no se pudieron sustituir las referencias del recurso';
+    const remaining = items.filter((item) => item.id !== oldItem.id);
+    if (!learnResourceReplaced('puzzle', remaining, scene)) return 'la guía no detecta el recurso sustituido';
+    if (learnResourceReplaced('puzzle', remaining, content.blankScene)) return 'la guía da por sustituido un recurso con los fotogramas antiguos';
+
+    const storage = memoryStorage();
+    if (loadLearnGuideState(storage) !== null) return 'no debería haber guía guardada al empezar';
+    saveLearnGuideState({
+      gameId: 'platformer', originalId: 'p1', originalName: 'Saltos de Ámbar', originalFingerprint: 'huella',
+      copyId: 'c1', copyName: 'Saltos de Ámbar (práctica)', exported: false, pendingOpen: true,
+    }, storage);
+    const loadedState = loadLearnGuideState(storage);
+    if (!loadedState || loadedState.gameId !== 'platformer' || loadedState.originalId !== 'p1' || !loadedState.pendingOpen || loadedState.exported) return 'la guía no guarda su estado';
+    if (normalizeLearnGuideState({ gameId: 'otro' }) !== null) return 'un estado vacío de guía no debería ser válido';
+    if (!storage.getItem(LEARN_GUIDE_STORAGE_KEY)) return 'el estado de la guía no llegó al almacenamiento';
+    clearLearnGuideState(storage);
+    if (loadLearnGuideState(storage) !== null) return 'no se borró el estado de la guía';
+
+    const p1 = { name: 'Juego', blankScene: content.blankScene, graph: content.graph, savedAt: 1 };
+    const p2 = { graph: content.graph, blankScene: content.blankScene, name: 'Juego', savedAt: 999 };
+    if (learnProjectFingerprint(p1) !== learnProjectFingerprint(p2)) return 'la huella del original no ignora la fecha ni el orden de las claves';
+    const p3 = JSON.parse(JSON.stringify(p1));
+    p3.graph.nodes[0].title = 'Título cambiado';
+    if (learnProjectFingerprint(p1) === learnProjectFingerprint(p3)) return 'la huella no detecta cambios en el original';
+
+    const lib = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+    const base = Studio.prototype.newProjectContent.call({}, 'Saltos de Ámbar', PROJECT_MODE_BLANK);
+    const originalProject = buildLearnGameContent('platformer', base);
+    const originalEntry = lib.create(originalProject, { name: originalProject.name, mode: PROJECT_MODE_BLANK });
+    if (!originalEntry) return 'no se pudo guardar el juego original de prueba';
+    const originalStored = lib.load(originalEntry.id);
+    const fingerprint = learnProjectFingerprint(originalStored);
+    const copyProject = JSON.parse(JSON.stringify(originalStored));
+    delete copyProject.savedAt;
+    copyProject.name = learnGameCopyName(originalStored.name);
+    copyProject.learnGame = 'platformer';
+    const copyEntry = lib.create(copyProject, { name: copyProject.name, mode: PROJECT_MODE_BLANK });
+    if (!copyEntry) return 'no se pudo guardar la copia de práctica';
+    const edited = lib.load(copyEntry.id);
+    edited.graph.nodes.find((n) => n.id === learnGameGuide('platformer').rule.nodeId).config.amount = 2;
+    if (!lib.save(copyEntry.id, edited)) return 'no se pudo guardar la copia editada';
+    if (learnProjectFingerprint(lib.load(originalEntry.id)) !== fingerprint) return 'editar la copia alteró el original';
+    if (!learnRuleSatisfied('platformer', lib.load(copyEntry.id).graph)) return 'la copia no conserva la regla modificada';
+    if (learnRuleSatisfied('platformer', lib.load(originalEntry.id).graph)) return 'el original no conserva su regla inicial';
+    const puzzleCheck = buildLearnGameContent('puzzle', { name: 'Puzle', mode: PROJECT_MODE_BLANK });
+    const puzzleRule = learnGameGuide('puzzle').rule;
+    const puzzleNode = puzzleCheck.graph.nodes.find((n) => n.id === puzzleRule.nodeId);
+    if (!puzzleNode) return 'no se encontró la regla de la puerta para la guía';
+    puzzleNode.config.dy = puzzleRule.expected;
+    if (!learnRuleSatisfied('puzzle', puzzleCheck.graph)) return 'la comprobación de la guía no detecta la puerta modificada';
+
+    if (typeof document === 'undefined') return true;
+    const calls = [];
+    const guide = new LearnGuide({
+      onPickGame: (id) => calls.push(`pick:${id}`),
+      onCreateCopy: () => calls.push('create-copy'),
+      onOpenCopy: () => calls.push('open-copy'),
+      onOpenRule: () => calls.push('open-rule'),
+      onOpenResources: () => calls.push('open-resources'),
+      onOpenExport: () => calls.push('open-export'),
+      onCheck: () => calls.push('check'),
+    });
+    try {
+      guide.open({ gameId: '', meta: null, needsGame: true });
+      if (!guide.isOpen() || guide.root.classList.contains('hidden')) return 'la guía no se abrió';
+      if (!guide.root.querySelector('#guidePickPlatformer') || !guide.root.querySelector('#guidePickPuzzle')) return 'la guía no ofrece los dos juegos';
+      if (!guide.root.textContent.includes('Juego de plataformas') || !guide.root.textContent.includes('Juego de puzles')) return 'la guía no nombra los juegos en español';
+      guide.root.querySelector('#guidePickPlatformer').click();
+      if (!calls.includes('pick:platformer')) return 'elegir plataformas no avisó';
+      const meta = learnGameMeta('platformer');
+      const g = meta.guide;
+      guide.refresh({
+        gameId: 'platformer', meta, guide: g, activeName: meta.title, activeKind: 'original', isCopy: false, isOriginal: true,
+        originalId: 'p1', originalName: meta.title, originalExists: true, originalUnchanged: null,
+        copyId: '', copyName: '', copyExists: false, ruleDone: false, resourceDone: false, exported: false, exportDone: false,
+        canCreateCopy: true, needsGame: false,
+      });
+      if (!guide.root.querySelector('#guideCreateCopy')) return 'la guía no ofrece crear la copia de práctica';
+      if (!guide.root.querySelector('#guideOpenRule')?.disabled) return 'la regla debería bloquearse hasta tener copia';
+      if (!guide.root.querySelector('#guideOpenRule').textContent.includes('Abrir regla')) return 'la guía no nombra el botón de regla';
+      guide.root.querySelector('#guideCreateCopy').click();
+      if (!calls.includes('create-copy')) return 'crear copia no avisó';
+      guide.refresh({
+        gameId: 'platformer', meta, guide: g, activeName: 'Saltos de Ámbar (práctica)', activeKind: 'copy', isCopy: true, isOriginal: false,
+        originalId: 'p1', originalName: meta.title, originalExists: true, originalUnchanged: true,
+        copyId: 'c1', copyName: 'Saltos de Ámbar (práctica)', copyExists: true, ruleDone: false, resourceDone: false, exported: false, exportDone: false,
+        canCreateCopy: false, needsGame: false,
+      });
+      guide.root.querySelector('#guideOpenRule').click();
+      guide.root.querySelector('#guideOpenResources').click();
+      guide.root.querySelector('#guideOpenExport').click();
+      guide.root.querySelector('#guideCheck').click();
+      for (const expected of ['open-rule', 'open-resources', 'open-export', 'check']) {
+        if (!calls.includes(expected)) return `la guía no avisó ${expected}`;
+      }
+      guide.refresh({
+        gameId: 'platformer', meta, guide: g, activeName: 'Saltos de Ámbar (práctica)', activeKind: 'copy', isCopy: true, isOriginal: false,
+        originalId: 'p1', originalName: meta.title, originalExists: true, originalUnchanged: true,
+        copyId: 'c1', copyName: 'Saltos de Ámbar (práctica)', copyExists: true, ruleDone: true, resourceDone: true, exported: true, exportDone: true,
+        canCreateCopy: false, needsGame: false,
+      });
+      if (!guide.root.querySelector('#guideComplete')) return 'la guía no avisa al completar los tres pasos';
+      if (!guide.root.querySelector('#guideComplete').textContent.includes('sin alterar el original')) return 'la guía no indica que el original se conserva';
+      if ((guide.root.textContent.match(/Hecho/g) || []).length < 4) return 'la guía no marca los pasos como hechos';
+      guide.close();
+      if (guide.isOpen() || !guide.root.classList.contains('hidden')) return 'cerrar la guía no la ocultó';
+
+      const lib2 = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
+      const chooserCalls = [];
+      const chooser = new ProjectChooser({
+        library: lib2,
+        onNew: (name, mode) => chooserCalls.push(`new:${name}:${mode}`),
+        onNewGame: (id, name) => chooserCalls.push(`game:${id}:${name}`),
+        onGuide: () => chooserCalls.push('guide'),
+      });
+      try {
+        const cards = [...chooser.root.querySelectorAll('[data-chooser-learn]')];
+        if (cards.length !== 2) return `Proyectos debe ofrecer los dos juegos (${cards.length})`;
+        if (!chooser.root.textContent.includes('Juego de plataformas') || !chooser.root.textContent.includes('Juego de puzles')) return 'Proyectos no nombra los dos juegos';
+        chooser.nameInput.value = 'Mi salto';
+        cards[0].click();
+        if (!chooserCalls.includes('game:platformer:Mi salto')) return 'la tarjeta de plataformas no avisó con el nombre escrito';
+        chooser.root.querySelector('#chooserGuide').click();
+        if (!chooserCalls.includes('guide')) return 'el botón de guía de Proyectos no avisó';
+      } finally {
+        chooser.close();
+        chooser.root.remove();
+      }
+      return true;
+    } finally {
+      guide.close();
+      guide.root.remove();
+    }
+  });
+
+  test('extensiones: manifiesto versionado, compatibilidad declarada y registro local', () => {
+    if (!parseExtensionVersion('1.2.3') || parseExtensionVersion('1.2') !== null || parseExtensionVersion('v0.1.0').join('.') !== '0.1.0') return 'el análisis de versiones de extensión no es estricto';
+    if (compareExtensionVersions('1.2.3', '1.10.0') !== -1 || compareExtensionVersions('2.0.0', '2.0.0') !== 0 || compareExtensionVersions('x', '1.0.0') !== null) return 'la comparación de versiones de extensión falló';
+    if (!extensionVersionSatisfies('0.1.0', '>=0.1.0 <2.0.0')) return 'el rango de compatibilidad no acepta la versión actual';
+    if (extensionVersionSatisfies('2.0.0', '>=0.1.0 <2.0.0') || extensionVersionSatisfies('0.1.0', 'basura')) return 'el rango de compatibilidad acepta versiones fuera de rango o rangos inválidos';
+    if (!extensionVersionSatisfies('1.2.5', '^1.2.0') || extensionVersionSatisfies('2.0.0', '^1.2.0')) return 'el rango ^ de compatibilidad no se respeta';
+    if (!extensionVersionSatisfies('1.2.9', '~1.2.0') || extensionVersionSatisfies('1.3.0', '~1.2.0')) return 'el rango ~ de compatibilidad no se respeta';
+
+    const parsed = parseExtensionManifest(COUNTER_EXTENSION_MANIFEST);
+    if (!parsed.ok || parsed.manifest.id !== 'contador' || parsed.manifest.name !== 'Contador' || parsed.manifest.version !== '1.0.0') return `el manifiesto del ejemplo Contador no es válido: ${parsed.errors.join(' ')}`;
+    if (parsed.manifest.components.length !== 1 || parsed.manifest.components[0].name !== 'contador') return 'el ejemplo Contador no declara su componente ECS';
+    if (parsed.manifest.inspector.length !== 1 || parsed.manifest.inspector[0].fields.length !== 2) return 'el ejemplo Contador no declara su sección de inspector';
+    if (parsed.manifest.nodes.length !== 1 || parsed.manifest.nodes[0].kind !== 'extension_contador_sumar' || parsed.manifest.nodes[0].effect.amountField !== 'cantidad') return 'el ejemplo Contador no declara su nodo visual';
+    if (parseExtensionManifest(JSON.stringify(COUNTER_EXTENSION_MANIFEST)).manifest.id !== 'contador') return 'el manifiesto en texto JSON no se analiza';
+    if (parseExtensionManifest('{malo').ok) return 'un manifiesto con JSON inválido no debería ser válido';
+    const newer = { ...counterExtensionExample(), manifestVersion: EXTENSION_MANIFEST_VERSION + 1 };
+    if (parseExtensionManifest(newer).ok) return 'aceptó un manifiesto más nuevo que el soportado';
+    const futureApi = { ...counterExtensionExample(), apiVersion: EXTENSION_API_VERSION + 1 };
+    if (parseExtensionManifest(futureApi).ok) return 'aceptó un manifiesto con API futura';
+    const noCompat = { ...counterExtensionExample() };
+    delete noCompat.compatibility;
+    if (parseExtensionManifest(noCompat).ok) return 'aceptó un manifiesto sin compatibilidad declarada';
+    const badId = { ...counterExtensionExample(), id: '9 malo' };
+    if (parseExtensionManifest(badId).ok) return 'aceptó un id de extensión inválido';
+    const badNode = JSON.parse(JSON.stringify(counterExtensionExample()));
+    badNode.nodes[0].kind = 'sumar_contador';
+    if (parseExtensionManifest(badNode).ok) return 'aceptó un nodo visual sin el prefijo extension_';
+    if (Object.keys(extensionDataDefaults(parsed.manifest)).join(',') !== 'valor,paso') return 'los datos por defecto de la extensión no salen de sus componentes';
+
+    const compat = checkExtensionCompatibility(parsed.manifest, { appVersion: '0.1.0' });
+    if (!compat.compatible) return `el ejemplo Contador debería ser compatible con la app: ${compat.reasons.join(' ')}`;
+    const oldApp = checkExtensionCompatibility(parsed.manifest, { appVersion: '0.0.9' });
+    if (oldApp.compatible || !oldApp.reasons.length) return 'no avisó de incompatibilidad con una app antigua';
+    const futureCheck = checkExtensionCompatibility({ format: EXTENSION_FORMAT, apiVersion: EXTENSION_API_VERSION + 1, compatibility: { probon: '>=0.1.0' } }, { appVersion: '0.1.0' });
+    if (futureCheck.compatible || !futureCheck.reasons.length) return 'no avisó de incompatibilidad de API';
+
+    const storage = memoryStorage();
+    const installed = installLocalExtension(COUNTER_EXTENSION_MANIFEST, storage);
+    if (!installed.ok || installed.manifest.id !== 'contador') return 'no se pudo instalar el ejemplo Contador en el dispositivo';
+    if (!storage.getItem(EXTENSION_STORAGE_KEY)) return 'la extensión local no quedó guardada en el almacenamiento';
+    const listed = loadInstalledExtensions(storage);
+    if (listed.length !== 1 || listed[0].id !== 'contador' || listed[0].version !== '1.0.0') return 'el registro local no recupera la extensión instalada';
+    const badInstall = installLocalExtension({ format: 'otro' }, storage);
+    if (badInstall.ok || !badInstall.errors.length) return 'el registro local aceptó un manifiesto inválido';
+    if (loadInstalledExtensions(storage).length !== 1) return 'un manifiesto inválido alteró el registro local';
+    const deduped = normalizeInstalledExtensions([COUNTER_EXTENSION_MANIFEST, { format: 'malo' }, { ...counterExtensionExample(), version: '1.1.0' }]);
+    if (deduped.length !== 1 || deduped[0].version !== '1.1.0') return 'el registro local no reemplaza por id ni descarta inválidos';
+    if (!uninstallLocalExtension('contador', storage).ok || loadInstalledExtensions(storage).length !== 0) return 'no se pudo quitar la extensión local';
+    if (uninstallLocalExtension('contador', storage).ok) return 'quitar una extensión ausente no debería tener éxito';
+
+    let state = defaultProjectExtensions();
+    if (state.active.length || Object.keys(state.manifests).length || Object.keys(state.data).length) return 'el proyecto nuevo no empieza sin extensiones activas';
+    state = enableProjectExtension(state, COUNTER_EXTENSION_MANIFEST);
+    if (state.active.join(',') !== 'contador' || state.data.contador.valor !== 0 || state.data.contador.paso !== 1) return 'activar la extensión no cargó sus datos por defecto';
+    if (activeExtensionManifests(state).length !== 1 || activeExtensionManifests(state)[0].id !== 'contador') return 'las extensiones activas no devuelven su manifiesto';
+    state = setProjectExtensionData(state, 'contador', 'valor', 12);
+    if (state.data.contador.valor !== 12) return 'cambiar los datos de la extensión no actualizó el proyecto';
+    const disabled = disableProjectExtension(state, 'contador');
+    if (disabled.active.length || !disabled.manifests.contador || disabled.data.contador.valor !== 12) return 'desactivar la extensión borró su manifiesto o sus datos';
+    const reenabled = enableProjectExtension(disabled, COUNTER_EXTENSION_MANIFEST);
+    if (reenabled.active.join(',') !== 'contador' || reenabled.data.contador.valor !== 12) return 'reactivar la extensión no conservó sus datos';
+    return true;
+  });
+
+  test('extensiones: contador con componente ECS, inspector y nodo visual; al desactivar conserva datos y avisa referencias', () => {
+    const makeEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', { frame: ['u16', 0] });
+      const frames = { missing: { id: 1 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : frames.missing.id) };
+      return {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: {
+          down: new Set(), vec: { x: 0, y: 0 }, blockGameInput: true,
+          touchMove: { active: false, id: -1, dx: 0, dy: 0 },
+          setActionBindings() {},
+          moveVector() { return this.blockGameInput ? { x: 0, y: 0 } : this.vec; },
+          isDown() { return false; },
+          clearClicks() {},
+        },
+        setPaused(v) { this.paused = !!v; },
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {}, endFrame() {} },
+        addSystem() { return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          const data = {
+            transform: { x, y, rot: opts.rot ?? 0 },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          };
+          if (opts.components && typeof opts.components === 'object') {
+            for (const [name, values] of Object.entries(opts.components)) data[name] = values;
+          }
+          return ecs.create(data);
+        },
+      };
+    };
+    const scene = {
+      version: 2, initialSceneId: 'scene_1', activeSceneId: 'scene_1', prefabs: [],
+      scenes: [{
+        id: 'scene_1', name: 'Inicio', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 },
+        controlledId: 'sprite_1',
+        objects: [{
+          id: 'sprite_1', name: 'Contador', frame: 'hero', parentId: '', visible: true, order: 0, x: 0, y: 0, rotation: 0,
+          ext: { contador: { valor: 0, paso: 1 } },
+        }],
+      }],
+    };
+    const graph = {
+      nodes: [
+        { id: 'ini', title: 'Inicio', kind: 'event_start', config: {} },
+        { id: 'suma', title: 'Sumar', kind: 'extension_contador_sumar', config: { cantidad: 3 } },
+      ],
+      edges: [{ a: 'ini', b: 'suma' }],
+      variables: {},
+    };
+    const newBlank = (engine) => {
+      const blank = new BlankGame({ saveKey: 'probon.test.extensions' });
+      blank.saveManager = { load: () => null, save: () => true, lastError: null };
+      blank.setup(engine);
+      return blank;
+    };
+
+    const startedState = enableProjectExtension(defaultProjectExtensions(), COUNTER_EXTENSION_MANIFEST);
+    const engine = makeEngine();
+    const blank = newBlank(engine);
+    const applied = applyExtensionRuntime({ extState: startedState, engine, game: blank });
+    if (!applied.active.includes('contador') || !applied.components.includes('contador')) return 'la extensión Contador no registró su componente ECS';
+    if (!isRuleNodeKind('extension_contador_sumar') || !isExtensionRuleKind('extension_contador_sumar')) return 'el nodo visual de la extensión no quedó registrado';
+    if (!extensionRuleNodeKinds().includes('extension_contador_sumar') || !allRuleNodeKinds().includes('extension_contador_sumar')) return 'el nodo de la extensión no aparece entre los tipos disponibles';
+    blank.applyScene(scene);
+    blank.setRuleGraph(graph);
+    blank.setActionBindings(defaultProjectActions());
+    if (!blank.startTest()) return 'el proyecto con extensión no pudo iniciar su prueba';
+    if (blank.testSandbox?.ruleError) return `la regla de extensión dio error: ${blank.testSandbox.ruleError}`;
+    const extData = blank.getExtensionData();
+    if (!extData.contador || extData.contador.valor !== 3) return `el nodo de extensión no sumó al contador: ${JSON.stringify(extData)}`;
+    const withComponent = engine.ecs.query(['contador']);
+    if (withComponent.length !== 1) return 'el objeto de escena no recibió el componente de la extensión';
+    const ent = withComponent[0];
+    if (engine.ecs.component('contador').valor[ent] !== 0 || engine.ecs.component('contador').paso[ent] !== 1) return 'el componente de la extensión no tomó los valores guardados en el objeto';
+    blank.stopTest();
+
+    const fieldHtml = Studio.prototype._ruleFieldsHtml.call(
+      { _ruleValidationContext: () => ({ objects: [], prefabs: [], scenes: [] }) },
+      { kind: 'extension_contador_sumar', config: { cantidad: 2 } },
+    );
+    if (!fieldHtml.includes('data-rule-field="cantidad"') || !fieldHtml.includes('value="2"')) return 'Studio no dibuja el campo del nodo de extensión';
+    const summaryText = ruleNodeSummary({ kind: 'extension_contador_sumar', config: { cantidad: 4 } });
+    if (summaryText !== 'Contador +4') return `resumen inesperado del nodo de extensión: ${summaryText}`;
+    if (!ruleNodeFields('extension_contador_sumar').some((f) => f.name === 'cantidad' && f.default === 1)) return 'el nodo de extensión no declara el campo cantidad';
+    const inspectorHtml = Studio.prototype._extensionInspectorHtml.call({ extensionState: startedState });
+    if (!inspectorHtml.includes('data-ext-id="contador" data-ext-field="valor"') || !inspectorHtml.includes('Extensión · Contador')) return 'el inspector no muestra los campos de la extensión activa';
+
+    const withValue = setProjectExtensionData(startedState, 'contador', 'valor', 7);
+    const disabled = disableProjectExtension(withValue, 'contador');
+    if (disabled.active.length) return 'desactivar no quitó la extensión del proyecto';
+    if (!disabled.manifests.contador) return 'desactivar borró el manifiesto de la extensión del proyecto';
+    if (disabled.data.contador.valor !== 7 || disabled.data.contador.paso !== 1) return 'desactivar no conservó los datos de la extensión';
+    const reloaded = normalizeProjectExtensions(JSON.parse(JSON.stringify(disabled)));
+    if (reloaded.active.length || !reloaded.manifests.contador || reloaded.data.contador.valor !== 7) return 'guardar y abrir el proyecto perdió los datos de la extensión desactivada';
+    applyExtensionRuntime({ extState: reloaded });
+    if (isRuleNodeKind('extension_contador_sumar') || isExtensionRuleKind('extension_contador_sumar')) return 'al desactivar la extensión su nodo siguió registrado';
+    const preservedGraph = normalizeRuleGraphState(graph);
+    const sumaNode = preservedGraph.nodes.find((n) => n.id === 'suma');
+    if (!sumaNode || sumaNode.kind !== 'extension_contador_sumar' || sumaNode.config.cantidad !== 3) return 'al desactivar se perdió la configuración del nodo de extensión';
+    const preservedScene = normalizeBlankScene(scene);
+    if (preservedScene.scenes[0].objects[0].ext?.contador?.paso !== 1) return 'al desactivar se perdieron los datos de extensión de los objetos';
+    const diagnostics = extensionDiagnostics(reloaded, { graph: preservedGraph, blankScene: preservedScene });
+    if (!diagnostics.pendingReferences.some((r) => r.type === 'node' && r.extensionId === 'contador')) return 'no señaló el nodo pendiente de la extensión desactivada';
+    if (!diagnostics.pendingReferences.some((r) => r.type === 'component' && r.extensionId === 'contador')) return 'no señaló el componente pendiente en la escena';
+    if (!diagnostics.preservedData.some((d) => d.extensionId === 'contador' && d.values.valor === 7)) return 'no listó los datos conservados de la extensión';
+
+    const engine2 = makeEngine();
+    const blank2 = newBlank(engine2);
+    applyExtensionRuntime({ extState: reloaded, engine: engine2, game: blank2 });
+    if (engine2.ecs.hasComponent('contador')) return 'la extensión desactivada siguió definiendo su componente ECS';
+    blank2.applyScene(preservedScene);
+    blank2.setRuleGraph(preservedGraph);
+    blank2.setActionBindings(defaultProjectActions());
+    if (!blank2.startTest()) return 'el proyecto con la extensión desactivada no pudo abrirse';
+    if (blank2.testSandbox?.ruleError) return `abrir el proyecto sin la extensión dio error: ${blank2.testSandbox.ruleError}`;
+    if (blank2.getExtensionData().contador?.valor !== 7) return 'el juego abierto sin la extensión no conservó sus datos';
+    blank2.stopTest();
+
+    const again = enableProjectExtension(reloaded, COUNTER_EXTENSION_MANIFEST);
+    if (again.active.join(',') !== 'contador' || again.data.contador.valor !== 7) return 'reactivar la extensión no recuperó sus datos';
+    const engine3 = makeEngine();
+    const blank3 = newBlank(engine3);
+    applyExtensionRuntime({ extState: again, engine: engine3, game: blank3 });
+    blank3.applyScene(preservedScene);
+    blank3.setRuleGraph(preservedGraph);
+    blank3.setActionBindings(defaultProjectActions());
+    if (!blank3.startTest()) return 'reactivar la extensión no permitió abrir el proyecto';
+    if (blank3.getExtensionData().contador?.valor !== 10) return `reactivar la extensión no ejecutó el nodo guardado: ${JSON.stringify(blank3.getExtensionData())}`;
+    blank3.stopTest();
+
+    if (typeof document !== 'undefined') {
+      const body = document.createElement('div');
+      const storage = memoryStorage();
+      const studio = Object.assign(Object.create(Studio.prototype), {
+        extensionState: disabled,
+        library: { storage },
+        extensionImportError: '',
+        openState: false,
+        graph: { getState: () => preservedGraph },
+        game: { getScene: () => preservedScene },
+        onToast() {}, onLive() {}, _recordHistory() {}, _q: () => null,
+      });
+      Studio.prototype._renderExtensions.call(studio, body);
+      if (!body.querySelector('#extInstallExample') || !body.querySelector('#extImportFile')) return 'el gestor de extensiones no ofrece instalar el ejemplo o importar un manifiesto';
+      if (body.querySelector('[data-extension-card="contador"]')) return 'el gestor muestra como instalada una extensión que no está en el dispositivo';
+      if (!body.querySelector('#extPendingSection')?.textContent.includes('Contador')) return 'el gestor no señala la referencia pendiente de la extensión desactivada';
+      if (!body.querySelector('#extPendingSection')?.textContent.includes('Se conservan los datos')) return 'el gestor no indica los datos conservados de la extensión';
+      studio.installExtensionExample();
+      if (loadInstalledExtensions(storage).length !== 1) return 'instalar el ejemplo no lo guardó en el dispositivo';
+      if (!studio.extensionState.active.includes('contador')) return 'instalar el ejemplo no activó la extensión en el proyecto';
+      Studio.prototype._renderExtensions.call(studio, body);
+      const card = body.querySelector('[data-extension-card="contador"]');
+      if (!card || !card.textContent.includes('Activada')) return 'el gestor no muestra la extensión instalada como activada';
+      const toggle = body.querySelector('[data-ext-toggle="contador"]');
+      if (!toggle || toggle.dataset.extEnable !== '0') return 'el gestor no ofrece desactivar la extensión en el proyecto';
+      toggle.click();
+      if (studio.extensionState.active.includes('contador')) return 'desactivar en el gestor no quitó la extensión del proyecto';
+      if (!studio.extensionState.data.contador || !studio.extensionState.manifests.contador) return 'desactivar en el gestor perdió los datos o el manifiesto del proyecto';
+      Studio.prototype._renderExtensions.call(studio, body);
+      if (!body.querySelector('[data-ext-toggle="contador"]')?.dataset.extEnable) return 'el gestor no ofrece reactivar la extensión desactivada';
+      body.querySelector('[data-ext-toggle="contador"]').click();
+      if (!studio.extensionState.active.includes('contador')) return 'reactivar en el gestor no volvió a activar la extensión';
+    }
+    setExtensionRuleNodes([]);
+    return true;
+  });
+
+  test('extensiones: el juego exportado carga solo las extensiones que utiliza y ejecuta su nodo', () => {
+    const adorno = {
+      format: EXTENSION_FORMAT, manifestVersion: 1, apiVersion: 1,
+      id: 'adorno', name: 'Adorno', version: '1.0.0',
+      description: 'Extensión de prueba que el proyecto no utiliza.',
+      compatibility: { probon: '>=0.1.0' },
+      components: [{ name: 'adorno', fields: [{ name: 'brillo', type: 'i32', default: 0 }] }],
+      inspector: [{ id: 'adorno', title: 'Adorno', component: 'adorno', fields: [{ name: 'brillo', label: 'Brillo', type: 'number' }] }],
+      nodes: [{
+        kind: 'extension_adorno_brillar', title: 'Brillar', category: 'action', summary: 'Adorno +{cantidad}',
+        fields: [{ name: 'cantidad', label: 'Cantidad', type: 'number', default: 1 }],
+        effect: { type: 'add_value', extension: 'adorno', field: 'brillo', amountField: 'cantidad' },
+      }],
+    };
+    if (!parseExtensionManifest(adorno).ok) return 'el manifiesto de prueba Adorno no es válido';
+    let ext = defaultProjectExtensions();
+    ext = enableProjectExtension(ext, COUNTER_EXTENSION_MANIFEST);
+    ext = enableProjectExtension(ext, adorno);
+    ext = setProjectExtensionData(ext, 'contador', 'valor', 4);
+    const project = webExportFixture();
+    project.extensions = ext;
+    project.blankScene.scenes[0].objects[0].ext = { contador: { valor: 4, paso: 1 } };
+    project.graph.nodes.push(
+      { id: 'ini', title: 'Inicio', kind: 'event_start', config: {} },
+      { id: 'suma', title: 'Sumar', kind: 'extension_contador_sumar', config: { cantidad: 2 } },
+    );
+    project.graph.edges.push({ a: 'ini', b: 'suma' });
+    const used = usedExtensionsForExport(ext, { graph: project.graph, blankScene: project.blankScene });
+    if (used.active.join(',') !== 'contador' || used.manifests.adorno || 'adorno' in used.data) return `el filtro de extensiones usadas no descartó Adorno: ${used.active.join(',')}`;
+    const built = buildWebGameExport(project, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set() });
+    if (!built.ok) return `el paquete con extensión salió con faltantes: ${JSON.stringify(built.missing)}`;
+    const data = built.data;
+    if (!data.extensions || data.extensions.active.join(',') !== 'contador') return `el paquete no filtró solo la extensión usada: ${JSON.stringify(data.extensions?.active)}`;
+    if (!data.extensions.manifests.contador || data.extensions.manifests.adorno) return 'los manifiestos exportados no son solo los usados';
+    if (!data.extensions.data.contador || data.extensions.data.contador.valor !== 4 || 'adorno' in data.extensions.data) return 'los datos exportados no son solo los de la extensión usada';
+    if (!data.rules.nodes.some((n) => n.kind === 'extension_contador_sumar' && n.config.cantidad === 2)) return 'las reglas exportadas perdieron el nodo de extensión';
+    if (!webGameRuntimeModules('blank').includes('core/extensions.js')) return 'el runtime exportado no incluye el módulo de extensiones';
+    if (built.summary.extensions !== 1) return 'el resumen del paquete no cuenta la extensión usada';
+
+    applyExtensionRuntime({ extState: project.extensions });
+    if (!isRuleNodeKind('extension_adorno_brillar')) return 'la prueba no registró la extensión no usada antes de exportar';
+    const exportData = normalizeExportedGameData(JSON.parse(JSON.stringify(data)));
+    if (exportData.extensions.active.join(',') !== 'contador') return 'normalizar el juego exportado perdió sus extensiones';
+    const fake = blankExportFakeEngine();
+    const controller = createExportedGame({ data: exportData, engine: fake.engine, imageElements: { img_hero: { width: 2, height: 1 } } });
+    if (!fake.ecs.hasComponent('contador')) return 'el juego exportado no registró el componente de la extensión usada';
+    if (fake.ecs.hasComponent('adorno')) return 'el juego exportado cargó el componente de una extensión que no utiliza';
+    if (isRuleNodeKind('extension_adorno_brillar')) return 'el juego exportado cargó el nodo de una extensión que no utiliza';
+    if (!isRuleNodeKind('extension_contador_sumar')) return 'el juego exportado no registró el nodo de la extensión usada';
+    if (!controller.started) return 'el juego exportado con extensión no arrancó';
+    const extData = controller.game.getExtensionData();
+    if (!extData.contador || extData.contador.valor !== 6 || extData.adorno) return `el nodo de la extensión no sumó al iniciar: ${JSON.stringify(extData)}`;
+    const sceneInfo = controller.game.getScene();
+    const withComponent = fake.ecs.query(['contador']);
+    if (withComponent.length !== 1 || fake.ecs.component('contador').valor[withComponent[0]] !== 4) return 'el objeto exportado no recibió el componente de la extensión con sus datos';
+    if (sceneInfo.scenes[0].objects[0].ext?.contador?.valor !== 4) return 'el juego exportado perdió los datos de extensión de la escena';
+    controller.stop();
+
+    const colonyProject = webExportColonyFixture();
+    colonyProject.extensions = ext;
+    const colonyBuilt = buildWebGameExport(colonyProject, { moduleSources: webExportModuleStubs('colony'), builtinFrames: new Set() });
+    if (!colonyBuilt.ok) return `el paquete de colonia con extensión activa falló: ${JSON.stringify(colonyBuilt.missing)}`;
+    if (colonyBuilt.data.extensions) return 'la colonia exportada cargó una extensión que no utiliza';
+    if (colonyBuilt.summary.extensions !== 0) return 'el resumen de la colonia contó extensiones sin usar';
+    setExtensionRuleNodes([]);
+    return true;
+  });
+
+  test('extensiones: exportar e importar archivo .probon-ext con suma de comprobación y reemplazo sin perder datos', () => {
+    const built = buildExtensionFile(COUNTER_EXTENSION_MANIFEST);
+    if (!built.ok || !built.file) return 'no se pudo construir el archivo de la extensión Contador';
+    const file = built.file;
+    if (file.format !== EXTENSION_FILE_FORMAT || file.fileVersion !== EXTENSION_FILE_VERSION) return 'el archivo no tiene formato y versión de archivo de extensión';
+    if (file.id !== 'contador' || file.version !== '1.0.0') return 'el archivo no guarda el id y la versión de la extensión';
+    if (!/^[0-9a-f]{16}$/.test(file.checksum)) return `la suma de comprobación no es hexadecimal: ${file.checksum}`;
+    if (!file.manifest || file.manifest.id !== 'contador' || file.manifest.version !== '1.0.0') return 'el archivo no incluye el manifiesto de la extensión';
+    if (extensionFileName(COUNTER_EXTENSION_MANIFEST) !== 'contador-1.0.0.probon-ext') return 'el nombre del archivo no sigue id-versión.probon-ext';
+    const text = extensionFileText(COUNTER_EXTENSION_MANIFEST);
+    if (JSON.parse(text).checksum !== file.checksum) return 'el texto del archivo no conserva la suma de comprobación';
+    const parsed = parseExtensionFile(text, { appVersion: '0.1.0' });
+    if (!parsed.ok || parsed.manifest.id !== 'contador' || parsed.checksum !== file.checksum || !parsed.compatible) return `el archivo exportado no se pudo importar: ${parsed.errors.join(' ')}`;
+    if (extensionManifestChecksum(COUNTER_EXTENSION_MANIFEST) !== file.checksum) return 'la suma de comprobación del manifiesto no coincide con la del archivo';
+
+    const tampered = JSON.parse(text);
+    tampered.manifest.description = 'Cambiada a mano';
+    const tampParsed = parseExtensionFile(JSON.stringify(tampered), { appVersion: '0.1.0' });
+    if (tampParsed.ok || !tampParsed.errors.some((e) => /suma de comprobación/i.test(e))) return 'no detectó el contenido alterado sin actualizar la suma';
+    const wrongVersion = JSON.parse(text);
+    wrongVersion.version = '9.9.9';
+    if (parseExtensionFile(wrongVersion, { appVersion: '0.1.0' }).ok) return 'aceptó un archivo cuya versión no coincide con el manifiesto';
+    const wrongFormat = JSON.parse(text);
+    wrongFormat.format = 'otro';
+    if (parseExtensionFile(wrongFormat, { appVersion: '0.1.0' }).ok) return 'aceptó un archivo con formato desconocido';
+    const futureFile = JSON.parse(text);
+    futureFile.fileVersion = EXTENSION_FILE_VERSION + 1;
+    const futureParsed = parseExtensionFile(futureFile, { appVersion: '0.1.0' });
+    if (futureParsed.ok || !futureParsed.errors.some((e) => e.includes('fileVersion'))) return 'aceptó un archivo de versión futura';
+    if (parseExtensionFile('{malo').ok) return 'aceptó un archivo que no es JSON';
+    if (parseExtensionFile({}).ok) return 'aceptó un objeto sin formato de archivo';
+
+    const futureExt = { ...counterExtensionExample(), version: '2.0.0', compatibility: { probon: '>=2.0.0' } };
+    const futureFileBuilt = buildExtensionFile(futureExt);
+    if (!futureFileBuilt.ok) return 'no se pudo construir el archivo de una extensión incompatible';
+    const incompatible = parseExtensionFile(JSON.stringify(futureFileBuilt.file), { appVersion: '0.1.0' });
+    if (incompatible.ok || !incompatible.errors.some((e) => /No compatible/i.test(e))) return 'no validó la compatibilidad al importar';
+    const lenient = parseExtensionFile(futureFileBuilt.file, { appVersion: '0.1.0', requireCompatible: false });
+    if (!lenient.ok || lenient.compatible) return 'la lectura sin exigir compatibilidad no informó de la incompatibilidad';
+    const parsedFuture = parseExtensionFile(futureFileBuilt.file, { appVersion: '2.1.0' });
+    if (!parsedFuture.ok || !parsedFuture.compatible) return 'el archivo compatible con la app nueva no se aceptó';
+
+    let state = enableProjectExtension(defaultProjectExtensions(), COUNTER_EXTENSION_MANIFEST);
+    state = setProjectExtensionData(state, 'contador', 'valor', 7);
+    const newerManifest = JSON.parse(JSON.stringify(counterExtensionExample()));
+    newerManifest.version = '1.1.0';
+    newerManifest.description = 'Versión nueva del contador.';
+    const updated = updateProjectExtensionManifest(state, newerManifest);
+    if (updated.manifests.contador?.version !== '1.1.0' || updated.active.join(',') !== 'contador') return 'reemplazar la extensión no actualizó el manifiesto del proyecto';
+    if (updated.data.contador.valor !== 7 || updated.data.contador.paso !== 1) return 'reemplazar la extensión perdió los datos del proyecto';
+    const inactive = disableProjectExtension(state, 'contador');
+    const updatedInactive = updateProjectExtensionManifest(inactive, newerManifest);
+    if (updatedInactive.active.length || updatedInactive.manifests.contador?.version !== '1.1.0' || updatedInactive.data.contador.valor !== 7) return 'reemplazar una extensión desactivada perdió su manifiesto o sus datos';
+    const untouched = updateProjectExtensionManifest(defaultProjectExtensions(), newerManifest);
+    if (Object.keys(untouched.manifests).length || untouched.active.length) return 'reemplazar una extensión que el proyecto no usa no debería añadirla';
+
+    if (typeof document !== 'undefined') {
+      const storage = memoryStorage();
+      installLocalExtension(COUNTER_EXTENSION_MANIFEST, storage);
+      let projectState = enableProjectExtension(defaultProjectExtensions(), COUNTER_EXTENSION_MANIFEST);
+      projectState = setProjectExtensionData(projectState, 'contador', 'valor', 5);
+      const graph = {
+        nodes: [{ id: 'suma', title: 'Sumar', kind: 'extension_contador_sumar', config: { cantidad: 3 } }],
+        edges: [], variables: {},
+      };
+      const scene = { scenes: [{ id: 'scene_1', objects: [{ id: 'sprite_1', name: 'Contador', frame: 'hero', ext: { contador: { valor: 5, paso: 1 } } }] }] };
+      const body = document.createElement('div');
+      const toasts = [];
+      const studio = Object.assign(Object.create(Studio.prototype), {
+        extensionState: projectState,
+        extensionImportError: '',
+        extensionPendingImport: null,
+        library: { storage },
+        openState: false,
+        graph: { getState: () => graph },
+        game: { getScene: () => scene },
+        onToast: (m) => toasts.push(m), onLive() {}, _recordHistory() {}, _q: () => null,
+      });
+      Studio.prototype._renderExtensions.call(studio, body);
+      const exportBtn = body.querySelector('[data-ext-export="contador"]');
+      if (!exportBtn || !exportBtn.textContent.includes('Exportar')) return 'cada extensión instalada no ofrece Exportar';
+      if (!body.querySelector('#extImportButton')?.textContent.includes('Importar archivo')) return 'el gestor no ofrece Importar archivo';
+      if (!body.querySelector('#extImportFile')?.accept?.includes('.probon-ext')) return 'el selector de archivo no acepta .probon-ext';
+      const exported = studio.exportLocalExtension('contador');
+      if (!exported || exported.format !== EXTENSION_FILE_FORMAT || exported.checksum !== file.checksum) return 'Exportar no devolvió el archivo .probon-ext con su suma de comprobación';
+      if (!toasts.some((t) => t.includes('contador-1.0.0.probon-ext'))) return 'Exportar no avisó del archivo descargado';
+      if (studio.exportLocalExtension('ausente') !== null) return 'Exportar una extensión no instalada debería devolver null';
+
+      const newerFileText = extensionFileText(newerManifest);
+      const staged = studio.installExtensionManifestText(newerFileText);
+      if (staged !== null || !studio.extensionPendingImport) return 'importar otra versión no pidió confirmación';
+      if (loadInstalledExtensions(storage)[0].version !== '1.0.0') return 'reemplazar no debería instalarse antes de confirmar';
+      Studio.prototype._renderExtensions.call(studio, body);
+      if (!body.querySelector('#extReplacePrompt')?.textContent.includes('v1.0.0') || !body.querySelector('#extReplacePrompt')?.textContent.includes('v1.1.0')) return 'el aviso de reemplazo no muestra las dos versiones';
+      body.querySelector('#extReplaceCancel').click();
+      if (studio.extensionPendingImport || loadInstalledExtensions(storage)[0].version !== '1.0.0') return 'Cancelar no descartó el reemplazo pendiente';
+      studio.installExtensionManifestText(newerFileText);
+      Studio.prototype._renderExtensions.call(studio, body);
+      body.querySelector('#extReplaceConfirm').click();
+      const afterReplace = loadInstalledExtensions(storage);
+      if (afterReplace.length !== 1 || afterReplace[0].version !== '1.1.0') return 'confirmar el reemplazo no instaló la versión nueva';
+      if (studio.extensionPendingImport) return 'confirmar el reemplazo no cerró el aviso';
+      const replacedState = normalizeProjectExtensions(studio.extensionState);
+      if (replacedState.active.join(',') !== 'contador' || replacedState.manifests.contador?.version !== '1.1.0') return 'reemplazar la extensión no actualizó el proyecto';
+      if (replacedState.data.contador.valor !== 5) return 'reemplazar la extensión perdió los datos del proyecto';
+
+      studio.installExtensionManifestText('{malo');
+      if (!studio.extensionImportError) return 'importar un archivo inválido no avisó del error';
+      studio.installExtensionManifestText(JSON.stringify(futureFileBuilt.file));
+      if (!/No compatible/i.test(studio.extensionImportError || '')) return 'importar una extensión incompatible no avisó de la compatibilidad';
+      if (loadInstalledExtensions(storage)[0].version !== '1.1.0') return 'un archivo incompatible alteró la extensión instalada';
+
+      const otherStorage = memoryStorage();
+      const other = Object.assign(Object.create(Studio.prototype), {
+        extensionState: defaultProjectExtensions(), extensionImportError: '', extensionPendingImport: null,
+        library: { storage: otherStorage }, openState: false,
+        graph: { getState: () => ({ nodes: [], edges: [], variables: {} }) },
+        game: { getScene: () => ({ scenes: [] }) },
+        onToast() {}, onLive() {}, _recordHistory() {}, _q: () => null,
+      });
+      const imported = other.installExtensionManifestText(extensionFileText(COUNTER_EXTENSION_MANIFEST));
+      if (!imported || imported.id !== 'contador' || loadInstalledExtensions(otherStorage)[0]?.version !== '1.0.0') return 'importar el archivo en un dispositivo limpio no instaló la extensión';
+
+      studio.setExtensionActive('contador', false);
+      if (studio.extensionState.active.includes('contador')) return 'desactivar la extensión importada no la quitó del proyecto';
+      if (studio.removeLocalExtension('contador') !== true) return 'no se pudo quitar del dispositivo la extensión desactivada';
+      if (loadInstalledExtensions(storage).length !== 0) return 'quitar del dispositivo no borró la extensión instalada';
+      const kept = normalizeProjectExtensions(studio.extensionState);
+      if (!kept.manifests.contador || kept.data.contador.valor !== 5 || kept.active.length) return 'quitar la extensión del dispositivo perdió el manifiesto o los datos del proyecto';
+      const diagnostics = extensionDiagnostics(kept, { graph, blankScene: scene });
+      if (!diagnostics.pendingReferences.some((r) => r.type === 'node' && r.extensionId === 'contador')) return 'tras quitarla del dispositivo no se señaló el nodo pendiente';
+      if (!diagnostics.pendingReferences.some((r) => r.type === 'component' && r.extensionId === 'contador')) return 'tras quitarla del dispositivo no se señaló el componente pendiente';
+      if (!diagnostics.preservedData.some((d) => d.extensionId === 'contador' && d.values.valor === 5)) return 'tras quitarla del dispositivo no se listaron los datos conservados';
+    }
+    setExtensionRuleNodes([]);
     return true;
   });
 

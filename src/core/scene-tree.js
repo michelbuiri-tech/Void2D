@@ -90,6 +90,25 @@ function normalizePrefabOverrides(raw) {
   return out;
 }
 
+function normalizeExtData(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const out = {};
+  for (const [rawName, values] of Object.entries(raw)) {
+    const name = cleanText(rawName, 40);
+    if (!name || !values || typeof values !== 'object' || Array.isArray(values)) continue;
+    const fields = {};
+    for (const [rawField, value] of Object.entries(values)) {
+      const field = cleanText(rawField, 40);
+      if (!field) continue;
+      if (typeof value === 'number' && Number.isFinite(value)) fields[field] = value;
+      else if (typeof value === 'boolean') fields[field] = value;
+      else if (typeof value === 'string') fields[field] = value.slice(0, 120);
+    }
+    out[name] = fields;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 function normalizeSceneObject(src, index, usedIds, prefabContext = null) {
   if (!src || typeof src !== 'object') return null;
   const frame = cleanText(src.frame, 120);
@@ -124,6 +143,10 @@ function normalizeSceneObject(src, index, usedIds, prefabContext = null) {
   for (const field of ['image', 'imageResourceId', 'imageId', 'sound', 'soundId', 'audio', 'audioId', 'clip', 'font', 'fontId', 'script', 'scriptId']) {
     if (typeof src[field] === 'string' && src[field].trim()) obj[field] = cleanText(src[field], 120);
   }
+  // Datos de componentes de extensiones locales: se conservan aunque la
+  // extensión esté desactivada para no perder lo guardado en la escena.
+  const ext = normalizeExtData(src.ext ?? src.extensionData);
+  if (ext) obj.ext = ext;
   if (prefabContext && typeof src.prefabId === 'string') {
     const prefabId = cleanText(src.prefabId, 60);
     const partId = cleanText(src.prefabPartId ?? src.partId, 60);

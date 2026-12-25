@@ -122,8 +122,9 @@ export class ModManager {
       onError: (err) => {
         manager.errors.set(mod.id, err);
         mod.lastRuntimeError = err.message;
+        mod.lastError = err;
         if (manager.game.hooks && manager.game.hooks.onModError) {
-          manager.game.hooks.onModError(mod.id, err.message);
+          manager.game.hooks.onModError(mod.id, err.message, err);
         }
       },
       min: (...a) => Math.min(...a),
@@ -152,6 +153,7 @@ export class ModManager {
       runtime: null,
       error: null,
       lastRuntimeError: null,
+      lastError: null,
     };
     this.mods.set(mod.id, mod);
     this.order = [...this.mods.values()].sort((a, b) => a.layer - b.layer || a.name.localeCompare(b.name)).map((m) => m.id);
@@ -183,6 +185,7 @@ export class ModManager {
       mod.runtime = runtime;
       mod.error = null;
       mod.lastRuntimeError = null;
+      mod.lastError = null;
       this.errors.delete(id);
       this._ensureRepl();
       return true;
@@ -192,9 +195,20 @@ export class ModManager {
       mod.source = oldSource;
       mod.error = err.message;
       mod.lastRuntimeError = err.message;
+      mod.lastError = err;
       this.errors.set(id, err);
       return false;
     }
+  }
+
+  // Crea un runtime nuevo del mod para depurarlo paso a paso sin tocar el
+  // runtime activo ni sus errores: la sesión de depuración lleva su pila.
+  createDebugRuntime(id) {
+    const mod = this.mods.get(id);
+    if (!mod) return null;
+    const host = this._hostFor(mod);
+    host.onError = (err) => { mod.lastDebugError = err; };
+    return new ScriptRuntime(host);
   }
 
   removeMod(id) {
@@ -224,7 +238,7 @@ export class ModManager {
       mod.runtime.emit(event, payload);
       count++;
       if (mod.lastRuntimeError) {
-        this.errors.set(id, new ScriptRuntimeError(mod.lastRuntimeError, 0, mod.file));
+        this.errors.set(id, mod.lastError || new ScriptRuntimeError(mod.lastRuntimeError, 0, mod.file));
       }
     }
     return count;
