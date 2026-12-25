@@ -149,7 +149,6 @@ export function createPlannerBridge(options = {}) {
       for (const order of orders) {
         const id = Math.trunc(Number(order?.id) || 0);
         if (!(id > 0) || id <= lastId) continue;
-        lastId = id;
         let outcome;
         try { outcome = await onOrder(order); }
         catch (err) { outcome = { ok: false, reply: String(err?.message || err), results: [] }; }
@@ -168,6 +167,9 @@ export function createPlannerBridge(options = {}) {
             body: JSON.stringify(result),
           });
         } catch (err) { /* el resultado es opcional para el planificador */ }
+        // El id se marca como procesado después de enviar el resultado: así
+        // quien espere a lastId (pruebas o UI) ya lo encuentra en el servidor.
+        lastId = id;
         if (onResult) { try { onResult(lastResult); } catch (err) { /* ignorar */ } }
       }
       lastError = '';

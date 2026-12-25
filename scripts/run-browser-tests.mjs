@@ -114,13 +114,31 @@ try {
       } catch (err) { return { ok: false, error: String(err && err.message ? err.message : err) }; }
     });
     if (posted && posted.ok === true && posted.id > 0) {
+      let plannerDetail = null;
       if (appReady) {
         await page.waitForFunction((id) => !!(window.__void2d?.plannerBridge && window.__void2d.plannerBridge.lastId >= id), posted.id, { timeout: 9000 }).catch(() => {});
+        // El id puede haberse marcado antes de terminar de publicar el
+        // resultado en el servidor: se espera a que /api/planner lo muestre.
+        const waited = await page.evaluate(async (id) => {
+          const start = performance.now();
+          let status = null;
+          while (performance.now() - start < 6000) {
+            try {
+              status = await (await fetch('/api/planner')).json();
+              if (status && Array.isArray(status.results) && status.results.some((r) => r.id === id)) return { ok: true };
+            } catch (err) { status = { error: String(err && err.message ? err.message : err) }; }
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          }
+          return { ok: false, status };
+        }, posted.id);
+        plannerOk = !!waited.ok;
+        plannerDetail = waited.status;
+      } else {
+        const status = await page.evaluate(async () => {
+          try { return await (await fetch('/api/planner')).json(); } catch (err) { return null; }
+        });
+        plannerOk = !!status && Array.isArray(status.results) && status.results.some((r) => r.id === posted.id);
       }
-      const status = await page.evaluate(async () => {
-        try { return await (await fetch('/api/planner')).json(); } catch (err) { return null; }
-      });
-      plannerOk = !!status && Array.isArray(status.results) && status.results.some((r) => r.id === posted.id);
       if (plannerOk) {
         console.log('OK · /api/planner: la orden externa la ejecutó la app y devolvió el resultado');
       } else if (!appReady) {
@@ -144,8 +162,9 @@ try {
         console.log(plannerOk ? 'OK · /api/planner: cola y resultado por HTTP (la app no arrancó en headless)' : `FALLO · /api/planner: la cola HTTP no funciona ${JSON.stringify(viaHttp)}`);
         if (!plannerOk) annotate(`/api/planner HTTP: ${JSON.stringify(viaHttp)}`);
       } else {
-        console.log('FALLO · /api/planner: la app no devolvió el resultado de la orden externa');
-        annotate('/api/planner: la app no devolvió el resultado de la orden externa');
+        const detail = JSON.stringify(plannerDetail || null).slice(0, 250);
+        console.log(`FALLO · /api/planner: la app no devolvió el resultado de la orden externa (${detail})`);
+        annotate(`/api/planner: la app no devolvió el resultado de la orden externa (${detail})`);
       }
     } else {
       console.log(`FALLO · /api/planner: no aceptó la orden externa ${JSON.stringify(posted)}`);
