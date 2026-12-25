@@ -770,7 +770,9 @@ export class BlankGame {
     cam.shakeX = 0;
     cam.shakeY = 0;
     const env = { ambient: [1, 1, 1], sunColor: [0, 0, 0], sunDir: [0, 0], bloom: 0, clouds: 0 };
-    engine.renderer.beginFrame({ camera: cam, environment: env, ecs: this.ecs, time: engine.simTime });
+    // Los sprites de la escena 2D son texturas sRGB sin luces: el render las
+    // pasa a lineal para mostrar su color real (el fondo ya va lineal).
+    engine.renderer.beginFrame({ camera: cam, environment: env, ecs: this.ecs, time: engine.simTime, srgbTextures: true });
     if (typeof engine.renderer.drawBlankBackdrop === 'function') engine.renderer.drawBlankBackdrop(this._bgRgb);
     const layers = Array.isArray(sceneState.backgroundLayers) ? sceneState.backgroundLayers : [];
     if (layers.length && typeof engine.renderer.drawParallaxLayers === 'function') {

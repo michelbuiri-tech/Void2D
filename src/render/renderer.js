@@ -61,6 +61,7 @@ precision highp int;
 uniform highp sampler2DArray uAtlas;
 uniform highp sampler2DArray uNormalMap;
 uniform sampler2D uLightShadow;
+uniform float uSrgbTex;
 uniform vec3 uAmbient;
 uniform vec3 uSunColor;
 uniform vec2 uSunDir;
@@ -85,7 +86,11 @@ void main() {
     float n = hash21(cell + vec2(floor(vFx.y * 37.0), 3.0));
     if (n < vFx.y) discard;
   }
-  vec3 albedo = tex.rgb * vColor.rgb;
+  // El atlas guarda los PNG en sRGB. En las escenas 2D vacías (sin luces) se
+  // pasa a lineal para que el tonemap y la gamma finales no aclaren el color:
+  // un sprite importado se ve como su PNG, no lavado ni rosado.
+  vec3 texRgb = uSrgbTex > 0.5 ? pow(tex.rgb, vec3(2.2)) : tex.rgb;
+  vec3 albedo = texRgb * vColor.rgb;
   float alpha = tex.a * vColor.a;
   vec3 color = albedo;
   if (vMeta.x < 0.5) {
@@ -188,7 +193,7 @@ void main() {
 }`;
 
 const UNIFORM_NAMES = [
-  'uResolution', 'uTime', 'uAtlas', 'uNormalMap', 'uLightShadow', 'uAmbient', 'uSunColor',
+  'uResolution', 'uTime', 'uAtlas', 'uNormalMap', 'uLightShadow', 'uSrgbTex', 'uAmbient', 'uSunColor',
   'uSunDir', 'uLightCount', 'uLights', 'uLightColors',
 ];
 
@@ -283,6 +288,7 @@ export class Renderer {
     this.lightShadowData = new Uint8Array(64 * MAX_LIGHTS * 4);
     this.lightShadowData.fill(255);
     this.time = 0;
+    this.srgbTextures = false;
     this.visibleTileCount = 0;
     this.visibleSpriteCount = 0;
 
@@ -681,9 +687,10 @@ export class Renderer {
     this._updateLightShadow();
   }
 
-  beginFrame({ camera, environment, ecs, time = 0 }) {
+  beginFrame({ camera, environment, ecs, time = 0, srgbTextures = false }) {
     this.camera = camera;
     this.time = time;
+    this.srgbTextures = !!srgbTextures;
     if (environment) this.setEnvironment(environment);
     this._collectLights(ecs);
     this.quadCount = 0;
@@ -1035,6 +1042,7 @@ export class Renderer {
     const loc = this.worldLoc;
     gl.uniform2f(loc.uResolution, this.cssWidth, this.cssHeight);
     gl.uniform1f(loc.uTime, this.time);
+    if (loc.uSrgbTex) gl.uniform1f(loc.uSrgbTex, this.srgbTextures ? 1 : 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.atlasTex);
     gl.uniform1i(loc.uAtlas, 0);

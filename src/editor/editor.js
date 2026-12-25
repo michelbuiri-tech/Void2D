@@ -2209,6 +2209,11 @@ export class Editor {
       this.readyGridSheets.add(record);
     }
     this._syncSpriteAnimations();
+    // Un sprite de la escena que esperaba este frame deja de mostrar el marco
+    // de reserva en cuanto la hoja queda registrada.
+    if (this.game && typeof this.game._syncEntities === 'function') {
+      try { this.game._syncEntities(); } catch (err) { /* escena aún no lista */ }
+    }
     return res;
   }
 
@@ -2440,6 +2445,9 @@ export class Editor {
       this._refreshImportAtlasUi();
       if (ok) {
         this.game._hudDirty = true;
+        if (this.game && typeof this.game._syncEntities === 'function') {
+          try { this.game._syncEntities(); } catch (err) { /* escena aún no lista */ }
+        }
         if (!options.silent) this.onToast(`Atlas externos restaurados al cargar el proyecto: ${ok} hoja${ok === 1 ? '' : 's'}.`);
       }
       return { ok, failed };

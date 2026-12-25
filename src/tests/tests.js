@@ -1057,11 +1057,13 @@ export function runTests(engine = null, game = null) {
     e._defineCoreComponents();
     e.renderer = { refreshAtlas: () => { uploads++; } };
     const gallery = new PixelGallery();
+    let synced = 0;
     const ed = Object.assign(Object.create(Editor.prototype), {
-      engine: e, game: {}, getStudio: () => ({ gallery }), atlasImports: [], readyGridSheets: new WeakSet(), onToast: () => {},
+      engine: e, game: { _syncEntities() { synced++; } }, getStudio: () => ({ gallery }), atlasImports: [], readyGridSheets: new WeakSet(), onToast: () => {},
     });
     const rec = { name: 'grid:prueba', kind: 'grid', imageDataURL: png.toDataURL(), jsonText: JSON.stringify(json) };
     ed._registerAtlasRecord(rec, png);
+    if (!synced) return 'registrar la hoja no sincronizó la escena 2D (el sprite seguiría con el marco de reserva)';
     ed._rememberAtlasImport(rec);
     ed._refreshImportAtlasUi();
     const dock = document.createElement('div');
@@ -1306,20 +1308,21 @@ export function runTests(engine = null, game = null) {
     }
     if (r.vertices[0] !== 82 || r.vertices[80] !== 146) return 'el orden o el paso entre vértices cambió';
     const binds = [];
+    const floats = [];
     const gl = {
       ARRAY_BUFFER: 1, TRIANGLES: 2, UNSIGNED_INT: 3,
       TEXTURE0: 4, TEXTURE1: 5, TEXTURE2: 6,
       TEXTURE_2D: 3553, TEXTURE_2D_ARRAY: 35866,
       bindBuffer() {}, bufferSubData() {}, bindVertexArray() {}, useProgram() {},
-      uniform2f() {}, uniform1f() {}, uniform1i() {}, uniform3fv() {}, uniform2fv() {}, uniform4fv() {},
+      uniform2f() {}, uniform1f(loc, value) { floats.push([loc, value]); }, uniform1i() {}, uniform3fv() {}, uniform2fv() {}, uniform4fv() {},
       activeTexture() {}, bindTexture(target, tex) { binds.push({ target, tex }); }, drawElements() {},
     };
     const r2 = Object.create(Renderer.prototype);
     Object.assign(r2, {
       gl, quadCount: 1, vertices: new Float32Array(80), drawCalls: 0,
-      vbo: {}, vao: {}, worldProgram: {}, worldLoc: {},
+      vbo: {}, vao: {}, worldProgram: {}, worldLoc: { uSrgbTex: 'srgbLoc', uTime: 'timeLoc' },
       atlasTex: { name: 'atlasTex' }, normalTex: { name: 'normalTex' }, lightShadowTex: { name: 'shadowTex' },
-      time: 0, cssWidth: 10, cssHeight: 10, lightCount: 0,
+      time: 0, cssWidth: 10, cssHeight: 10, lightCount: 0, srgbTextures: true,
       env: { ambient: [0, 0, 0], sunColor: [0, 0, 0], sunDir: [0, 0] },
       lightData: new Float32Array(32), lightColorData: new Float32Array(24),
     });
@@ -1328,6 +1331,11 @@ export function runTests(engine = null, game = null) {
     if (!binds.some((b) => b.target === gl.TEXTURE_2D_ARRAY && b.tex === r2.normalTex)) return 'el lote no enlaza las normales como TEXTURE_2D_ARRAY';
     if (binds.some((b) => b.target === gl.TEXTURE_2D && (b.tex === r2.atlasTex || b.tex === r2.normalTex))) return 'el lote sigue usando TEXTURE_2D para el atlas';
     if (!binds.some((b) => b.target === gl.TEXTURE_2D && b.tex === r2.lightShadowTex)) return 'el lote perdió la textura de sombras';
+    if (!floats.some(([loc, value]) => loc === 'srgbLoc' && value === 1)) return 'el lote no activó las texturas sRGB para la escena sin luces';
+    floats.length = 0;
+    r2.srgbTextures = false;
+    r2._flushBatch();
+    if (!floats.some(([loc, value]) => loc === 'srgbLoc' && value === 0)) return 'el lote dejó las texturas sRGB activas para el juego con luces';
     return true;
   });
 
@@ -4682,7 +4690,7 @@ export function runTests(engine = null, game = null) {
       const frames = { hero: { id: 11, w: 16, h: 16 }, foe: { id: 12, w: 16, h: 16 } };
       const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
       const systems = {};
-      const draws = { bg: 0, sprites: 0 };
+      const draws = { bg: 0, sprites: 0, frame: null };
       const engine = {
         world: new World(1337),
         ecs, atlas, paused: false, simTime: 0,
@@ -4691,7 +4699,7 @@ export function runTests(engine = null, game = null) {
         input: { vec: { x: 0, y: 0 }, moveVector() { return this.vec; }, blockGameInput: false },
         renderer: {
           setOccluderCheck() {},
-          beginFrame() {},
+          beginFrame(o) { draws.frame = o; },
           drawBlankBackdrop() { draws.bg++; },
           drawECSSprites() { draws.sprites++; },
           endFrame() {},
@@ -4729,6 +4737,7 @@ export function runTests(engine = null, game = null) {
     if (!blank.setControlledSprite(s1.id)) return 'no se pudo volver a elegir el primer sprite';
     blank.frame(base.engine, 1 / 60);
     if (!base.draws.bg || !base.draws.sprites) return 'la escena 2D vacía no dibuja fondo y sprites';
+    if (!base.draws.frame || base.draws.frame.srgbTextures !== true) return 'la escena 2D vacía no pide texturas sRGB para mostrar el color real de los sprites';
     // Probar con teclado/joystick: el sistema fijo mueve la posición de prueba y
     // el sprite del ECS la refleja sin tocar la escena guardada.
     if (!blank.startTest() || !blank.testing) return 'no se inició la prueba de la escena';

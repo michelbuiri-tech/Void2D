@@ -7,6 +7,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.view.Window;
 import android.view.WindowManager;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -25,7 +26,9 @@ import java.util.HashMap;
 public class MainActivity extends Activity {
   private static final String HOST = "appassets.androidplatform.net";
   private static final String START_URL = "https://appassets.androidplatform.net/index.html";
+  private static final int FILE_CHOOSER_REQUEST = 4201;
   private WebView webView;
+  private ValueCallback<Uri[]> fileChooserCallback;
 
   @Override
   protected void onCreate(Bundle savedInstanceState) {
@@ -44,7 +47,26 @@ public class MainActivity extends Activity {
     settings.setBuiltInZoomControls(false);
     settings.setLoadWithOverviewMode(true);
     settings.setUseWideViewPort(true);
-    webView.setWebChromeClient(new WebChromeClient());
+    // Selector de archivos para los <input type="file"> de la app (PNG, JSON,
+    // .probon y copias de seguridad): sin esto el WebView no abre el elegido.
+    webView.setWebChromeClient(new WebChromeClient() {
+      @Override
+      public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+        if (fileChooserCallback != null) fileChooserCallback.onReceiveValue(null);
+        fileChooserCallback = callback;
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        try {
+          startActivityForResult(Intent.createChooser(intent, "Elige un archivo"), FILE_CHOOSER_REQUEST);
+        } catch (Exception err) {
+          fileChooserCallback = null;
+          callback.onReceiveValue(null);
+          return false;
+        }
+        return true;
+      }
+    });
     webView.setWebViewClient(new WebViewClient() {
       @Override
       public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -101,6 +123,21 @@ public class MainActivity extends Activity {
     String mime = mimeFor(path);
     if (mime.startsWith("text/") || mime.equals("application/json") || mime.equals("application/manifest+json")) return "utf-8";
     return null;
+  }
+
+  @Override
+  protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+    if (requestCode == FILE_CHOOSER_REQUEST && fileChooserCallback != null) {
+      Uri[] result = null;
+      if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+        result = new Uri[] { data.getData() };
+      }
+      ValueCallback<Uri[]> callback = fileChooserCallback;
+      fileChooserCallback = null;
+      callback.onReceiveValue(result);
+      return;
+    }
+    super.onActivityResult(requestCode, resultCode, data);
   }
 
   @Override
