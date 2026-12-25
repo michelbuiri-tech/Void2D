@@ -1,9 +1,9 @@
 {
   "version": "0.1.0",
-  "versionCode": 21,
+  "versionCode": 22,
   "certificate": "debug",
   "certificateSubject": "CN=Android Debug, O=Android, C=US",
-  "certificateSha256": "dbf58c6eeae1a30e86b286792627be23cf92db3771fd4133986cc2e5841fd25d",
+  "certificateSha256": "6dfe731c6153d67b72909675ce88c4957a09821215f56d3b442dafcac3197719",
   "apk": "probon-android.apk",
-  "builtAt": "2026-12-25T15:04:59.963Z"
+  "builtAt": "2026-12-25T15:32:58.798Z"
 }
