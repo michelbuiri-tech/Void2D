@@ -1,5 +1,5 @@
 import { generateChunkTiles } from './worldgen.js';
-import { CHUNK_SIZE, TILE_COUNT, baseTileAt, isSolidTile } from './worldgen.js';
+import { CHUNK_SIZE, TILE_COUNT, baseTileAt, isSolidTile, Tile } from './worldgen.js';
 import { defaultAutotileRules, normalizeAutotileRules } from './autotile.js';
 import { defaultWangRules, normalizeWangRules } from './wang.js';
 
@@ -14,8 +14,58 @@ export class World {
     this.wangRules = defaultWangRules();
     // overrides por chunk: Map(key -> Map(index -> tile))
     this.overrides = new Map();
+    // Capas pintables por casilla: decorado, techo y colisión (1 sólido, 0 libre).
+    this.layers = { decor: new Map(), roof: new Map(), collision: new Map() };
     this.lastChunkMs = 0;
     this.maxChunkMs = 0;
+  }
+
+  layerKey(tx, ty) { return `${Math.trunc(Number(tx) || 0)},${Math.trunc(Number(ty) || 0)}`; }
+
+  _layerMap(layer) {
+    if (!this.layers) this.layers = { decor: new Map(), roof: new Map(), collision: new Map() };
+    if (!this.layers[layer]) this.layers[layer] = new Map();
+    return this.layers[layer];
+  }
+
+  setLayerTile(layer, tx, ty, value) {
+    if (!['decor', 'roof', 'collision'].includes(layer)) return false;
+    const map = this._layerMap(layer);
+    const key = this.layerKey(tx, ty);
+    if (value === null || value === undefined || value === '') {
+      map.delete(key);
+      return true;
+    }
+    const n = Math.trunc(Number(value));
+    if (!Number.isFinite(n) || n < 0 || n > 255) return false;
+    map.set(key, n);
+    return true;
+  }
+
+  getLayerTile(layer, tx, ty) {
+    const map = this.layers && this.layers[layer];
+    if (!map) return -1;
+    const value = map.get(this.layerKey(tx, ty));
+    return value === undefined ? -1 : value;
+  }
+
+  clearLayer(layer) {
+    if (!['decor', 'roof', 'collision'].includes(layer)) return 0;
+    const map = this._layerMap(layer);
+    const count = map.size;
+    map.clear();
+    return count;
+  }
+
+  layerEntries(layer) {
+    const map = this.layers && this.layers[layer];
+    if (!map) return [];
+    const out = [];
+    for (const [key, value] of map) {
+      const [tx, ty] = key.split(',').map(Number);
+      out.push([tx, ty, value]);
+    }
+    return out;
   }
 
   key(cx, cy) {
@@ -77,9 +127,12 @@ export class World {
   }
 
   tileForPhysics(tx, ty) {
-    const t = this.getTile(tx, ty);
-    if (t >= 0) return t;
-    return baseTileAt(this.seed, tx, ty);
+    const loaded = this.getTile(tx, ty);
+    const base = loaded >= 0 ? loaded : baseTileAt(this.seed, tx, ty);
+    const collision = this.layers?.collision?.get(this.layerKey(tx, ty));
+    if (collision === 1) return Tile.Wall;
+    if (collision === 0) return isSolidTile(base) ? Tile.Path : base;
+    return base;
   }
 
   isSolidAt(tx, ty) {
@@ -155,6 +208,11 @@ export class World {
       chunks,
       autotile: JSON.parse(JSON.stringify(this.autotileRules)),
       wang: JSON.parse(JSON.stringify(this.wangRules)),
+      layers: {
+        decor: this.layerEntries('decor'),
+        roof: this.layerEntries('roof'),
+        collision: this.layerEntries('collision'),
+      },
     };
   }
 
@@ -163,6 +221,15 @@ export class World {
     if (typeof data.seed === 'number') this.seed = data.seed | 0;
     if (data.autotile) this.autotileRules = normalizeAutotileRules(data.autotile);
     if (data.wang) this.wangRules = normalizeWangRules(data.wang);
+    if (data.layers && typeof data.layers === 'object') {
+      this.layers = { decor: new Map(), roof: new Map(), collision: new Map() };
+      for (const layer of ['decor', 'roof', 'collision']) {
+        for (const entry of Array.isArray(data.layers[layer]) ? data.layers[layer] : []) {
+          if (!Array.isArray(entry) || entry.length < 3) continue;
+          this.setLayerTile(layer, entry[0], entry[1], entry[2]);
+        }
+      }
+    }
     if (!Array.isArray(data.chunks)) return;
     for (const item of data.chunks) {
       if (!Array.isArray(item) || item.length < 3) continue;

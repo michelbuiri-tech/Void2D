@@ -7,6 +7,7 @@ import { createData } from './data.js';
 import { PROJECT_KEY } from '../studio/project-store.js';
 import { PROJECT_MODE_BLANK } from '../studio/project-mode.js';
 import { AnimStateMachine, normalizeAnimMachine } from '../core/anim-state-machine.js';
+import { normalizeParticlePresets, particlePresetBurstOptions } from '../core/particle-presets.js';
 import {
   SCENE_BACKGROUND_DEFAULT, SCENE_CAMERA_ZOOM_MIN, SCENE_CAMERA_ZOOM_MAX,
   SCENE_OBJECT_LIMIT, SCENE_BACKGROUND_LAYERS_LIMIT,
@@ -207,6 +208,7 @@ export class BlankGame {
     this.animationMachines = new Map();
     this._spriteMachines = new Map();
     this.animParameters = {};
+    this.particlePresets = normalizeParticlePresets(null);
     this.onSceneChange = null;
     this.testReturnSceneId = '';
     this.testSandbox = null;
@@ -2797,6 +2799,7 @@ export class BlankGame {
       dialogues: this.getDialogues(),
       dialogueLocale: this.dialogueLocale,
       dialogue: this.getDialogueSaveState(),
+      particlePresets: this.getParticlePresets(),
     };
     const sb = this.testSandbox;
     if (sb && sb.positions && typeof sb.positions.entries === 'function') {
@@ -2839,7 +2842,27 @@ export class BlankGame {
     }
     if (saved.dialogueLocale) this.dialogueLocale = normalizeDialogueLocale(saved.dialogueLocale);
     if (saved.dialogue && typeof saved.dialogue === 'object') this._savedDialogueState = saved.dialogue;
+    if (Array.isArray(saved.particlePresets)) this.particlePresets = normalizeParticlePresets(saved.particlePresets);
     this.hadSave = true;
+    return true;
+  }
+
+  // Preajustes de partículas del proyecto (editor visual).
+  setParticlePresets(raw) {
+    this.particlePresets = normalizeParticlePresets(raw);
+    return this.getParticlePresets();
+  }
+
+  getParticlePresets() {
+    return this.particlePresets.map((preset) => ({ ...preset }));
+  }
+
+  emitParticlePreset(ref, x = 0, y = 0, overrides = {}) {
+    const key = cleanText(ref, 60).toLowerCase();
+    const preset = this.particlePresets.find((p) => p.id.toLowerCase() === key || String(p.name).toLowerCase() === key);
+    const particles = this.engine?.particles;
+    if (!preset || !particles || typeof particles.burst !== 'function') return false;
+    particles.burst(finite(x, 0), finite(y, 0), particlePresetBurstOptions(preset, overrides));
     return true;
   }
 

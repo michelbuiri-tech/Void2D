@@ -184,6 +184,13 @@ import {
 } from '../core/headless.js';
 import { Optimizer, detectMobileProfile, MOBILE_PROFILES } from '../core/optimizer.js';
 import { ProbonAI } from '../studio/probon-ai.js';
+import { ParticleSystem } from '../render/particles.js';
+import {
+  normalizeParticlePresets, particlePresetBurstOptions, parseHexColorRgba,
+} from '../core/particle-presets.js';
+import {
+  LAN_MAGIC, lanAddresses, lanUrls, createLanBeacon, parseLanBeacon,
+} from '../net/lan.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -11352,6 +11359,109 @@ export function runTests(engine = null, game = null) {
     res = bridge.execute('creador', [{ command: 'delete_object', args: { object: 'NPC' } }]);
     if (!res[0].ok) return `delete_object falló: ${res[0].message}`;
     if (activeScene().objects.some((o) => o.id === npc.id)) return 'delete_object no borró el objeto';
+    return true;
+  });
+
+  test('capas del mapa: decorado, techo y colisión pintable con guardado', () => {
+    const world = new World(1337);
+    if (!world.setLayerTile('decor', 2, 3, 13) || world.getLayerTile('decor', 2, 3) !== 13) return 'la capa de decorado no guarda tiles';
+    if (!world.setLayerTile('roof', 2, 3, 10) || world.getLayerTile('roof', 2, 3) !== 10) return 'la capa de techo no guarda tiles';
+    if (world.getLayerTile('roof', 9, 9) !== -1) return 'una casilla sin capa debe devolver -1';
+    const openTile = { x: 4, y: 4 };
+    world.ensureChunk(0, 0);
+    if (world.isSolidAt(openTile.x, openTile.y)) return 'la casilla de prueba debería ser libre';
+    const solidTile = { x: 5, y: 4 };
+    world.setTile(solidTile.x, solidTile.y, Tile.Wall);
+    if (!world.isSolidAt(solidTile.x, solidTile.y)) return 'no se pudo crear un tile sólido de prueba';
+    world.setLayerTile('collision', openTile.x, openTile.y, 1);
+    if (!world.isSolidAt(openTile.x, openTile.y)) return 'bloquear con la capa de colisión no hace sólida la casilla';
+    world.setLayerTile('collision', solidTile.x, solidTile.y, 0);
+    if (world.isSolidAt(solidTile.x, solidTile.y)) return 'desbloquear con la capa de colisión no abre la casilla';
+    const saved = JSON.parse(JSON.stringify(world.serialize()));
+    if (!saved.layers || saved.layers.decor.length !== 1 || saved.layers.collision.length !== 2) return 'serializar perdió las capas';
+    const re = new World(1337);
+    re.load(saved);
+    re.ensureChunk(0, 0);
+    if (re.getLayerTile('decor', 2, 3) !== 13 || re.getLayerTile('roof', 2, 3) !== 10) return 'cargar perdió decorado o techo';
+    if (!re.isSolidAt(openTile.x, openTile.y) || re.isSolidAt(solidTile.x, solidTile.y)) return 'cargar perdió la colisión pintable';
+    if (!re.clearLayer('decor') || re.getLayerTile('decor', 2, 3) !== -1) return 'clearLayer no limpia la capa';
+    const game = { world: new World(1337), _hudDirty: false };
+    const ed = Object.assign(Object.create(Editor.prototype), {
+      game, audio: null, onMapEdit() {}, onToast() {}, onMapRulesEdit() {},
+    });
+    ed.mapTool = { tool: 'paint', tile: 13, brush: 1, building: 'workbench', layer: 'collision', collisionSolid: 1 };
+    ed._applyMapAt(6, 6);
+    if (!game.world.isSolidAt(6, 6)) return 'el editor no pintó la colisión';
+    ed.mapTool = { ...ed.mapTool, layer: 'roof', tile: 12 };
+    ed._applyMapAt(7, 7);
+    if (game.world.getLayerTile('roof', 7, 7) !== 12) return 'el editor no pintó el techo';
+    ed.mapTool = { ...ed.mapTool, tool: 'delete', layer: 'roof' };
+    ed._applyMapAt(7, 7);
+    if (game.world.getLayerTile('roof', 7, 7) !== -1) return 'el editor no borró la casilla de la capa';
+    if (typeof Renderer.prototype.drawRoofTiles !== 'function' || typeof Renderer.prototype.drawLayerTiles !== 'function') {
+      return 'el render no dibuja las capas de techo/decorado';
+    }
+    return true;
+  });
+
+  test('preajustes de partículas: normalización, editor visual y partículas al mundo', () => {
+    const presets = normalizeParticlePresets([
+      { id: 'fuego', name: 'Fuego', count: 50, speed: 3.5, life: 1.2, gravity: -1, size: 10, spread: 90, color: '#FF5500', frame: 'fx_fire', glow: 2 },
+      { id: 'fuego', name: 'Otro', count: 9999, speed: -4, color: 'malo', frame: 'no_existe' },
+      null,
+    ]);
+    if (presets.length !== 2) return 'la normalización no conservó los preajustes válidos';
+    if (presets[0].id !== 'fuego' || presets[0].color !== '#ff5500' || presets[0].frame !== 'fx_fire') return 'el preajuste válido cambió';
+    if (presets[1].id !== 'fuego_2' || presets[1].count !== 240 || presets[1].speed !== 0.1 || presets[1].color !== '#ffd27d' || presets[1].frame !== 'fx_spark') {
+      return 'los límites de los preajustes no se aplican';
+    }
+    const opts = particlePresetBurstOptions(presets[0]);
+    if (opts.spread !== 90 || opts.frame !== 'fx_fire' || !Array.isArray(opts.color) || Math.abs(opts.color[0] - 1) > 0.001) {
+      return 'las opciones de estallido no salen del preajuste';
+    }
+    if (parseHexColorRgba('#00ff00')[1] !== 1) return 'parseHexColorRgba incorrecto';
+    const ps = new ParticleSystem(0x1234);
+    ps.burst(0, 0, { count: 30, speed: 2, life: 1, spread: 90 });
+    if (ps.count !== 30) return 'burst no creó las partículas';
+    if (ps.particles.some((p) => p.vy > 1e-6)) return 'la dispersión de 90° no limita las partículas hacia arriba';
+    const game = new BlankGame({ saveKey: 'probon.test.particles' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    const fake = blankExportFakeEngine();
+    const bursts = [];
+    fake.engine.particles = { burst: (x, y, options) => bursts.push({ x, y, options }) };
+    fake.engine.atlas.frames.hero = { id: 94, w: 16, h: 16 };
+    game.setup(fake.engine);
+    game.addSceneSprite('hero', { x: 1, y: 1 });
+    const savedPresets = game.setParticlePresets(presets);
+    if (savedPresets.length !== 2 || game.getParticlePresets()[0].name !== 'Fuego') return 'BlankGame no guarda los preajustes';
+    if (!game.emitParticlePreset('Fuego', 3, 4) || !bursts.length || bursts[0].x !== 3 || bursts[0].options.frame !== 'fx_fire') {
+      return 'emitParticlePreset no lanzó el preajuste en su posición';
+    }
+    const exported = normalizeExportedGameData({ name: 'Particulas', particlePresets: savedPresets });
+    if (!exported.particlePresets || exported.particlePresets.length !== 2) return 'la exportación perdió los preajustes de partículas';
+    return true;
+  });
+
+  test('LAN y lobby: aviso UDP, direcciones locales y lectura del anuncio', () => {
+    const beacon = createLanBeacon(8080, { name: 'Void2D', protocol: 4, ts: 123, addresses: ['192.168.1.20'] });
+    if (beacon.magic !== LAN_MAGIC || beacon.port !== 8080 || beacon.protocol !== 4 || !beacon.addresses.includes('192.168.1.20')) {
+      return 'createLanBeacon incorrecto';
+    }
+    const parsed = parseLanBeacon(JSON.stringify(beacon));
+    if (!parsed || parsed.port !== 8080 || parsed.ws !== '/ws' || parsed.name !== 'Void2D') return 'parseLanBeacon no leyó el aviso';
+    if (parseLanBeacon('{"magic":"otra-cosa","port":1}') !== null) return 'parseLanBeacon aceptó un paquete ajeno';
+    if (parseLanBeacon('no json') !== null) return 'parseLanBeacon aceptó basura';
+    const probe = createLanBeacon(9, { probe: true });
+    if (!parseLanBeacon(probe) || !parseLanBeacon(probe).probe) return 'la sonda LAN no se conserva';
+    const interfaces = {
+      lo: [{ family: 'IPv4', address: '127.0.0.1', internal: true }],
+      eth0: [{ family: 'IPv4', address: '192.168.1.30', internal: false }, { family: 'IPv6', address: 'fe80::1', internal: false }],
+      wifi: [{ family: 'IPv4', address: '10.0.0.5', internal: false }],
+    };
+    const addrs = lanAddresses(interfaces);
+    if (addrs.length !== 2 || !addrs.includes('192.168.1.30') || !addrs.includes('10.0.0.5')) return 'lanAddresses no filtra direcciones internas o IPv6';
+    const urls = lanUrls(8080, interfaces);
+    if (!urls.includes('http://192.168.1.30:8080')) return 'lanUrls no construye las URL del servidor';
     return true;
   });
 

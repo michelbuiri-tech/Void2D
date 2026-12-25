@@ -925,6 +925,36 @@ export class Renderer {
         this.visibleTileCount++;
       }
     }
+    // Capa de decorado pintada en el editor (encima del fondo, bajo los sprites).
+    if (world.layers) this.drawLayerTiles(world, 'decor', time);
+  }
+
+  // Dibuja una capa de tiles pintada por casilla (decorado o techo).
+  drawLayerTiles(world, layer = 'decor', time = 0) {
+    if (!world || typeof world.getLayerTile !== 'function') return;
+    const cam = this.camera;
+    const pxPerTile = TILE_PX * cam.zoom;
+    const halfW = this.cssWidth / 2 / pxPerTile + 2;
+    const halfH = this.cssHeight / 2 / pxPerTile + 2;
+    const minTx = Math.floor(cam.x - halfW);
+    const maxTx = Math.ceil(cam.x + halfW);
+    const minTy = Math.floor(cam.y - halfH);
+    const maxTy = Math.ceil(cam.y + halfH);
+    const zoom = cam.zoom;
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const tile = world.getLayerTile(layer, tx, ty);
+        if (tile < 0) continue;
+        const frameName = this.atlas.frameForTile(tile, tx, ty, time);
+        const frame = this.atlas.frame(frameName);
+        this._quad(frame, tx, ty, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, frame.h * zoom, 0);
+        this.visibleTileCount++;
+      }
+    }
+  }
+
+  drawRoofTiles(world, time = 0) {
+    this.drawLayerTiles(world, 'roof', time);
   }
 
   drawECSSprites(ecs, dt = 0, alpha = 1, prev = null) {

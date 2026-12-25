@@ -32,12 +32,22 @@ try {
   }
   console.log(`\n${report.length - failed.length - skipped.length}/${report.length} correctas en Chromium · ${skipped.length} omitidas · ${failed.length} fallos.`);
   if (skipped.length) console.log(`Aviso: ${skipped.length} prueba(s) se omitieron también en el navegador.`);
+  // Comprueba también el lobby público del servidor que arranca el workflow.
+  let lobbyOk = false;
+  try {
+    const res = await page.request.get(new URL('/api/lobby', baseUrl).href);
+    const data = await res.json();
+    lobbyOk = res.ok() && data && data.ok === true && Array.isArray(data.rooms);
+    console.log(lobbyOk ? 'OK · /api/lobby del servidor' : 'FALLO · /api/lobby del servidor');
+  } catch (err) {
+    console.log(`FALLO · /api/lobby del servidor: ${err.message || err}`);
+  }
   if (pageErrors.length) {
     console.log(`\nErrores de la página (${pageErrors.length}):`);
     for (const err of pageErrors.slice(0, 20)) console.log(err);
   }
   await browser.close();
-  if (!report.length || failed.length) process.exit(1);
+  if (!report.length || failed.length || !lobbyOk) process.exit(1);
 } catch (err) {
   console.error(`No se pudieron ejecutar las pruebas del navegador: ${err && err.stack ? err.stack : err}`);
   try { await browser.close(); } catch (e) { /* ignorar */ }

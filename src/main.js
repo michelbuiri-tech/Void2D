@@ -1707,6 +1707,54 @@ function renderRoomList() {
   }
 }
 
+// Consulta el lobby público del servidor y las direcciones de la LAN.
+async function scanLanLobby() {
+  const status = $('netLanStatus');
+  const box = $('netLobbyRooms');
+  if (status) status.textContent = 'Buscando…';
+  try {
+    const res = await fetch('/api/lobby', { cache: 'no-store' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const rooms = Array.isArray(data.rooms) ? data.rooms : [];
+    const urls = Array.isArray(data.lan?.urls) ? data.lan.urls : [];
+    if (status) status.textContent = `Servidor ${data.name || 'Void2D'} · ${rooms.length} sala(s)${urls.length ? ` · LAN: ${urls.join(' · ')}` : ''}`;
+    if (!box) return;
+    box.innerHTML = '';
+    if (!rooms.length) {
+      box.textContent = 'No hay salas abiertas en este servidor.';
+      return;
+    }
+    for (const room of rooms) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'net-room-row';
+      row.dataset.focusable = '';
+      const name = document.createElement('span');
+      name.className = 'net-room-name';
+      name.textContent = room.name;
+      const meta = document.createElement('span');
+      meta.className = 'net-room-meta';
+      const names = Array.isArray(room.playerNames) && room.playerNames.length ? ` · ${room.playerNames.join(', ')}` : '';
+      meta.textContent = `${room.players}/${room.maxPlayers}${room.locked ? ' · con contraseña' : ''}${room.owner ? ` · creador ${room.owner}` : ''}${names}`;
+      row.append(name, meta);
+      row.addEventListener('click', () => {
+        if (net && Array.isArray(net.rooms) && net.rooms.some((r) => r.id === room.id)) {
+          netSelectedRoom = room.id;
+          renderRoomList();
+        }
+        const nameInput = $('netRoomName');
+        if (nameInput && !nameInput.value) nameInput.value = room.name;
+        audio.ui('click');
+      });
+      box.appendChild(row);
+    }
+  } catch (err) {
+    if (status) status.textContent = `No se pudo consultar la LAN: ${err?.message || err}`;
+    if (box) box.textContent = 'Sin respuesta del lobby.';
+  }
+}
+
 // Texto de cuándo se guardó en disco el mundo de la sala (hora local).
 function roomSavedText(ts) {
   if (!(Number(ts) > 0)) return 'Sin guardado todavía.';
@@ -2001,6 +2049,12 @@ function buildMultiplayer() {
       <div class="tool-row">
         <button type="button" class="btn accent small" id="netConnect" data-focusable>Conectar</button>
       </div>
+      <div class="net-section-title">LAN y lobby</div>
+      <div class="tool-row">
+        <button type="button" class="btn ghost small" id="netLanScan" data-focusable>Buscar salas en LAN</button>
+        <span id="netLanStatus" class="muted">Sin buscar.</span>
+      </div>
+      <div id="netLobbyRooms" class="log-list">Pulsa «Buscar salas en LAN» para ver la lista pública y las direcciones locales del servidor.</div>
       <div class="net-section-title">Crear sala</div>
       <div class="field-row"><label>Sala</label><input type="text" id="netRoomName" placeholder="Nombre de la sala" maxlength="24" autocomplete="off"></div>
       <div class="field-row"><label>Máximo</label><input type="number" id="netRoomMax" min="1" max="16" step="1" value="4"></div>
@@ -2059,6 +2113,8 @@ function buildMultiplayer() {
   $('netClose')?.addEventListener('click', () => net.disconnect());
   $('netCancelReconnect')?.addEventListener('click', () => { net.cancelReconnect(); audio.ui('click'); });
   $('netRooms')?.addEventListener('click', () => { net.requestRooms(); audio.ui('click'); });
+  $('netLanScan')?.addEventListener('click', () => { scanLanLobby(); audio.ui('click'); });
+  scanLanLobby();
   $('netCreateRoom')?.addEventListener('click', () => {
     net.name = $('netName')?.value.trim() || 'Explorador';
     if (!net.connected) { toast('Conéctate al servidor primero.'); return; }

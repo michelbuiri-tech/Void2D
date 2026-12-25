@@ -9,6 +9,7 @@ import { QuestManager } from '../core/quests.js';
 import { Rng, windAt, hash2 } from '../core/rng.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
 import { LiquidSystem, LIQUID_STATES } from '../core/liquids.js';
+import { normalizeParticlePresets, particlePresetBurstOptions } from '../core/particle-presets.js';
 import { PROJECT_KEY, PROJECT_FORMAT } from '../studio/project-store.js';
 import { normalizeRoomWorld } from '../net/room-world.js';
 import {
@@ -114,6 +115,7 @@ export class SampleGame {
     this.mapPhysics = new MapPhysicsRuntime({ game: this, onEvent: (ev) => this._onMapEvent(ev) });
     this.liquidSystem = new LiquidSystem(options.liquids || null);
     this.liquidStates = new Map();
+    this.particlePresets = normalizeParticlePresets(options.particlePresets || null);
     this.sensorCounts = new Map();
     this.engine = null;
     this.world = null;
@@ -376,6 +378,7 @@ export class SampleGame {
         this.world.seed = save.seed | 0;
       }
       this.world.load(save.world);
+      if (Array.isArray(save.particlePresets)) this.particlePresets = normalizeParticlePresets(save.particlePresets);
       if (Array.isArray(save.removedResources)) {
         for (const k of save.removedResources) this.removedResources.add(String(k));
       }
@@ -854,6 +857,24 @@ export class SampleGame {
   useProjectKeys(keys = {}) {
     if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey), this.saveManager?.storage || null);
     if (keys.projectKey) this.projectKey = String(keys.projectKey);
+    return true;
+  }
+
+  setParticlePresets(raw) {
+    this.particlePresets = normalizeParticlePresets(raw);
+    return this.getParticlePresets();
+  }
+
+  getParticlePresets() {
+    return this.particlePresets.map((preset) => ({ ...preset }));
+  }
+
+  emitParticlePreset(ref, x = 0, y = 0, overrides = {}) {
+    const key = String(ref ?? '').trim().toLowerCase();
+    const preset = this.particlePresets.find((p) => p.id.toLowerCase() === key || String(p.name).toLowerCase() === key);
+    const particles = this.engine?.particles;
+    if (!preset || !particles || typeof particles.burst !== 'function') return false;
+    particles.burst(Number(x) || 0, Number(y) || 0, particlePresetBurstOptions(preset, overrides));
     return true;
   }
 
@@ -2202,6 +2223,7 @@ export class SampleGame {
       quests: this.questManager.serialize(),
       kills: { ...this.kills },
       telemetry: { ...this.telemetry.counters, playSeconds: this.telemetry.playSeconds },
+      particlePresets: this.getParticlePresets(),
     };
   }
 
@@ -2653,6 +2675,7 @@ export class SampleGame {
     engine.renderer.beginFrame({ camera: cam, environment: env, ecs: this.ecs, time: engine.simTime });
     engine.renderer.drawTiles(this.world, engine.simTime);
     engine.renderer.drawECSSprites(this.ecs, dt, mix, prev);
+    engine.renderer.drawRoofTiles?.(this.world, engine.simTime);
     engine.renderer.drawParticles(engine.particles);
     engine.renderer.endFrame();
     this.hudTimer -= dt;

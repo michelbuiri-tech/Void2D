@@ -5,6 +5,8 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
+import dgram from 'node:dgram';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { baseTileAt, isSolidTile, spawnTile } from './src/core/worldgen.js';
@@ -17,6 +19,9 @@ import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sy
 import { normalizeRoomWorld, roomWorldKey, ROOM_AUTOSAVE_MS } from './src/net/room-world.js';
 import { cleanPlayerName, isPlayerBanned, nextOwnerId, makeRoster, removePlayerBan } from './src/net/room-roster.js';
 import { normalizeLoadTestRequest, loadTestResultLine } from './src/net/load-test.js';
+import {
+  LAN_DEFAULT_PORT, LAN_BEACON_INTERVAL_MS, lanAddresses, lanUrls, createLanBeacon, parseLanBeacon,
+} from './src/net/lan.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8080;
@@ -367,13 +372,87 @@ function createRoomState(name, maxPlayers, password) {
   return room;
 }
 
+function roomSummary(r) {
+  return {
+    id: r.id, name: r.name, players: r.clients.size, maxPlayers: r.maxPlayers,
+    locked: !!r.passwordHash,
+  };
+}
+
 function roomListPayload() {
   return [...rooms.values()]
     .sort((a, b) => a.id - b.id)
-    .map((r) => ({
-      id: r.id, name: r.name, players: r.clients.size, maxPlayers: r.maxPlayers,
-      locked: !!r.passwordHash,
-    }));
+    .map(roomSummary);
+}
+
+// Lobby público del servidor: salas con creador y nombres de jugadores para
+// poder elegir partida desde la LAN antes de conectar.
+function roomLobbyPayload() {
+  return [...rooms.values()]
+    .sort((a, b) => a.id - b.id)
+    .map((r) => {
+      const summary = roomSummary(r);
+      const playerNames = [];
+      let owner = '';
+      for (const c of r.clients) {
+        if (!c.player) continue;
+        playerNames.push(c.player.name);
+        if (c.player.id === r.ownerId) owner = c.player.name;
+      }
+      return { ...summary, owner, playerNames, restored: !!r.restored };
+    });
+}
+
+function lobbyPayload() {
+  const interfaces = os.networkInterfaces();
+  return {
+    ok: true,
+    name: 'Void2D',
+    protocol: PROTOCOL,
+    port: PORT,
+    rooms: roomLobbyPayload(),
+    lan: {
+      addresses: lanAddresses(interfaces),
+      urls: lanUrls(PORT, interfaces),
+      discoveryPort: Number(process.env.LAN_PORT) || LAN_DEFAULT_PORT,
+    },
+  };
+}
+
+// Anuncio UDP en la red local: responde a sondas y difunde el servidor cada
+// pocos segundos para que otros equipos lo encuentren sin escribir su IP.
+let lanSocket = null;
+function startLanDiscovery() {
+  if (process.env.LAN_DISCOVERY === '0') return;
+  try {
+    const discoveryPort = Number(process.env.LAN_PORT) || LAN_DEFAULT_PORT;
+    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    socket.on('error', () => { try { socket.close(); } catch (err) { /* ya cerrado */ } });
+    socket.on('message', (buffer, rinfo) => {
+      const probe = parseLanBeacon(buffer.toString('utf8'));
+      if (!probe || probe.probe !== true) return;
+      const reply = Buffer.from(JSON.stringify(createLanBeacon(PORT, {
+        name: 'Void2D', protocol: PROTOCOL, ts: Date.now(), addresses: lanAddresses(os.networkInterfaces()),
+      })));
+      try { socket.send(reply, rinfo.port, rinfo.address); } catch (err) { /* sonda sin respuesta */ }
+    });
+    socket.bind(discoveryPort, () => {
+      try { socket.setBroadcast(true); } catch (err) { /* sin broadcast */ }
+      const announce = () => {
+        if (socket.closed) return;
+        const payload = Buffer.from(JSON.stringify(createLanBeacon(PORT, {
+          name: 'Void2D', protocol: PROTOCOL, ts: Date.now(), addresses: lanAddresses(os.networkInterfaces()),
+        })));
+        try { socket.send(payload, discoveryPort, '255.255.255.255', () => {}); } catch (err) { /* red sin broadcast */ }
+      };
+      const timer = setInterval(announce, LAN_BEACON_INTERVAL_MS);
+      if (timer.unref) timer.unref();
+      announce();
+    });
+    lanSocket = socket;
+  } catch (err) {
+    lanSocket = null;
+  }
 }
 
 function broadcastRoomList() {
@@ -1457,6 +1536,10 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
+  if (pathname === '/api/lobby' || pathname === '/api/lan') {
+    sendApi(res, 200, lobbyPayload());
+    return;
+  }
   if (pathname === '/ws') { res.writeHead(426, { 'Content-Type': 'text/plain' }); res.end('WebSocket upgrade required'); return; }
   if (pathname === '/downloads/probon-android.apk') {
     serveApkDownload(req, res);
@@ -1593,6 +1676,7 @@ setInterval(() => {
 }, ROOM_AUTOSAVE_MS);
 
 loadRoomSaves();
+startLanDiscovery();
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[probon] servidor autoritativo en http://0.0.0.0:${PORT} (ws /ws, salas, seed ${SEED}; guardados en ${ROOM_SAVE_DIR})`);
 });

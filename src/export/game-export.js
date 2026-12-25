@@ -657,6 +657,7 @@ function collectBlankExport(project, options = {}) {
   }
   if (dialogueLibrary.dialogues.length) data.dialogues = dialogueLibrary;
   if (project.dialogueLocale) data.dialogueLocale = project.dialogueLocale;
+  if (Array.isArray(project.particlePresets) && project.particlePresets.length) data.particlePresets = project.particlePresets;
   if (project.animationMachines && typeof project.animationMachines === 'object' && Object.keys(project.animationMachines).length) {
     data.animationMachines = project.animationMachines;
   }

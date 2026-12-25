@@ -133,6 +133,7 @@ export function normalizeExportedGameData(raw) {
     coop,
     dialogues,
     dialogueLocale: cleanText(src.dialogueLocale, 12),
+    particlePresets: Array.isArray(src.particlePresets) ? JSON.parse(JSON.stringify(src.particlePresets)) : null,
     animationMachines: src.animationMachines && typeof src.animationMachines === 'object' && !Array.isArray(src.animationMachines)
       ? JSON.parse(JSON.stringify(src.animationMachines)) : null,
     images,
@@ -174,6 +175,9 @@ export function applyExportedProject(game, data, engine = null) {
   if (typeof game.setDialogues === 'function') game.setDialogues(data.dialogues);
   if (data.dialogueLocale && typeof game.setDialogueLocale === 'function') {
     try { game.setDialogueLocale(data.dialogueLocale); } catch (err) { /* idioma opcional */ }
+  }
+  if (data.particlePresets && typeof game.setParticlePresets === 'function') {
+    try { game.setParticlePresets(data.particlePresets); } catch (err) { /* partículas opcionales */ }
   }
   if (data.animationMachines && typeof game.setAnimationMachines === 'function') {
     try { game.setAnimationMachines(data.animationMachines); } catch (err) { /* animación opcional */ }

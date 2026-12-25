@@ -2030,6 +2030,7 @@ export class Studio {
       blankScene: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getScene === 'function' ? this.game.getScene() : null)),
       dialogues: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getDialogues === 'function' ? this.game.getDialogues() : null)),
       dialogueLocale: this.isBlankProject() && typeof this.game?.getDialogueLocale === 'function' ? this.game.getDialogueLocale() : '',
+      particlePresets: this._cloneJson(() => (typeof this.game?.getParticlePresets === 'function' ? this.game.getParticlePresets() : null)),
       animationMachines: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getAnimationMachines === 'function' ? this.game.getAnimationMachines() : null)),
       ui: this.editor ? {
         layout: this.editor.uiLayoutText,
@@ -2200,6 +2201,10 @@ export class Studio {
     if (this.isBlankProject() && typeof this.game?.setDialogueLocale === 'function' && snapshot.dialogueLocale !== undefined) {
       try { this.game.setDialogueLocale(snapshot.dialogueLocale || ''); }
       catch (err) { /* idioma opcional */ }
+    }
+    if (snapshot.particlePresets && typeof this.game?.setParticlePresets === 'function') {
+      try { this.game.setParticlePresets(snapshot.particlePresets); }
+      catch (err) { /* partículas opcionales */ }
     }
     if (snapshot.animationMachines && this.isBlankProject() && typeof this.game?.setAnimationMachines === 'function') {
       try { this.game.setAnimationMachines(snapshot.animationMachines); }
@@ -4524,6 +4529,7 @@ export class Studio {
       coop: typeof this.game?.isCoopEnabled === 'function' ? this.game.isCoopEnabled() : false,
       resources: resourcesJson,
       rig: this.editor?.rigLab?.toProjectJSON?.() || null,
+      particlePresets: typeof this.game?.getParticlePresets === 'function' ? this.game.getParticlePresets() : null,
       learnGame: this.learnGame || '',
       extensions,
     };
@@ -5416,6 +5422,10 @@ export class Studio {
       }
       if (project.mapPhysics && this.editor?.applyMapPhysicsState) {
         this.editor.applyMapPhysicsState(project.mapPhysics);
+      }
+      if (project.particlePresets && typeof this.game?.setParticlePresets === 'function') {
+        try { this.game.setParticlePresets(project.particlePresets); }
+        catch (err) { this.log(`No se pudieron aplicar los preajustes de partículas: ${err.message}`, 'err'); }
       }
       if (project.graph) {
         this.graph.setState(project.graph);

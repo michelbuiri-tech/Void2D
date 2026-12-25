@@ -9,6 +9,10 @@ import { defaultWangRules, wangFrameName } from '../core/wang.js';
 import { BUILDING_ORDER, WEATHER_NAMES } from '../game/data.js';
 import { FP } from '../core/fixed.js';
 import { ParticleSystem } from '../render/particles.js';
+import {
+  defaultParticlePreset, normalizeParticlePresets, particlePresetBurstOptions,
+  PARTICLE_PRESET_FRAMES, parseHexColorRgba,
+} from '../core/particle-presets.js';
 import { RigLab } from './rig-lab.js';
 import { PhysicsLab } from './physics-lab.js';
 import { MapPhysics } from './map-physics.js';
@@ -223,6 +227,7 @@ export class Editor {
     this.lastPainted = '';
     this.mapTool = {
       tool: 'paint', tile: Tile.Grass, brush: 1, building: 'workbench',
+      layer: 'base', collisionSolid: 1,
     };
     this.autotileGroup = 'path';
     this.uiLayoutText = UI_LAYOUT_DEFAULT;
@@ -386,6 +391,14 @@ export class Editor {
 
   _applyMapAt(tx, ty) {
     const t = this.mapTool;
+    const layer = ['base', 'decor', 'roof', 'collision'].includes(t.layer) ? t.layer : 'base';
+    if (t.tool === 'delete' && layer !== 'base' && this.game.world.setLayerTile) {
+      const ok = this.game.world.setLayerTile(layer, tx, ty, null);
+      this.onToast(ok ? `Casilla borrada de la capa ${layer === 'decor' ? 'decorado' : layer === 'roof' ? 'techo' : 'colisión'}.` : 'No se pudo borrar la casilla de la capa.');
+      this.game._hudDirty = true;
+      this.onMapEdit?.({ tool: t.tool, layer, tx, ty });
+      return;
+    }
     if (t.tool === 'paint' || t.tool === 'autotile') {
       let paintTile = t.tile;
       if (t.tool === 'autotile') {
@@ -397,7 +410,13 @@ export class Editor {
       for (let dy = -r; dy <= r; dy++) {
         for (let dx = -r; dx <= r; dx++) {
           if (dx * dx + dy * dy > r * r + r) continue;
-          this.game.world.setTile(tx + dx, ty + dy, paintTile);
+          if (layer === 'collision') {
+            if (this.game.world.setLayerTile) this.game.world.setLayerTile('collision', tx + dx, ty + dy, t.collisionSolid ? 1 : 0);
+          } else if (layer === 'decor' || layer === 'roof') {
+            if (this.game.world.setLayerTile) this.game.world.setLayerTile(layer, tx + dx, ty + dy, paintTile);
+          } else {
+            this.game.world.setTile(tx + dx, ty + dy, paintTile);
+          }
         }
       }
       this.game._hudDirty = true;
@@ -573,6 +592,21 @@ export class Editor {
         <div class="field-row"><label>Tile</label><select id="mapTile">${TILE_DEFS.map((t) => `<option value="${t.id}"${t.id === this.mapTool.tile ? ' selected' : ''}>${t.name}${t.solid ? ' · sólido' : ''}</option>`).join('')}</select></div>
         <div class="field-row"><label>Pincel</label><select id="mapBrush"><option value="1">1 × 1</option><option value="3">3 × 3</option><option value="5">5 × 5</option></select></div>
         <div class="field-row"><label>Objeto</label><select id="mapBuilding">${BUILDING_ORDER.map((id) => `<option value="${id}">${this.game.data.buildings[id]?.name || id}</option>`).join('')}</select></div>
+        <h3>Capas del mapa</h3>
+        <div class="field-row"><label>Capa</label><select id="mapLayer">
+          <option value="base">Fondo (tiles base)</option>
+          <option value="decor">Decorado (sobre el fondo)</option>
+          <option value="roof">Techo (sobre personajes)</option>
+          <option value="collision">Colisión pintable</option>
+        </select></div>
+        <div class="field-row" id="mapCollisionRow" hidden><label>Colisión</label><select id="mapCollisionSolid">
+          <option value="1">Bloquear (sólido)</option>
+          <option value="0">Desbloquear (libre)</option>
+        </select></div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="mapLayerClear" data-focusable>Limpiar capa actual</button>
+          <span class="muted" id="mapLayerStatus">Capa: fondo</span>
+        </div>
         <div class="tool-row"><span class="muted">Clic o arrastra sobre el mundo. Rejilla y snapping de 1 tile. El cursor se muestra en verde si la colocación es válida.</span></div>
       </div>
       <div class="editor-section" id="autotileSection">
@@ -659,6 +693,38 @@ export class Editor {
     if (tile) tile.addEventListener('change', () => { this.mapTool.tile = Number(tile.value); });
     if (brush) brush.addEventListener('change', () => { this.mapTool.brush = Number(brush.value); });
     if (building) building.addEventListener('change', () => { this.mapTool.building = building.value; });
+    const layerSel = this.bodyEl.querySelector('#mapLayer');
+    const layerCollisionRow = this.bodyEl.querySelector('#mapCollisionRow');
+    const layerCollisionSel = this.bodyEl.querySelector('#mapCollisionSolid');
+    const layerStatus = this.bodyEl.querySelector('#mapLayerStatus');
+    const refreshLayerUi = () => {
+      const layer = ['base', 'decor', 'roof', 'collision'].includes(this.mapTool.layer) ? this.mapTool.layer : 'base';
+      this.mapTool.layer = layer;
+      if (layerSel) layerSel.value = layer;
+      if (layerCollisionRow) layerCollisionRow.hidden = layer !== 'collision';
+      if (layerCollisionSel) layerCollisionSel.value = this.mapTool.collisionSolid ? '1' : '0';
+      const counts = {
+        decor: this.game.world.getLayerTile ? this.game.world.layerEntries?.('decor').length || 0 : 0,
+        roof: this.game.world.layerEntries?.('roof').length || 0,
+        collision: this.game.world.layerEntries?.('collision').length || 0,
+      };
+      if (layerStatus) {
+        const labels = { base: 'fondo', decor: 'decorado', roof: 'techo', collision: 'colisión' };
+        layerStatus.textContent = `Capa: ${labels[layer]}${layer !== 'base' ? ` · ${counts[layer] || 0} casilla(s)` : ''}`;
+      }
+    };
+    layerSel?.addEventListener('change', () => { this.mapTool.layer = layerSel.value; refreshLayerUi(); });
+    layerCollisionSel?.addEventListener('change', () => { this.mapTool.collisionSolid = layerCollisionSel.value === '0' ? 0 : 1; });
+    this.bodyEl.querySelector('#mapLayerClear')?.addEventListener('click', () => {
+      const layer = this.mapTool.layer;
+      if (layer === 'base') { this.onToast('Elige decorado, techo o colisión para limpiar esa capa.'); return; }
+      const count = this.game.world.clearLayer?.(layer) || 0;
+      this.game._hudDirty = true;
+      refreshLayerUi();
+      this.onToast(`Capa ${layer === 'decor' ? 'decorado' : layer === 'roof' ? 'techo' : 'colisión'} limpia (${count} casillas).`);
+      this.onMapRulesEdit?.('Capas del mapa', 'layers');
+    });
+    refreshLayerUi();
     const cam = this.bodyEl.querySelector('#mapCamera');
     if (cam) cam.addEventListener('click', () => {
       const p = this.game._entityTile(this.game.playerId);
@@ -1834,23 +1900,65 @@ export class Editor {
   }
 
   // ---------- Partículas ----------
+  _particlePresets() {
+    if (typeof this.game?.getParticlePresets === 'function') {
+      const list = normalizeParticlePresets(this.game.getParticlePresets());
+      if (!this.particlePresetId || !list.some((p) => p.id === this.particlePresetId)) this.particlePresetId = list[0].id;
+      return list;
+    }
+    if (!Array.isArray(this._particlePresetsDraft) || !this._particlePresetsDraft.length) {
+      this._particlePresetsDraft = [defaultParticlePreset(0)];
+    }
+    if (!this.particlePresetId || !this._particlePresetsDraft.some((p) => p.id === this.particlePresetId)) {
+      this.particlePresetId = this._particlePresetsDraft[0].id;
+    }
+    return this._particlePresetsDraft;
+  }
+
+  _storeParticlePresets(list) {
+    const clean = normalizeParticlePresets(list);
+    this._particlePresetsDraft = clean;
+    if (typeof this.game?.setParticlePresets === 'function') {
+      try { this.game.setParticlePresets(clean); } catch (err) { /* preajustes locales */ }
+    }
+    if (this.game) this.game._hudDirty = true;
+    this.onMapRulesEdit?.('Preajustes de partículas', 'particlePresets');
+    return clean;
+  }
+
   _buildParticlesTab() {
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const presets = this._particlePresets();
+    const current = presets.find((p) => p.id === this.particlePresetId) || presets[0];
     this.bodyEl.innerHTML = `
       <div class="editor-section">
-        <h3>Editor de partículas</h3>
+        <h3>Editor visual de partículas</h3>
+        <div class="field-row"><label>Preajuste</label><select id="pPreset">${presets.map((p) => `<option value="${esc(p.id)}"${p.id === current.id ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+        <div class="field-row"><label>Nombre</label><input type="text" id="pPresetName" maxlength="40" value="${esc(current.name)}"></div>
         <div class="editor-grid">
-          <div class="field-row"><label>Cantidad</label><input type="number" id="pCount" min="1" max="200" value="28"></div>
-          <div class="field-row"><label>Velocidad</label><input type="number" id="pSpeed" min="0.1" max="12" step="0.1" value="4.2"></div>
-          <div class="field-row"><label>Vida</label><input type="number" id="pLife" min="0.1" max="6" step="0.1" value="0.9"></div>
-          <div class="field-row"><label>Gravedad</label><input type="number" id="pGravity" min="-8" max="12" step="0.1" value="2.2"></div>
-          <div class="field-row"><label>Tamaño</label><input type="number" id="pSize" min="2" max="30" step="1" value="8"></div>
-          <div class="field-row"><label>Color</label><input type="color" id="pColor" value="#ffd27d"></div>
+          <div class="field-row"><label>Cantidad</label><input type="number" id="pCount" min="1" max="240" value="${current.count}"></div>
+          <div class="field-row"><label>Velocidad</label><input type="number" id="pSpeed" min="0.1" max="16" step="0.1" value="${current.speed}"></div>
+          <div class="field-row"><label>Vida</label><input type="number" id="pLife" min="0.05" max="8" step="0.05" value="${current.life}"></div>
+          <div class="field-row"><label>Gravedad</label><input type="number" id="pGravity" min="-12" max="16" step="0.1" value="${current.gravity}"></div>
+          <div class="field-row"><label>Tamaño</label><input type="number" id="pSize" min="1" max="48" step="1" value="${current.size}"></div>
+          <div class="field-row"><label>Dispersión°</label><input type="number" id="pSpread" min="0" max="360" step="5" value="${current.spread}"></div>
+          <div class="field-row"><label>Frecuencia s</label><input type="number" id="pFreq" min="0.02" max="5" step="0.02" value="${current.frequency}"></div>
+          <div class="field-row"><label>Brillo</label><input type="number" id="pGlow" min="0" max="4" step="0.1" value="${current.glow}"></div>
+          <div class="field-row"><label>Color</label><input type="color" id="pColor" value="${esc(current.color)}"></div>
+          <div class="field-row"><label>Frame</label><select id="pFrame">${PARTICLE_PRESET_FRAMES.map((f) => `<option value="${f}"${f === current.frame ? ' selected' : ''}>${f}</option>`).join('')}</select></div>
         </div>
         <div class="tool-row">
           <button type="button" class="btn accent small" id="pLaunch" data-focusable>Lanzar estallido</button>
           <button type="button" class="btn ghost small" id="pToWorld" data-focusable>Aplicar al mundo</button>
           <button type="button" class="btn ghost small" id="pClear" data-focusable>Limpiar</button>
         </div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="pPresetNew" data-focusable>Nuevo</button>
+          <button type="button" class="btn ghost small" id="pPresetDup" data-focusable>Duplicar</button>
+          <button type="button" class="btn accent small" id="pPresetSave" data-focusable>Guardar en proyecto</button>
+          <button type="button" class="btn ghost small" id="pPresetDel" data-focusable>Eliminar</button>
+        </div>
+        <p class="muted">La vista previa emite sin parar según la frecuencia. Guarda el preajuste en el proyecto para lanzarlo en el juego con <b>emitParticlePreset()</b>.</p>
       </div>
       <canvas class="particle-stage" id="particleStage" width="360" height="160"></canvas>
     `;
@@ -1858,33 +1966,99 @@ export class Editor {
     const ctx = canvas ? canvas.getContext('2d') : null;
     const system = new ParticleSystem(0x77aa11);
     system.maxParticles = 380;
-    this.particlePreview = { system, canvas, ctx, active: true };
-    const params = () => ({
-      count: Math.max(1, Math.min(200, Number(this.bodyEl.querySelector('#pCount')?.value) || 28)),
-      speed: Math.max(0.1, Number(this.bodyEl.querySelector('#pSpeed')?.value) || 4.2),
-      life: Math.max(0.1, Number(this.bodyEl.querySelector('#pLife')?.value) || 0.9),
-      gravity: Number(this.bodyEl.querySelector('#pGravity')?.value) || 0,
-      size: Math.max(2, Number(this.bodyEl.querySelector('#pSize')?.value) || 8),
-      color: parseHexColor(this.bodyEl.querySelector('#pColor')?.value),
-    });
+    const $ = (id) => this.bodyEl.querySelector(id);
+    const params = () => {
+      const p = normalizeParticlePresets([{
+        id: this.particlePresetId,
+        name: $('pPresetName')?.value || 'Partículas',
+        count: $('pCount')?.value, speed: $('pSpeed')?.value, life: $('pLife')?.value,
+        gravity: $('pGravity')?.value, size: $('pSize')?.value, spread: $('pSpread')?.value,
+        frequency: $('pFreq')?.value, glow: $('pGlow')?.value,
+        color: $('pColor')?.value, frame: $('pFrame')?.value,
+      }])[0];
+      p.rgba = parseHexColorRgba(p.color);
+      return p;
+    };
+    this.particlePreview = { system, canvas, ctx, active: true, getParams: params, acc: 0 };
     const launch = () => {
       const p = params();
       system.clear();
-      system.burst(0, 0, { count: p.count, speed: p.speed, life: p.life, size: p.size, gravity: p.gravity, drag: 2.4, color: p.color, frame: 'fx_spark', glow: 1.5 });
+      system.burst(0, 0, particlePresetBurstOptions(p));
       this.renderParticlePreview();
     };
-    this.bodyEl.querySelector('#pLaunch')?.addEventListener('click', launch);
-    this.bodyEl.querySelector('#pClear')?.addEventListener('click', () => { system.clear(); this.renderParticlePreview(); });
-    this.bodyEl.querySelector('#pToWorld')?.addEventListener('click', () => {
+    $('#pLaunch')?.addEventListener('click', launch);
+    $('#pClear')?.addEventListener('click', () => { system.clear(); this.renderParticlePreview(); });
+    $('#pToWorld')?.addEventListener('click', () => {
       const p = params();
       const cam = this.engine.camera;
-      this.engine.particles.burst(cam.x, cam.y, {
-        count: p.count, speed: p.speed, life: p.life, size: p.size,
-        gravity: p.gravity, drag: 2.4, color: p.color, frame: 'fx_spark', glow: 1.5, collisions: true,
-      });
-      this.onToast('Estallido lanzado en el mundo.');
+      this.engine.particles.burst(cam.x, cam.y, particlePresetBurstOptions(p));
+      this.onToast(`Preajuste «${p.name}» lanzado en el mundo.`);
+    });
+    $('#pPreset')?.addEventListener('change', (e) => {
+      this.particlePresetId = e.target.value;
+      this._buildParticlesTab();
+    });
+    $('#pPresetSave')?.addEventListener('click', () => {
+      const p = params();
+      const list = this._particlePresets().map((item) => (item.id === this.particlePresetId ? { ...item, ...p } : item));
+      if (!list.some((item) => item.id === this.particlePresetId)) list.push(p);
+      const clean = this._storeParticlePresets(list);
+      const saved = clean.find((item) => item.id === p.id) || p;
+      this.particlePresetId = saved.id;
+      this.onToast(`Preajuste «${saved.name}» guardado en el proyecto.`);
+      this._buildParticlesTab();
+    });
+    $('#pPresetNew')?.addEventListener('click', () => {
+      const list = this._particlePresets();
+      const preset = defaultParticlePreset(list.length, `particula_${Date.now().toString(36)}`);
+      preset.name = `Partículas ${list.length + 1}`;
+      this.particlePresetId = preset.id;
+      this._storeParticlePresets([...list, preset]);
+      this.onToast(`Preajuste «${preset.name}» creado.`);
+      this._buildParticlesTab();
+    });
+    $('#pPresetDup')?.addEventListener('click', () => {
+      const list = this._particlePresets();
+      const src = list.find((item) => item.id === this.particlePresetId) || params();
+      const copy = { ...src, id: `particula_${Date.now().toString(36)}`, name: `${src.name} copia`.slice(0, 40) };
+      this.particlePresetId = copy.id;
+      this._storeParticlePresets([...list, copy]);
+      this.onToast(`Preajuste duplicado como «${copy.name}».`);
+      this._buildParticlesTab();
+    });
+    $('#pPresetDel')?.addEventListener('click', () => {
+      const list = this._particlePresets();
+      if (list.length <= 1) { this.onToast('Debe quedar al menos un preajuste.'); return; }
+      const next = list.filter((item) => item.id !== this.particlePresetId);
+      this.particlePresetId = next[0].id;
+      this._storeParticlePresets(next);
+      this.onToast('Preajuste eliminado del proyecto.');
+      this._buildParticlesTab();
     });
     launch();
+  }
+
+  // Emisión continua de la vista previa según la frecuencia del preajuste.
+  _emitParticleStream(dt) {
+    const pp = this.particlePreview;
+    if (!pp || typeof pp.getParams !== 'function') return;
+    const p = pp.getParams();
+    const every = Math.max(0.02, Number(p.frequency) || 0.12);
+    pp.acc = Math.max(0, (Number(pp.acc) || 0) + Math.max(0, Math.min(0.25, dt)));
+    let guard = 0;
+    while (pp.acc >= every && guard < 12) {
+      pp.acc -= every;
+      guard++;
+      const spreadRad = Math.min(360, Math.max(0, p.spread)) * Math.PI / 180;
+      const angle = -Math.PI / 2 + (pp.system.rng.next() - 0.5) * spreadRad;
+      const speed = p.speed * (0.35 + pp.system.rng.next() * 0.65);
+      pp.system.emit({
+        x: (pp.system.rng.next() - 0.5) * 0.12, y: 0,
+        vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed,
+        life: p.life, size: p.size, gravity: p.gravity, drag: 2.4,
+        color: p.rgba || parseHexColorRgba(p.color), frame: p.frame, glow: p.glow,
+      });
+    }
   }
 
   renderParticlePreview() {
@@ -4633,6 +4807,7 @@ export class Editor {
     else if (this.tab === 'fisica') this.physicsLab.update(dt);
     else if (this.tab === 'particulas' && this.particlePreview) {
       this.particlePreview.system.update(dt, null);
+      this._emitParticleStream(dt);
       this.renderParticlePreview();
     } else if (this.tab === 'perfil') {
       this.profileTimer -= dt;

@@ -62,8 +62,11 @@ export class ParticleSystem {
     const n = options.count ?? 12;
     const color = options.color || [1, 1, 1, 1];
     const speed = options.speed ?? 2.2;
+    const spread = Number(options.spread);
     for (let i = 0; i < n; i++) {
-      const a = this.rng.next() * Math.PI * 2;
+      const a = Number.isFinite(spread) && spread > 0
+        ? -Math.PI / 2 + (this.rng.next() - 0.5) * (Math.min(360, spread) * Math.PI / 180)
+        : this.rng.next() * Math.PI * 2;
       const sp = speed * (0.35 + this.rng.next() * 0.8);
       this.emit({
         x,
