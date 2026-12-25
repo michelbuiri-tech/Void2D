@@ -37,6 +37,9 @@ export function resolveAudioChannel(name) {
 const TILE_ALIASES = {
   'aguas profundas': Tile.DeepWater, 'agua profunda': Tile.DeepWater, deepwater: Tile.DeepWater, 'deep water': Tile.DeepWater,
   agua: Tile.Water, water: Tile.Water,
+  lodo: Tile.Mud, mud: Tile.Mud,
+  lava: Tile.Lava,
+  'ciénaga': Tile.Swamp, cienaga: Tile.Swamp, swamp: Tile.Swamp, pantano: Tile.Swamp,
   arena: Tile.Sand, sand: Tile.Sand,
   pradera: Tile.Grass, grass: Tile.Grass, hierba: Tile.Grass,
   bosque: Tile.Forest, forest: Tile.Forest,

@@ -8,6 +8,7 @@ import { SaveManager } from '../core/save.js';
 import { QuestManager } from '../core/quests.js';
 import { Rng, windAt, hash2 } from '../core/rng.js';
 import { MapPhysicsRuntime } from '../core/map-runtime.js';
+import { LiquidSystem, LIQUID_STATES } from '../core/liquids.js';
 import { PROJECT_KEY, PROJECT_FORMAT } from '../studio/project-store.js';
 import { normalizeRoomWorld } from '../net/room-world.js';
 import {
@@ -111,6 +112,8 @@ export class SampleGame {
     this.shake = 0;
     this.cameraZoom = 1.55;
     this.mapPhysics = new MapPhysicsRuntime({ game: this, onEvent: (ev) => this._onMapEvent(ev) });
+    this.liquidSystem = new LiquidSystem(options.liquids || null);
+    this.liquidStates = new Map();
     this.sensorCounts = new Map();
     this.engine = null;
     this.world = null;
@@ -516,6 +519,9 @@ export class SampleGame {
     this.updateQuests();
 
     // Sistemas en orden de simulación. El motor los ejecuta a 60 Hz fijos.
+    // El primero guarda las posiciones previas para interpolar el dibujo.
+    engine.addSystem('interpolación', () => this._snapshotTransforms());
+    engine.addSystem('líquidos', (e, dt) => this._systemLiquids(e, dt));
     engine.addSystem('física del mapa', (e, dt) => this._systemMapPhysics(e, dt));
     engine.addSystem('jugador', (e, dt) => this._systemPlayer(e, dt));
     engine.addSystem('colonos', (e, dt) => this._systemColonists(e, dt));
@@ -846,7 +852,7 @@ export class SampleGame {
   // Al crear el primer proyecto desde el Studio cambian las claves del proyecto
   // y de la partida sin recargar: el siguiente guardado ya usa las nuevas.
   useProjectKeys(keys = {}) {
-    if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey));
+    if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey), this.saveManager?.storage || null);
     if (keys.projectKey) this.projectKey = String(keys.projectKey);
     return true;
   }
@@ -874,8 +880,9 @@ export class SampleGame {
   // ---------- física del mapa en runtime ----------
   _projectMapPhysics() {
     try {
-      if (typeof localStorage === 'undefined') return null;
-      const raw = localStorage.getItem(this.projectKey || PROJECT_KEY);
+      const storage = this.saveManager?.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+      if (!storage) return null;
+      const raw = storage.getItem(this.projectKey || PROJECT_KEY);
       if (!raw) return null;
       const data = JSON.parse(raw);
       if (!data || data.format !== PROJECT_FORMAT) return null;
@@ -1011,6 +1018,56 @@ export class SampleGame {
   }
 
   // ---------- acciones del jugador ----------
+  // Líquidos por datos: evalúa cada entidad sobre su tile en el paso fijo de
+  // 60 Hz, guarda el estado (seco/mojado/nadando/sumergido) y aplica daño.
+  _systemLiquids(engine, dt) {
+    const ecs = this.ecs;
+    if (!ecs || !this.liquidSystem) return;
+    const t = ecs.component('transform');
+    const hp = ecs.component('health');
+    const ids = ecs.query(['transform']);
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const x = t.x[id] / FP, y = t.y[id] / FP;
+      const tile = this.world.tileForPhysics(Math.floor(x), Math.floor(y));
+      const prev = this.liquidStates.get(id) || null;
+      const next = this.liquidSystem.step(prev, tile, dt);
+      if (next.damage > 0 && hp && hp.hp[id] > 0) {
+        next.damageAcc = (Number(next.damageAcc) || 0) + next.damage * dt;
+        if (next.damageAcc >= 1) {
+          const amount = Math.floor(next.damageAcc);
+          next.damageAcc -= amount;
+          hp.hp[id] = Math.max(0, hp.hp[id] - amount);
+        }
+      }
+      this.liquidStates.set(id, next);
+    }
+    if (this.liquidStates.size > ids.length) {
+      for (const id of [...this.liquidStates.keys()]) if (!ecs.alive[id]) this.liquidStates.delete(id);
+    }
+  }
+
+  setLiquids(table) {
+    if (!this.liquidSystem) this.liquidSystem = new LiquidSystem(null);
+    return this.liquidSystem.setTable(table);
+  }
+
+  getLiquids() {
+    return this.liquidSystem ? this.liquidSystem.toJSON() : [];
+  }
+
+  getLiquidState(id = this.playerId) {
+    const state = this.liquidStates.get(id);
+    if (state) return { ...state };
+    return { state: LIQUID_STATES.DRY, liquidId: '', inLiquid: false, submerged: false, wetTimer: 0, drag: 1, swimSpeed: 1, damage: 0, damageAcc: 0, color: '' };
+  }
+
+  getLiquidStates() {
+    const out = {};
+    for (const [id, state] of this.liquidStates) out[id] = { ...state };
+    return out;
+  }
+
   _systemPlayer(engine, dt) {
     const ecs = this.ecs;
     const id = this.playerId;
@@ -1063,6 +1120,8 @@ export class SampleGame {
     let moving = false;
     if (mv.x !== 0 || mv.y !== 0) {
       let speed = 2.35;
+      const liquid = this.liquidStates.get(id);
+      if (liquid) speed *= this.liquidSystem.speedMultiplier(liquid);
       const w = this.weather.kind;
       if (w === 'storm') speed *= 0.82;
       else if (w === 'rain') speed *= 0.92;
@@ -1071,7 +1130,10 @@ export class SampleGame {
       if (this.playerHunger <= 0) speed *= 0.86;
       const speedFix = Math.max(1, Math.round(speed * FP * dt));
       const v = speedForDirection(mv.x, mv.y, speedFix);
-      const pos = this._moveEntity(id, v.vx, v.vy, radius);
+      // El jugador puede entrar en tiles de líquido: nada y se ralentiza según la tabla.
+      const pos = this._moveEntity(id, v.vx, v.vy, radius, {
+        passable: (tile) => this.liquidSystem.isLiquidTile(tile),
+      });
       if (v.x !== 0 || v.y !== 0) moving = true;
       if (Math.abs(pos.x) > 0 || Math.abs(pos.y) > 0) {
         if (Math.abs(mv.x) > Math.abs(mv.y)) actor.dir[id] = mv.x < 0 ? 1 : 2;
@@ -1972,14 +2034,14 @@ export class SampleGame {
   }
 
   // ---------- movimiento y colisiones con entidades ----------
-  _moveEntity(id, vx, vy, radius) {
+  _moveEntity(id, vx, vy, radius, options = {}) {
     const ecs = this.ecs;
     const t = ecs.component('transform');
     if (!ecs.alive[id]) return { x: 0, y: 0, stuck: true };
     const ox = t.x[id], oy = t.y[id];
     let x = ox + vx, y = oy + vy;
     for (let iter = 0; iter < 2; iter++) {
-      const tileRes = collideCircleWorld(this.world, x, y, radius);
+      const tileRes = collideCircleWorld(this.world, x, y, radius, options);
       x = tileRes.x; y = tileRes.y;
       const entRes = this._collideSolidEntities(id, x, y, radius);
       x = entRes.x; y = entRes.y;
@@ -2475,13 +2537,43 @@ export class SampleGame {
     cam.zoom = Number.isFinite(zoom) ? zoom : this.cameraZoom;
   }
 
+  // Guarda las posiciones de todos los transform al principio de cada paso fijo:
+  // el render interpola entre esta foto y el estado actual con el alpha del motor.
+  _snapshotTransforms() {
+    const t = this.ecs?.component?.('transform');
+    if (!t || !t.x) return;
+    const size = t.x.length;
+    let prev = this._interpPrev;
+    if (!prev || prev.x.length < size) {
+      const cap = Math.max(size, t.x.length);
+      prev = this._interpPrev = {
+        x: new Float64Array(cap),
+        y: new Float64Array(cap),
+        valid: new Uint8Array(cap),
+      };
+    }
+    prev.valid.fill(0, 0, size);
+    const alive = this.ecs.alive;
+    for (let i = 0; i < size; i++) {
+      prev.x[i] = t.x[i];
+      prev.y[i] = t.y[i];
+      if (alive ? alive[i] : t.x[i] !== 0 || t.y[i] !== 0) prev.valid[i] = 1;
+    }
+  }
+
   // ---------- presentación (frame) ----------
   frame(engine, dt, alpha) {
     if (!this.ready) return;
-    void alpha;
+    const mix = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
     const cam = engine.camera;
     const t = this.ecs.component('transform');
     let pt = t.x[this.playerId] / FP, py = t.y[this.playerId] / FP;
+    // La cámara sigue al jugador en su posición interpolada, igual que el sprite.
+    const prev = this._interpPrev;
+    if (mix < 1 && prev && prev.valid?.[this.playerId]) {
+      pt = (prev.x[this.playerId] + (t.x[this.playerId] - prev.x[this.playerId]) * mix) / FP;
+      py = (prev.y[this.playerId] + (t.y[this.playerId] - prev.y[this.playerId]) * mix) / FP;
+    }
     // En modo espectador la cámara sigue al jugador observado de la sala,
     // deslizando al cambiar de objetivo y con su zoom propio.
     if (this.spectating) {
@@ -2560,7 +2652,7 @@ export class SampleGame {
     const env = this.getEnvironment();
     engine.renderer.beginFrame({ camera: cam, environment: env, ecs: this.ecs, time: engine.simTime });
     engine.renderer.drawTiles(this.world, engine.simTime);
-    engine.renderer.drawECSSprites(this.ecs, dt);
+    engine.renderer.drawECSSprites(this.ecs, dt, mix, prev);
     engine.renderer.drawParticles(engine.particles);
     engine.renderer.endFrame();
     this.hudTimer -= dt;

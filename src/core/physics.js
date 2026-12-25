@@ -39,7 +39,8 @@ function resolveCircleTile(px, py, radius, bx, by) {
 
 // Resuelve el círculo contra todos los tiles sólidos cercanos. Devuelve una
 // posición corregida; se repite unas pocas veces para esquinas.
-export function collideCircleWorld(world, x, y, radius = ACTOR_RADIUS) {
+export function collideCircleWorld(world, x, y, radius = ACTOR_RADIUS, options = {}) {
+  const passable = typeof options?.passable === 'function' ? options.passable : null;
   let px = x | 0;
   let py = y | 0;
   for (let iter = 0; iter < 3; iter++) {
@@ -52,6 +53,7 @@ export function collideCircleWorld(world, x, y, radius = ACTOR_RADIUS) {
       for (let tx = minTx; tx <= maxTx; tx++) {
         const tile = world.tileForPhysics(tx, ty);
         if (!isSolidTile(tile)) continue;
+        if (passable && passable(tile, tx, ty)) continue;
         const res = resolveCircleTile(px, py, radius, tx * FP, ty * FP);
         if (res) {
           px = res.x;

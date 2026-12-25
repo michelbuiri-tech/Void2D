@@ -16,6 +16,15 @@ export class AudioSystem {
     this.nextStepTime = 0;
     this.musicLayers = null;
     this.musicFilter = null;
+    this.musicTrack = null;
+    this.musicTrackWanted = null;
+    this.buffers = new Map();
+    this.pendingSources = new Map();
+    this.decodeCache = new Map();
+    this.decodePromises = new Map();
+    this.voices = new Map();
+    this.voiceLimit = Math.max(1, Math.round(Number(options.voiceLimit) || 8));
+    this.libraryMap = new Map();
     this.mood = { dayness: 1, danger: 0.2 };
     this.moodClock = 0;
     this._tone = this._tone.bind(this);
@@ -37,6 +46,7 @@ export class AudioSystem {
       this._buildMusic();
       this.musicTimer = setInterval(this._scheduleMusic, 40);
       if (this.musicEnabled) this._applyMusicMood();
+      this._flushPendingSounds();
     } catch (err) {
       console.warn('Void2D audio:', err);
       this.ctx = null;
@@ -58,10 +68,12 @@ export class AudioSystem {
     this.compressor.connect(ctx.destination);
 
     this.buses.music = ctx.createGain();
+    this.buses.musicTrack = ctx.createGain();
     this.buses.sfx = ctx.createGain();
     this.buses.ui = ctx.createGain();
     this.buses.ambient = ctx.createGain();
     this.buses.music.gain.value = this.volumes.music;
+    this.buses.musicTrack.gain.value = this.musicEnabled ? this.volumes.music : 0;
     this.buses.sfx.gain.value = this.volumes.sfx;
     this.buses.ui.gain.value = this.volumes.ui;
     this.buses.ambient.gain.value = this.volumes.ambient;
@@ -72,6 +84,7 @@ export class AudioSystem {
     this.musicFilter.Q.value = 0.4;
     this.buses.music.connect(this.musicFilter);
     this.musicFilter.connect(this.master);
+    this.buses.musicTrack.connect(this.master);
     this.buses.sfx.connect(this.master);
     this.buses.ui.connect(this.master);
     this.buses.ambient.connect(this.master);
@@ -177,8 +190,24 @@ export class AudioSystem {
   play(name, pan = 0, gain = 1) {
     if (!this.sfxEnabled) return;
     if (!this.ready) this.unlock();
-    if (!this.ready) return;
+    if (!this.ready && !this.buffers.has(name) && !this.pendingSources.has(name)) return;
     const g = Math.max(0, Math.min(1.4, gain));
+    // Sonidos cargados de archivo: sustituyen al sonido sintetizado del mismo nombre.
+    if (this.buffers.has(name)) {
+      if (this._playBuffer(name, pan, gain)) return true;
+      return false;
+    }
+    if (this.pendingSources.has(name)) {
+      const src = this.pendingSources.get(name);
+      this.pendingSources.delete(name);
+      this.loadSound(name, src).then((buf) => { if (buf && this.sfxEnabled) this._playBuffer(name, pan, gain); });
+      return true;
+    }
+    if (this.decodePromises.has(name)) {
+      this.decodePromises.get(name).then((buf) => { if (buf && this.sfxEnabled) this._playBuffer(name, pan, gain); });
+      return true;
+    }
+    if (!this.ready) return;
     switch (name) {
       case 'chop':
         this._noise(0.075, 0.08 * g, 'bandpass', 700, pan, null, 0, 1.2);
@@ -272,15 +301,272 @@ export class AudioSystem {
   }
 
   // Audio 3D posicional dentro de un mundo 2D: paneo estéreo y atenuación.
-  playAt(name, x, y, listenerX, listenerY) {
+  playAt(name, x, y, listenerX, listenerY, options = {}) {
     if (!this.sfxEnabled) return;
     const dx = x - listenerX;
     const dy = y - listenerY;
     const dist = Math.hypot(dx, dy);
-    if (dist > 24) return;
-    const pan = Math.max(-0.9, Math.min(0.9, dx / 9));
-    const gain = 1 / (1 + dist * 0.12);
+    const maxDist = Number(options.maxDist) > 0 ? Number(options.maxDist) : 24;
+    if (dist > maxDist) return;
+    const refDist = Number(options.refDist) > 0 ? Number(options.refDist) : 9;
+    const falloff = Number.isFinite(Number(options.falloff)) ? Math.max(0, Number(options.falloff)) : 0.12;
+    const pan = Math.max(-0.9, Math.min(0.9, dx / refDist));
+    const gain = (Number(options.gain) > 0 ? Number(options.gain) : 1) / (1 + dist * falloff);
     this.play(name, pan, gain);
+  }
+
+  // --- Sonidos y música de archivo -------------------------------------------
+  // Carga un sonido desde un dataURL, ArrayBuffer, Blob o URL. Si el audio aún
+  // no está desbloqueado, la fuente queda en cola y se decodifica al desbloquear.
+  loadSound(name, src, aliases = []) {
+    const key = String(name ?? '').trim();
+    if (!key || src === null || src === undefined || src === '') return Promise.resolve(null);
+    const extra = Array.isArray(aliases) ? aliases.map((a) => String(a ?? '').trim()).filter((a) => a && a !== key) : [];
+    if (!this.ready) {
+      this.pendingSources.set(key, src);
+      for (const alias of extra) this.pendingSources.set(alias, src);
+      return Promise.resolve(null);
+    }
+    const promise = this._decodeSource(src).then((buffer) => {
+      if (!buffer) return null;
+      this.buffers.set(key, buffer);
+      for (const alias of extra) this.buffers.set(alias, buffer);
+      if (this.musicTrackWanted && this.musicTrackWanted.name === key) {
+        const wanted = this.musicTrackWanted;
+        this.playMusicTrack(wanted.name, wanted.options);
+      }
+      return buffer;
+    }).catch(() => null);
+    this.decodePromises.set(key, promise);
+    return promise.then((buf) => {
+      if (this.decodePromises.get(key) === promise) this.decodePromises.delete(key);
+      return buf;
+    });
+  }
+
+  unloadSound(name) {
+    const key = String(name ?? '');
+    this.buffers.delete(key);
+    this.pendingSources.delete(key);
+  }
+
+  // Sustituye la biblioteca de sonidos cargados: decodifica los nuevos y quita
+  // los que ya no están. Acepta los recursos de sonido del proyecto.
+  setSoundLibrary(items) {
+    const next = new Map();
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || typeof item !== 'object' || item.type !== 'sound') continue;
+      const url = typeof item.dataUrl === 'string' ? item.dataUrl : '';
+      if (!url) continue;
+      if (item.id) next.set(String(item.id), url);
+      if (item.name) next.set(String(item.name), url);
+    }
+    let loaded = 0;
+    for (const [key, url] of next) {
+      if (this.libraryMap.get(key) === url) continue;
+      loaded++;
+      this.loadSound(key, url);
+    }
+    for (const key of [...this.libraryMap.keys()]) {
+      if (!next.has(key)) this.unloadSound(key);
+    }
+    this.libraryMap = next;
+    return loaded;
+  }
+
+  hasSound(name) { return this.buffers.has(String(name ?? '')); }
+
+  _flushPendingSounds() {
+    if (!this.ready || !this.pendingSources.size) return;
+    const pending = [...this.pendingSources.entries()];
+    this.pendingSources.clear();
+    for (const [name, src] of pending) this.loadSound(name, src);
+  }
+
+  async _decodeSource(src) {
+    if (!this.ctx) return null;
+    if (src && typeof src === 'object' && typeof src.getChannelData === 'function' && Number.isFinite(Number(src.duration))) {
+      return src; // ya es un AudioBuffer
+    }
+    if (typeof src === 'string') {
+      const url = src.trim();
+      if (!url) return null;
+      if (this.decodeCache.has(url)) return this.decodeCache.get(url);
+      const promise = (async () => {
+        const bytes = await this._sourceToArrayBuffer(url);
+        return this._decodeArrayBuffer(bytes);
+      })().catch(() => null);
+      this.decodeCache.set(url, promise);
+      return promise;
+    }
+    let data = src;
+    if (typeof Blob !== 'undefined' && src instanceof Blob) {
+      try { data = await src.arrayBuffer(); } catch (err) { return null; }
+    }
+    return this._decodeArrayBuffer(data);
+  }
+
+  async _sourceToArrayBuffer(url) {
+    const match = /^data:([^,]*?),(.*)$/s.exec(url);
+    if (match) {
+      const meta = match[1] || '';
+      const body = match[2] || '';
+      if (/;base64/i.test(meta)) {
+        const binary = atob(body);
+        const out = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+        return out.buffer;
+      }
+      return new TextEncoder().encode(decodeURIComponent(body)).buffer;
+    }
+    if (typeof fetch === 'function') {
+      const res = await fetch(url);
+      if (res && res.ok) return res.arrayBuffer();
+    }
+    return null;
+  }
+
+  _decodeArrayBuffer(bytes) {
+    return new Promise((resolve) => {
+      if (!this.ctx || typeof this.ctx.decodeAudioData !== 'function') { resolve(null); return; }
+      if (!bytes) { resolve(null); return; }
+      let buf = null;
+      if (bytes instanceof ArrayBuffer) buf = bytes.slice(0);
+      else if (bytes.buffer instanceof ArrayBuffer) buf = bytes.buffer.slice(bytes.byteOffset || 0, (bytes.byteOffset || 0) + bytes.byteLength);
+      if (!buf || !buf.byteLength) { resolve(null); return; }
+      let settled = false;
+      const ok = (b) => { if (!settled) { settled = true; resolve(b || null); } };
+      const fail = () => { if (!settled) { settled = true; resolve(null); } };
+      try {
+        const ret = this.ctx.decodeAudioData(buf, ok, fail);
+        if (ret && typeof ret.then === 'function') ret.then(ok, fail);
+      } catch (err) { fail(); }
+    });
+  }
+
+  // Reproduce un sonido de archivo con pool por nombre (voces simultáneas limitadas).
+  _playBuffer(name, pan = 0, gain = 1, options = {}) {
+    if (!this.ready) return false;
+    const buffer = this.buffers.get(name);
+    if (!buffer) return false;
+    const ctx = this.ctx;
+    const key = String(name);
+    let voices = this.voices.get(key);
+    if (!voices) { voices = new Set(); this.voices.set(key, voices); }
+    const limit = Math.max(1, Math.round(Number(options.maxVoices) || this.voiceLimit));
+    if (voices.size >= limit) return false;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = !!options.loop;
+    const rate = Number(options.playbackRate);
+    if (Number.isFinite(rate) && rate > 0) src.playbackRate.value = rate;
+    else if (Number(options.randomPitch) > 0) src.playbackRate.value = 1 - Math.min(0.5, Number(options.randomPitch)) * Math.random();
+    const g = ctx.createGain();
+    g.gain.value = Math.max(0, Math.min(1.6, Number(gain) || 0));
+    let node = g;
+    if (ctx.createStereoPanner) {
+      const p = ctx.createStereoPanner();
+      p.pan.value = Math.max(-1, Math.min(1, Number(pan) || 0));
+      g.connect(p);
+      node = p;
+    }
+    src.connect(g);
+    const bus = options.bus && this.buses[options.bus] ? this.buses[options.bus] : this.buses.sfx;
+    node.connect(bus);
+    const entry = { source: src, gain: g };
+    voices.add(entry);
+    const cleanup = () => { voices.delete(entry); };
+    src.onended = cleanup;
+    try {
+      const t = ctx.currentTime;
+      const when = Number(options.delay) > 0 ? t + Number(options.delay) : t;
+      if (Number(options.offset) > 0) src.start(when, Number(options.offset));
+      else src.start(when);
+      if (Number(options.duration) > 0 && !src.loop) src.stop(when + Number(options.duration));
+    } catch (err) { cleanup(); return false; }
+    return true;
+  }
+
+  // Música de archivo con crossfade: la pista anterior se desvanece y la nueva
+  // entra con rampa de volumen. La música procedural se silencia mientras dura.
+  playMusicTrack(name, options = {}) {
+    const key = String(name ?? '').trim();
+    if (!key) { this.stopMusicTrack(options.fade); return false; }
+    const fade = Math.max(0, Number(options.fade ?? 1.2) || 0);
+    const gainValue = Math.max(0, Math.min(1.5, Number(options.gain ?? 1) || 1));
+    this.musicTrackWanted = { name: key, options: { ...options, fade, gain: gainValue } };
+    if (!this.ready) { this.unlock(); if (!this.ready) return false; }
+    const buffer = this.buffers.get(key);
+    if (!buffer) return false;
+    if (this.musicTrack && this.musicTrack.name === key) {
+      this.musicTrack.gain.gain.setTargetAtTime(gainValue, this.ctx.currentTime, Math.max(0.01, fade / 3));
+      return true;
+    }
+    if (this.musicTrack) this._fadeOutMusicTrack(this.musicTrack, fade);
+    this._muteProceduralMusic(true);
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = options.loop !== false;
+    const gain = ctx.createGain();
+    const t = ctx.currentTime;
+    if (fade > 0) {
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.linearRampToValueAtTime(gainValue, t + fade);
+    } else {
+      gain.gain.value = gainValue;
+    }
+    src.connect(gain);
+    gain.connect(this.buses.musicTrack || this.buses.music);
+    const track = { name: key, source: src, gain, loop: src.loop, startedAt: t };
+    this.musicTrack = track;
+    src.onended = () => { if (this.musicTrack === track) this.musicTrack = null; };
+    try {
+      const offset = Math.max(0, Number(options.offset) || 0);
+      if (offset > 0) src.start(t, offset);
+      else src.start(t);
+    } catch (err) { this.musicTrack = null; return false; }
+    return true;
+  }
+
+  _fadeOutMusicTrack(track, fade = 1) {
+    if (!track) return;
+    const ctx = this.ctx;
+    const t = ctx.currentTime;
+    const f = Math.max(0, Number(fade) || 0);
+    try {
+      if (f > 0) {
+        if (track.gain.gain.cancelScheduledValues) track.gain.gain.cancelScheduledValues(t);
+        if (track.gain.gain.setValueAtTime) track.gain.gain.setValueAtTime(track.gain.gain.value ?? 1, t);
+        if (track.gain.gain.linearRampToValueAtTime) track.gain.gain.linearRampToValueAtTime(0.0001, t + f);
+        if (track.source.stop) track.source.stop(t + f + 0.05);
+      } else if (track.source.stop) {
+        track.source.stop(t);
+      }
+    } catch (err) { /* la pista ya había terminado */ }
+    if (this.musicTrack === track) this.musicTrack = null;
+  }
+
+  stopMusicTrack(fade = 0.6) {
+    this.musicTrackWanted = null;
+    if (this.musicTrack) this._fadeOutMusicTrack(this.musicTrack, fade);
+    if (this.ready) {
+      this.nextStepTime = this.ctx.currentTime + 0.15;
+      this._muteProceduralMusic(false);
+      if (this.musicEnabled) this._applyMusicMood();
+    }
+  }
+
+  _muteProceduralMusic(muted) {
+    if (!this.ready || !this.musicLayers) return;
+    const t = this.ctx.currentTime;
+    for (const layer of Object.values(this.musicLayers)) {
+      if (!layer?.gain) continue;
+      if (muted) {
+        if (layer.gain.cancelScheduledValues) layer.gain.cancelScheduledValues(t);
+        layer.gain.setTargetAtTime(0, t, 0.35);
+      }
+    }
   }
 
   ui(name = 'click') {
@@ -297,8 +583,14 @@ export class AudioSystem {
     if (!(kind in this.volumes)) return;
     this.volumes[kind] = Math.max(0, Math.min(1, Number(value) || 0));
     if (!this.ready) return;
+    const t = this.ctx.currentTime;
+    if (kind === 'music') {
+      this.buses.music.gain.setTargetAtTime(this.musicEnabled ? this.volumes.music : 0, t, 0.06);
+      this.buses.musicTrack?.gain.setTargetAtTime(this.musicEnabled ? this.volumes.music : 0, t, 0.06);
+      return;
+    }
     const bus = kind === 'master' ? this.master : this.buses[kind];
-    if (bus) bus.gain.setTargetAtTime(this.volumes[kind], this.ctx.currentTime, 0.06);
+    if (bus) bus.gain.setTargetAtTime(this.volumes[kind], t, 0.06);
   }
 
   setMusicEnabled(enabled) {
@@ -306,6 +598,7 @@ export class AudioSystem {
     if (!this.ready) return;
     const g = this.musicEnabled ? this.volumes.music : 0;
     this.buses.music.gain.setTargetAtTime(g, this.ctx.currentTime, 0.15);
+    this.buses.musicTrack?.gain.setTargetAtTime(g, this.ctx.currentTime, 0.15);
   }
 
   setSfxEnabled(enabled) {
@@ -338,10 +631,12 @@ export class AudioSystem {
     this.musicLayers.perc.gain.setTargetAtTime(0.025 + danger * 0.075, t, 1.2);
     this.musicFilter.frequency.setTargetAtTime(1500 + day * 2600 + danger * 500, t, 1.4);
     this.buses.music.gain.setTargetAtTime(this.musicEnabled ? this.volumes.music : 0, t, 0.1);
+    this.buses.musicTrack?.gain.setTargetAtTime(this.musicEnabled ? this.volumes.music : 0, t, 0.1);
   }
 
   _scheduleMusic() {
     if (!this.ready || !this.musicEnabled || !this.musicLayers) return;
+    if (this.musicTrack) return; // una pista de archivo sustituye a la música procedural
     if (this.ctx.state === 'suspended') return;
     const ctx = this.ctx;
     const stepDur = 60 / 84 / 2; // corcheas a 84 BPM

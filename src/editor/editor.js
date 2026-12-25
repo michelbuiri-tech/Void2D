@@ -13,6 +13,7 @@ import { RigLab } from './rig-lab.js';
 import { PhysicsLab } from './physics-lab.js';
 import { MapPhysics } from './map-physics.js';
 import { importJsonByKind, importAtlasSheet, gridAtlas, validateExternalAtlas } from './importers.js';
+import { wandDataURL, WAND_DEFAULT_TOLERANCE } from '../core/image-tools.js';
 import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
@@ -2037,7 +2038,8 @@ export class Editor {
       const updated = this.mods.get(m.id);
       if (ok) {
         try {
-          if (m.id === 'custom') localStorage.setItem('probon.mod.custom', ta.value);
+          const storage = this.getStudio?.()?.library?.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+          if (m.id === 'custom' && storage) storage.setItem('probon.mod.custom', ta.value);
         } catch (err) { /* almacenamiento no disponible */ }
       }
       if (status) status.textContent = ok ? 'Aplicado en caliente. El mod está activo.' : `Error: ${updated?.error || 'no se pudo cargar'}`;
@@ -2477,6 +2479,15 @@ export class Editor {
           <div class="sheet-cells" id="gridPreview" aria-label="Vista previa de los frames"></div>
         </div>
         <div class="field-row" id="atlasJsonRow" hidden><label for="importAtlasJsonFile">JSON frames</label><input type="file" id="importAtlasJsonFile" accept=".json,application/json"></div>
+        <div class="sheet-settings">
+          <label>Tolerancia varita<input id="wandTolerance" type="number" min="0" max="255" value="${WAND_DEFAULT_TOLERANCE}" inputmode="numeric"></label>
+          <label>Modo<select id="wandMode"><option value="contiguous">Zona conectada</option><option value="global">Todo el color</option></select></label>
+          <label>Zona<select id="wandScope"><option value="sheet">Toda la hoja</option><option value="frame">Frame elegido</option></select></label>
+        </div>
+        <div class="tool-row">
+          <button type="button" class="btn ghost small" id="wandApply" data-focusable>Varita: quitar fondo</button>
+          <span class="muted" id="wandInfo">Toma el color de la esquina del área y borra lo parecido.</span>
+        </div>
         <div class="tool-row">
           <button type="button" class="btn accent small" id="importAtlasApply" data-focusable disabled>Importar cuadrícula</button>
           <span class="muted" role="status" id="importAtlasMsg">Sin PNG seleccionado.</span>
@@ -2541,6 +2552,7 @@ export class Editor {
 
     const q = (selector) => this.bodyEl.querySelector(selector);
     const atlasMsg = q('#importAtlasMsg');
+    const wandInfo = q('#wandInfo');
     const format = q('#importAtlasKind');
     const apply = q('#importAtlasApply');
     const prefix = q('#gridPrefix');
@@ -2555,6 +2567,8 @@ export class Editor {
       const isGrid = format.value === 'grid';
       options.hidden = !isGrid;
       q('#atlasJsonRow').hidden = isGrid;
+      const scopeSel = q('#wandScope');
+      if (scopeSel) { scopeSel.disabled = !isGrid; if (!isGrid) scopeSel.value = 'sheet'; }
       apply.textContent = isGrid ? 'Importar cuadrícula' : 'Reimportar en el atlas';
       apply.disabled = isGrid;
       grid = imported = null;
@@ -2584,6 +2598,53 @@ export class Editor {
         atlasMsg.textContent = err.message;
       }
     };
+    q('#wandApply')?.addEventListener('click', async () => {
+      const pending = pngPending;
+      if (!pending || !pending.image || !pending.dataURL) {
+        if (atlasMsg) atlasMsg.textContent = 'Error: carga primero un PNG válido.';
+        this.onToast('Carga un PNG para usar la varita.');
+        return;
+      }
+      const tolerance = Math.max(0, Math.min(255, Number(q('#wandTolerance').value) || 0));
+      const contiguous = q('#wandMode').value !== 'global';
+      const wantFrame = format.value === 'grid' && q('#wandScope').value === 'frame';
+      let rect = null;
+      if (wantFrame) {
+        if (!grid) { if (wandInfo) wandInfo.textContent = 'Ajusta la cuadrícula antes de usar la varita.'; return; }
+        let frames = [];
+        try { frames = validateExternalAtlas('grid', grid, pending.image).frames; } catch (err) { frames = []; }
+        const frame = frames.find((f) => f.name === selected) || null;
+        if (!frame) { if (wandInfo) wandInfo.textContent = 'Toca un frame de la vista previa para elegirlo.'; return; }
+        rect = { x: frame.x, y: frame.y, w: frame.w, h: frame.h };
+      }
+      const button = q('#wandApply');
+      if (button) button.disabled = true;
+      if (wandInfo) wandInfo.textContent = 'Quitando el fondo…';
+      try {
+        const res = await wandDataURL(pending.dataURL, { tolerance, contiguous, rect });
+        if (pngPending !== pending) return;
+        if (!res.removed) {
+          if (wandInfo) wandInfo.textContent = 'No hay píxeles de ese color dentro de la tolerancia.';
+          return;
+        }
+        const img = new Image();
+        img.onload = () => {
+          if (pngPending !== pending) return;
+          pngPending = { ...pending, dataURL: res.dataURL, image: img };
+          refreshPreview();
+          if (wandInfo) wandInfo.textContent = `Quitados ${res.removed} píxeles de fondo (tolerancia ${tolerance}).`;
+          this.onToast(`Varita: ${res.removed} píxeles de fondo quitados.`);
+        };
+        img.onerror = () => { if (wandInfo) wandInfo.textContent = 'No se pudo decodificar el PNG procesado.'; };
+        img.src = res.dataURL;
+      } catch (err) {
+        if (wandInfo) wandInfo.textContent = `Error de la varita: ${err.message}`;
+        this.onToast(`Varita: ${err.message}`);
+      } finally {
+        const btn = q('#wandApply');
+        if (btn) btn.disabled = false;
+      }
+    });
     format.addEventListener('change', refreshPreview);
     options.addEventListener('input', refreshPreview);
     q('#importPng').addEventListener('change', (event) => {

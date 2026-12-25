@@ -14,6 +14,7 @@ import { Editor } from './editor/editor.js';
 import { Studio } from './studio/studio.js';
 import { ProjectStore } from './studio/project-store.js';
 import { ProjectLibrary } from './studio/project-library.js';
+import { openIdbStorage } from './core/idb-store.js';
 import { GameTestSession } from './studio/test-session.js';
 import { normalizeProjectMode, PROJECT_MODE_BLANK } from './studio/project-mode.js';
 import { ProjectChooser } from './ui/project-chooser.js';
@@ -557,7 +558,7 @@ function ensureStatsStore() {
   const id = projectLibrary.activeId() || '';
   if (!id) return null;
   if (!statsStore || statsStoreProjectId !== id) {
-    statsStore = new SessionStatsStore({ key: projectLibrary.statsKey(id) });
+    statsStore = new SessionStatsStore({ key: projectLibrary.statsKey(id), storage: projectLibrary.storage || undefined });
     statsStoreProjectId = id;
   }
   return statsStore;
@@ -2572,7 +2573,10 @@ async function boot() {
   };
   // Biblioteca de proyectos: el proyecto activo decide las claves de su guardado,
   // su partida, sus versiones y su modo (colonia de ejemplo o escena 2D vacía).
-  projectLibrary = new ProjectLibrary();
+  // Los proyectos (con sus imágenes y versiones) viven en IndexedDB; si el
+  // navegador no lo ofrece se sigue usando localStorage.
+  const projectStorage = await openIdbStorage().catch(() => null);
+  projectLibrary = new ProjectLibrary(projectStorage ? { storage: projectStorage } : undefined);
   const activeProjectId = projectLibrary.activeId() || '';
   const activeEntry = activeProjectId ? projectLibrary.get(activeProjectId) : null;
   const projectMode = normalizeProjectMode(activeEntry?.mode);
@@ -2597,10 +2601,13 @@ async function boot() {
     mods = new ModManager(game);
     mods.loadBuiltin();
     try {
-      const custom = localStorage.getItem(CUSTOM_MOD_KEY);
+      const custom = projectLibrary.storage?.getItem(CUSTOM_MOD_KEY) || localStorage.getItem(CUSTOM_MOD_KEY);
       if (custom) mods.addCustom(custom, 'Mod personalizado');
     } catch (err) { /* sin almacenamiento: seguimos con el mod integrado */ }
   }
+  // La partida del proyecto también pasa a IndexedDB para que Biblioteca y
+  // copias de seguridad vean el mismo almacén.
+  if (projectStorage && game?.saveManager) game.saveManager.storage = projectStorage;
   if (blankProject) setLoading('Preparando escena 2D vacía…', 40);
   setLoading('Creando atlas, shaders y renderizador WebGL2…', 45);
   await frameWait();

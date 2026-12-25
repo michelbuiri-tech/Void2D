@@ -186,7 +186,7 @@ function normalizeSceneObject(src, index, usedIds, prefabContext = null) {
   // Referencias a recursos del proyecto (imagen, sonido, fuente o script):
   // se conservan con su identificador persistente para que mover o renombrar
   // el recurso no rompa la escena ni los prefabs.
-  for (const field of ['image', 'imageResourceId', 'imageId', 'sound', 'soundId', 'audio', 'audioId', 'clip', 'font', 'fontId', 'script', 'scriptId']) {
+  for (const field of ['image', 'imageResourceId', 'imageId', 'sound', 'soundId', 'audio', 'audioId', 'clip', 'font', 'fontId', 'script', 'scriptId', 'animMachine']) {
     if (typeof src[field] === 'string' && src[field].trim()) obj[field] = cleanText(src[field], 120);
   }
   // Datos de componentes de extensiones locales: se conservan aunque la

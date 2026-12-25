@@ -3,6 +3,7 @@
 // por sprite, vista previa de la animación y exportación PNG.
 import { localPointer } from '../ui/orientation.js';
 import { renderSpriteCells } from '../ui/sprite-cells.js';
+import { hexToRgb, rgbDistance } from '../core/image-tools.js';
 const PALETTE = [
   '#1b1d2b', '#3d405b', '#6b7280', '#d9e2e8', '#7a4b2a',
   '#b57a45', '#2e7d4f', '#4caf50', '#9ccc65', '#4a90d9',
@@ -65,6 +66,7 @@ export class PixelGallery {
     this.currentTimeline = 0;
     this.current = 0;
     this.tool = 'pencil';
+    this.wandTolerance = 24;
     this.colorIndex = 8;
     this.mirror = false;
     this.undo = [];
@@ -252,9 +254,56 @@ export class PixelGallery {
   }
 
   setTool(tool) {
-    this.tool = ['pencil', 'eraser', 'bucket', 'pick', 'weight'].includes(tool) ? tool : 'pencil';
+    this.tool = ['pencil', 'eraser', 'bucket', 'pick', 'weight', 'wand'].includes(tool) ? tool : 'pencil';
     this._refreshTools();
     this._renderCanvas();
+  }
+
+  setWandTolerance(value) {
+    this.wandTolerance = Math.max(0, Math.min(255, Math.round(Number(value) || 0)));
+    if (this.dom?.wandTol) this.dom.wandTol.value = String(this.wandTolerance);
+    this._refreshTools();
+  }
+
+  _paletteRgb(index) {
+    if (index <= 0) return null;
+    const hex = this.palette[index - 1];
+    return hexToRgb(hex) || { r: 255, g: 255, b: 255 };
+  }
+
+  // Varita mágica: borra la zona conectada de píxeles cuyo color de paleta está
+  // a distancia <= tolerancia del píxel pulsado. Devuelve cuántos borró.
+  _wandErase(x, y) {
+    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return 0;
+    const cel = this._rawCel();
+    const start = y * this.width + x;
+    const from = cel[start];
+    if (!from) return 0;
+    const reference = this._paletteRgb(from);
+    const tolerance = this.wandTolerance;
+    const matches = (idx) => {
+      if (!idx) return false;
+      if (idx === from) return true;
+      const rgb = this._paletteRgb(idx);
+      return !!rgb && rgbDistance(rgb, reference) <= tolerance;
+    };
+    const seen = new Uint8Array(this.width * this.height);
+    const stack = [[x, y]];
+    const targets = [];
+    while (stack.length) {
+      const [cx, cy] = stack.pop();
+      if (cx < 0 || cy < 0 || cx >= this.width || cy >= this.height) continue;
+      const i = cy * this.width + cx;
+      if (seen[i]) continue;
+      seen[i] = 1;
+      if (!matches(cel[i])) continue;
+      targets.push(i);
+      stack.push([cx + 1, cy], [cx - 1, cy], [cx, cy + 1], [cx, cy - 1]);
+    }
+    if (!targets.length) return 0;
+    this._pushUndo();
+    for (const i of targets) cel[i] = 0;
+    return targets.length;
   }
 
   setColor(index) {
@@ -286,6 +335,13 @@ export class PixelGallery {
       this._renderCanvas();
       if (!this.playing) this._renderPreview();
       this._changed('Galería: pintar pesos', `gallery:weight:${this.currentBone}`);
+      return;
+    }
+    if (this.tool === 'wand') {
+      const removed = this._wandErase(x, y);
+      if (!removed) { this._toast('La varita no encontró píxeles de ese color con esa tolerancia.'); return; }
+      this._redrawCanvasData();
+      this._changed('Galería: varita quitar fondo', 'gallery:wand');
       return;
     }
     this._pushUndo();
@@ -875,7 +931,9 @@ export class PixelGallery {
           <button type="button" class="btn ghost small px-tool" data-pxtool="bucket" data-focusable>Balde</button>
           <button type="button" class="btn ghost small px-tool" data-pxtool="pick" data-focusable>Gotero</button>
           <button type="button" class="btn ghost small px-tool" data-pxtool="weight" data-focusable>Peso</button>
+          <button type="button" class="btn ghost small px-tool" data-pxtool="wand" data-focusable>Varita</button>
         </div>
+        <div class="field-row"><label for="pxWandTol">Tolerancia de la varita</label><input type="range" id="pxWandTol" min="0" max="255" step="1" value="${this.wandTolerance}"><span class="muted" id="pxWandTolLabel">${this.wandTolerance}</span></div>
         <div class="tool-row">
           <button type="button" class="btn ghost small" id="pxUndo" data-focusable>↶</button>
           <button type="button" class="btn ghost small" id="pxRedo" data-focusable>↷</button>
@@ -966,6 +1024,8 @@ export class PixelGallery {
       poseReset: q('#pxPoseReset'),
       weightRange: q('#pxWeightVal'),
       weightLabel: q('#pxWeightValLabel'),
+      wandTol: q('#pxWandTol'),
+      wandTolLabel: q('#pxWandTolLabel'),
       preview,
       timelineSel: q('#pxTimeline'),
       fps: q('#pxFps'),
@@ -1029,6 +1089,7 @@ export class PixelGallery {
     bindPose(this.dom.poseDa, 'da');
     this.dom.poseReset?.addEventListener('click', () => this.resetPose());
     this.dom.weightRange?.addEventListener('input', () => this.setWeightValue(this.dom.weightRange.value));
+    this.dom.wandTol?.addEventListener('input', () => this.setWandTolerance(this.dom.wandTol.value));
     q('#pxSave')?.addEventListener('click', () => {
       if (this.onSaveProject) this.onSaveProject();
       else this._toast('Proyecto guardado en este navegador.');
@@ -1068,6 +1129,8 @@ export class PixelGallery {
     for (const b of root.querySelectorAll('[data-pxtool]')) b.classList.toggle('accent', b.dataset.pxtool === this.tool);
     const mirror = root.querySelector('#pxMirror');
     if (mirror) mirror.textContent = `Espejo: ${this.mirror ? 'on' : 'off'}`;
+    const tolLabel = root.querySelector('#pxWandTolLabel');
+    if (tolLabel) tolLabel.textContent = String(this.wandTolerance);
     this._refreshModeHint();
   }
 
@@ -1079,6 +1142,8 @@ export class PixelGallery {
       el.textContent = bone
         ? `Peso del hueso «${bone.name}» al ${Math.round(clamp01(this.weightValue) * 100)}%: pinta en el lienzo los píxeles que lo siguen.`
         : 'Añade un hueso (+ Hueso) para pintar pesos por píxel.';
+    } else if (this.tool === 'wand') {
+      el.textContent = `Varita (tolerancia ${this.wandTolerance}): toca un píxel para quitar el fondo conectado de ese color.`;
     } else {
       el.textContent = 'El lienzo edita el fotograma en reposo; la vista previa aplica la pose, los huesos y los pesos.';
     }

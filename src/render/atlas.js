@@ -63,6 +63,9 @@ function drawTile(ctx, kind, frame, rng, opts = {}) {
     wood: ['#805e3c', '#957046', '#a57d50', '#6e5033', '#bf9563'],
     flagstone: ['#6e7d79', '#7d8d88', '#8e9c96', '#5d6c68', '#a1ada4'],
     wall: ['#646a6d', '#787f82', '#8a9293', '#565c60', '#a6adaa'],
+    mud: ['#4b3a28', '#5b4430', '#6a513a', '#3f3022', '#7d6045'],
+    lava: ['#7a1f0d', '#b83412', '#e05a1c', '#f59a2e', '#ffd166'],
+    swamp: ['#2c4634', '#37573c', '#446a4a', '#223828', '#5f8a5b'],
   }[kind];
   fill(ctx, 0, 0, 32, 32, palette[0]);
   if (kind === 'water' || kind === 'deep') {
@@ -116,6 +119,23 @@ function drawTile(ctx, kind, frame, rng, opts = {}) {
       for (let y = 0; y < 32; y += 16) fill(ctx, 0, y, 32, 1, '#4e5e5a');
       for (let x = 0; x < 32; x += 16) fill(ctx, x, 0, 1, 32, '#4e5e5a');
       speckles(ctx, rng, 15, 1, 1, 29, 29, ['#a4b1a7', '#95a49c'], 1, 2);
+    }
+  } else if (kind === 'mud' || kind === 'lava' || kind === 'swamp') {
+    speckles(ctx, rng, kind === 'lava' ? 30 : 55, 1, 1, 30, 30, [palette[1], palette[2], palette[3], palette[4]], 1, 2);
+    if (kind === 'lava') {
+      for (let i = 0; i < 6; i++) {
+        const x = 2 + Math.floor(rng.next() * 24);
+        const y = 2 + Math.floor(rng.next() * 24);
+        fill(ctx, x, y, 5, 1, palette[4]);
+        fill(ctx, x + 1, y + 1, 2, 1, palette[3]);
+      }
+      fill(ctx, 0, 0, 32, 32, 'rgba(255,90,20,0.10)');
+    } else if (kind === 'swamp') {
+      for (let i = 0; i < 5; i++) fill(ctx, 3 + ((i * 7 + frame * 3) % 24), 5 + ((i * 11) % 22), 3, 2, palette[4]);
+      for (let i = 0; i < 4; i++) fill(ctx, 4 + ((i * 9) % 22), 6 + ((i * 13) % 20), 2, 1, '#9fbf7a');
+    } else {
+      for (let i = 0; i < 7; i++) fill(ctx, 3 + ((i * 8) % 24), 4 + ((i * 9) % 24), 3, 2, palette[3]);
+      for (let i = 0; i < 3; i++) fill(ctx, 5 + ((i * 11) % 20), 6 + ((i * 7) % 20), 2, 1, palette[4]);
     }
   } else if (kind === 'sand') {
     speckles(ctx, rng, 60, 0, 0, 32, 32, [palette[1], palette[2], palette[3], palette[4]], 1, 2);
@@ -845,6 +865,7 @@ export function createAtlas() {
   const tileFrames = {
     deep: 4, water: 4, sand: 2, grass: 4, forest: 4,
     stone: 3, snow: 2, path: 2, wood: 2, flagstone: 2, wall: 1,
+    mud: 2, lava: 3, swamp: 2,
   };
   for (const [kind, count] of Object.entries(tileFrames)) {
     for (let f = 0; f < count; f++) {
@@ -982,16 +1003,18 @@ export function createAtlas() {
     ['tile_wood0', 'tile_wood1'],
     ['tile_flagstone0', 'tile_flagstone1'],
     ['tile_wall0'],
-    ['tile_deep0'],
+    ['tile_mud0', 'tile_mud1'],
+    ['tile_lava0', 'tile_lava1', 'tile_lava2'],
+    ['tile_swamp0', 'tile_swamp1'],
   ];
   function tileFrameNames(tileId) {
-    return TILE_FRAMES[tileId] || TILE_FRAMES[11];
+    return TILE_FRAMES[tileId] || TILE_FRAMES[0];
   }
 
   function frameForTile(tileId, tx, ty, time) {
     const list = tileFrameNames(tileId);
     const h = hash2(0x51a7e, tx, ty);
-    if (tileId === 0 || tileId === 1) {
+    if (tileId === 0 || tileId === 1 || tileId === 12) {
       const f = Math.floor(time * 2 + (h & 3)) % list.length;
       return list[f];
     }

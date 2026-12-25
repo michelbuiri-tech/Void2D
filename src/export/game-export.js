@@ -37,6 +37,7 @@ const BLANK_RUNTIME_MODULES = Object.freeze([
   'game/blank.js', 'game/data.js',
   'studio/project-store.js', 'studio/project-mode.js',
   'scripting/probon-script.js',
+  'audio/audio.js',
   'ui/dialogue-panel.js', 'ui/orientation.js',
 ]);
 
@@ -655,6 +656,9 @@ function collectBlankExport(project, options = {}) {
     data.actions2 = actions2;
   }
   if (dialogueLibrary.dialogues.length) data.dialogues = dialogueLibrary;
+  if (project.animationMachines && typeof project.animationMachines === 'object' && Object.keys(project.animationMachines).length) {
+    data.animationMachines = project.animationMachines;
+  }
   if (usedExtState.active.length) data.extensions = usedExtState;
   if (options.persist) data.persist = true;
   if (engineCode.trim()) data.scripts = { engine: engineCode };

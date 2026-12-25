@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Void2D: motor 2D determinista con editor visual, rigging esquelético y juego de ejemplo.",
   "scripts": {
-    "start": "node server.mjs"
+    "start": "node server.mjs",
+    "test": "node scripts/run-tests.mjs"
   }
 }

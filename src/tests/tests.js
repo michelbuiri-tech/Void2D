@@ -133,7 +133,9 @@ import {
   DESKTOP_PROFILES, defaultDesktopConfig, normalizeDesktopConfig, buildGameDesktopProject,
 } from '../export/desktop-export.js';
 import { readZipEntries } from '../export/zip.js';
-import { normalizeExportedGameData, createExportedGame, createTouchJumpButton } from '../export/standalone-blank.js';
+import {
+  normalizeExportedGameData, createExportedGame, createTouchJumpButton, applyExportedProject,
+} from '../export/standalone-blank.js';
 import {
   EXTENSION_FORMAT, EXTENSION_MANIFEST_VERSION, EXTENSION_API_VERSION, EXTENSION_STORAGE_KEY,
   parseExtensionVersion, compareExtensionVersions, extensionVersionSatisfies, checkExtensionCompatibility,
@@ -165,6 +167,13 @@ import {
   helpLines, loadConsoleHistory, parseTileName, pushConsoleHistory, saveConsoleHistory,
   searchConsoleCommands, splitConsoleArgs,
 } from '../editor/console-commands.js';
+import { createMirroredStorage } from '../core/idb-store.js';
+import {
+  removeBackground, extractRgbaRegion, pasteRgbaRegion, rgbDistance, hexToRgb,
+} from '../core/image-tools.js';
+import { LiquidSystem, LIQUID_STATES, normalizeLiquidTable } from '../core/liquids.js';
+import { AnimStateMachine, normalizeAnimMachine } from '../core/anim-state-machine.js';
+import { AudioSystem } from '../audio/audio.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -10712,6 +10721,335 @@ export function runTests(engine = null, game = null) {
     if (!restoredController.started) return 'el juego exportado no reabrió la partida con diálogos';
     if (restoredController.game.getDialogueState().active) return 'al reabrir la partida guardada el diálogo inicial volvió a abrirse';
     restoredController.stop();
+    return true;
+  });
+
+  test('IndexedDB: almacén síncrono en memoria con volcado asíncrono', () => {
+    const calls = [];
+    const backend = {
+      getAll: async () => [],
+      set: async (k, v) => { calls.push(['set', k, v]); },
+      del: async (k) => { calls.push(['del', k]); },
+    };
+    const store = createMirroredStorage(backend, { entries: [['probon.a', '1']], legacy: null });
+    if (store.getItem('probon.a') !== '1') return 'no cargó las entradas iniciales';
+    store.setItem('probon.b', 'dos');
+    if (store.getItem('probon.b') !== 'dos' || store.length !== 2) return 'setItem/getItem/length fallan';
+    if (store.key(0) !== 'probon.a' || store.key(1) !== 'probon.b') return 'key() incorrecto';
+    store.removeItem('probon.a');
+    if (store.getItem('probon.a') !== null || store.length !== 1) return 'removeItem no borra';
+    const stats = store.stats();
+    if (stats.writes < 2 || stats.keys !== 1) return 'las estadísticas no reflejan las escrituras';
+    if (typeof store.flush !== 'function' || !store.flush().then) return 'flush no devuelve una promesa';
+    store.clear();
+    if (store.length !== 0) return 'clear no vacía el almacén';
+    return true;
+  });
+
+  test('varita mágica: tolerancia, zona conectada, toda la hoja y por frame', () => {
+    const w = 6, h = 2;
+    const d = new Uint8ClampedArray(w * h * 4);
+    const set = (x, y, r, g, b, a = 255) => { const i = (y * w + x) * 4; d[i] = r; d[i + 1] = g; d[i + 2] = b; d[i + 3] = a; };
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) set(x, y, 255, 255, 255);
+    set(1, 0, 10, 20, 30);
+    set(1, 1, 10, 20, 30);
+    set(4, 0, 200, 30, 30);
+    set(2, 1, 250, 250, 250);
+    const a = new Uint8ClampedArray(d);
+    // La figura A (columna x=1) separa la esquina izquierda del resto del fondo.
+    const contig = removeBackground(a, w, h, { x: 0, y: 0, tolerance: 8, contiguous: true });
+    if (contig.removed !== 2) return `la zona conectada borró ${contig.removed} píxeles (esperado 2)`;
+    if (a[(0 * w + 0) * 4 + 3] !== 0 || a[(1 * w + 0) * 4 + 3] !== 0) return 'no borró el fondo conectado';
+    if (a[(0 * w + 1) * 4 + 3] !== 255 || a[(1 * w + 1) * 4 + 3] !== 255) return 'borró parte de la figura';
+    if (a[(0 * w + 4) * 4 + 3] !== 255) return 'borró la figura separada';
+    const c1 = new Uint8ClampedArray(d);
+    const right = removeBackground(c1, w, h, { x: 3, y: 0, tolerance: 8, contiguous: true });
+    if (right.removed !== 7) return `la zona derecha borró ${right.removed} píxeles (esperado 7)`;
+    if (c1[(1 * w + 2) * 4 + 3] !== 0) return 'no borró el píxel casi blanco dentro de la tolerancia';
+    if (c1[(0 * w + 4) * 4 + 3] !== 255) return 'borró la figura B';
+    if (c1[(0 * w + 1) * 4 + 3] !== 255) return 'el modo conectado saltó a otra zona separada';
+    const b = new Uint8ClampedArray(d);
+    const global = removeBackground(b, w, h, { color: '#ffffff', tolerance: 0, contiguous: false });
+    if (global.removed !== 8) return `el modo global borró ${global.removed} píxeles (esperado 8)`;
+    if (b[(1 * w + 2) * 4 + 3] !== 255) return 'el modo global con tolerancia 0 borró un color distinto';
+    const c = new Uint8ClampedArray(d);
+    const frame = removeBackground(c, w, h, { rect: { x: 4, y: 0, w: 2, h: 2 }, tolerance: 8, contiguous: true });
+    if (frame.removed !== 1) return `por frame borró ${frame.removed} píxeles (esperado 1)`;
+    if (c[(0 * w + 1) * 4 + 3] !== 255) return 'el modo por frame tocó fuera del rectángulo';
+    const region = extractRgbaRegion(d, w, h, { x: 4, y: 0, w: 2, h: 2 });
+    if (region.width !== 2 || region.height !== 2 || region.data[0] !== 200) return 'extractRgbaRegion incorrecto';
+    region.data[3] = 0;
+    const target = new Uint8ClampedArray(d);
+    if (!pasteRgbaRegion(target, w, h, { x: 4, y: 0, w: 2, h: 2 }, region)) return 'pasteRgbaRegion falló';
+    if (target[(0 * w + 4) * 4 + 3] !== 0 || target[(0 * w + 1) * 4 + 3] !== 255) return 'pegar la región modificó otra zona';
+    if (!hexToRgb('#ff8000') || hexToRgb('#ff8000').g !== 128) return 'hexToRgb incorrecto';
+    if (Math.abs(rgbDistance({ r: 0, g: 0, b: 0 }, { r: 255, g: 255, b: 255 }) - 255) > 1e-6) return 'rgbDistance incorrecta';
+    return true;
+  });
+
+  test('galería pixel: la varita borra la zona conectada del color elegido', () => {
+    const g = new PixelGallery({ width: 4, height: 4 });
+    const cel = g.timelines[0].frames[0].cels[0];
+    for (let i = 0; i < 16; i++) cel[i] = 1;
+    cel[5] = 2;
+    g.setTool('wand');
+    g.setWandTolerance(10);
+    const removed = g._wandErase(0, 0);
+    if (removed !== 15) return `la varita borró ${removed} píxeles (esperado 15)`;
+    if (cel[5] !== 2 || cel[0] !== 0) return 'la varita borró el color equivocado';
+    if (g.tool !== 'wand') return 'la herramienta activa no es la varita';
+    return true;
+  });
+
+  test('líquidos por datos: agua, lodo, lava y ciénaga con estados seco/mojado/nadando/sumergido', () => {
+    const sys = new LiquidSystem();
+    if (sys.table.length !== 4) return 'la tabla por defecto no trae los 4 líquidos';
+    for (const id of ['water', 'mud', 'lava', 'swamp']) {
+      if (!sys.table.some((l) => l.id === id)) return `falta el líquido ${id}`;
+    }
+    const dry = sys.step(null, Tile.Grass, 1 / 60);
+    if (dry.state !== LIQUID_STATES.DRY) return 'en tierra firme no está seco';
+    const swim = sys.step(null, Tile.Water, 1 / 60);
+    if (swim.state !== LIQUID_STATES.SWIMMING || !swim.inLiquid || swim.submerged) return 'en agua superficial no nada';
+    const sub = sys.step(null, Tile.DeepWater, 1 / 60);
+    if (sub.state !== LIQUID_STATES.SUBMERGED || !sub.submerged || sub.damage <= 0) return 'en aguas profundas no queda sumergido con daño';
+    const wet = sys.step(swim, Tile.Grass, 0.5);
+    if (wet.state !== LIQUID_STATES.WET || wet.inLiquid || wet.wetTimer <= 0) return 'salir del agua no deja mojado';
+    const dryLater = sys.step(wet, Tile.Grass, 10);
+    if (dryLater.state !== LIQUID_STATES.DRY) return 'el mojado no se seca con el tiempo';
+    const mud = sys.step(null, Tile.Mud, 1 / 60);
+    if (mud.liquidId !== 'mud' || mud.state !== LIQUID_STATES.SWIMMING) return 'el lodo no se detecta';
+    const lava = sys.step(null, Tile.Lava, 1 / 60);
+    if (lava.liquidId !== 'lava' || lava.damage < 5) return 'la lava no hace daño';
+    if (sys.speedMultiplier(swim) >= 1 || sys.speedMultiplier(dry) !== 1) return 'la velocidad en líquido no se reduce';
+    let st = null, acc = 0;
+    for (let i = 0; i < 60; i++) { st = sys.step(st, Tile.Lava, 1 / 60); acc += st.damage * (1 / 60); }
+    if (Math.floor(acc + 1e-9) !== 8) return `la lava no acumula 8 de daño por segundo (${acc})`;
+    const custom = normalizeLiquidTable([
+      { id: 'acid', name: 'Ácido', tiles: [5, 5], damage: 999, swimSpeed: 5 }, { id: 'acid', tiles: [6] }, null,
+    ]);
+    if (custom.length !== 1 || custom[0].id !== 'acid' || custom[0].damage !== 100 || custom[0].tiles.length !== 1) {
+      return 'la normalización de la tabla falla';
+    }
+    return true;
+  });
+
+  test('máquina de estados de animación: parámetros, transiciones y frames', () => {
+    const def = normalizeAnimMachine({
+      parameters: [
+        { name: 'speed', type: 'number', default: 0 }, { name: 'jump', type: 'trigger' },
+        { name: 'hurt', type: 'bool', default: false },
+      ],
+      states: [
+        { name: 'idle', frames: ['hero_idle0', 'hero_idle1'], fps: 4, loop: true },
+        { name: 'run', frames: ['hero_run0', 'hero_run1'], fps: 10, loop: true },
+        { name: 'jump', animation: 'salto', fps: 12, loop: false },
+        { name: 'hurt', frames: ['hero_hurt0'], fps: 12, loop: false },
+      ],
+      transitions: [
+        { from: 'idle', to: 'run', when: { param: 'speed', op: '>', value: 0.1 } },
+        { from: 'run', to: 'idle', when: { param: 'speed', op: '<=', value: 0.1 } },
+        { from: '*', to: 'jump', when: { param: 'jump', op: 'true' } },
+        { from: '*', to: 'hurt', when: { param: 'hurt', op: 'true' } },
+      ],
+      initial: 'idle',
+    });
+    if (!def || def.states.length !== 4 || def.transitions.length !== 4) return 'normalización incorrecta';
+    const m = new AnimStateMachine(def);
+    if (m.state !== 'idle' || m.currentFrameName() !== 'hero_idle0') return 'estado inicial o frame incorrecto';
+    m.update(0.3);
+    if (m.currentFrameName() !== 'hero_idle1') return 'no avanza frames a los FPS del estado';
+    m.setParameter('speed', 2);
+    m.update(1 / 60);
+    if (m.state !== 'run' || m.currentFrameName() !== 'hero_run0') return 'no pasa a correr con speed > 0.1';
+    m.setParameter('speed', 0);
+    m.update(1 / 60);
+    if (m.state !== 'idle') return 'no vuelve a idle al parar';
+    m.setTrigger('jump');
+    m.update(1 / 60);
+    if (m.state !== 'jump') return 'el trigger jump no dispara la transición';
+    const clips = new Map([['salto', { frames: ['salto0', 'salto1'], fps: 12, loop: false }]]);
+    if (m.currentFrameName(clips) !== 'salto0') return 'no resuelve la animación por nombre';
+    m.update(0.2);
+    if (m.currentFrameName(clips) !== 'salto1') return 'no avanza el clip referenciado';
+    m.update(0.5);
+    if (m.currentFrameName(clips) !== 'salto1') return 'un clip sin bucle se pasa del último frame';
+    m.setParameter('hurt', true);
+    m.update(1 / 60);
+    if (m.state !== 'hurt') return 'la condición bool no dispara la transición';
+    return true;
+  });
+
+  test('escena 2D: cada objeto puede usar una máquina de animación con parámetros', () => {
+    const game = Object.create(BlankGame.prototype);
+    game.animationMachines = new Map();
+    game._spriteMachines = new Map();
+    game.animParameters = {};
+    game._animClips = new Map();
+    game.testSandbox = null;
+    game.engine = { simTime: 0 };
+    game.atlas = null;
+    const ok = game.setAnimationMachine('hero', {
+      parameters: [{ name: 'move', type: 'bool', default: false }],
+      states: [
+        { name: 'idle', frames: ['hero_idle'] },
+        { name: 'walk', frames: ['hero_walk0', 'hero_walk1'], fps: 8 },
+      ],
+      transitions: [
+        { from: 'idle', to: 'walk', when: { param: 'move', op: 'true' } },
+        { from: 'walk', to: 'idle', when: { param: 'move', op: 'false' } },
+      ],
+    });
+    if (!ok || game.getAnimationMachines().hero.states.length !== 2) return 'no guarda la máquina';
+    const obj = { animMachine: 'hero' };
+    const rec = { id: 's1' };
+    if (game._spriteMachineFrame(obj, rec, 'fallback') !== 'hero_idle') return 'estado inicial incorrecto';
+    game.setAnimParameter('move', true);
+    game.engine.simTime = 0.2;
+    if (game._spriteMachineFrame(obj, rec, 'fallback') !== 'hero_walk0') return 'no entra en walk al mover';
+    game.engine.simTime = 0.33;
+    if (game._spriteMachineFrame(obj, rec, 'fallback') !== 'hero_walk1') return 'no avanza el frame de walk';
+    if (game.getAnimationState('s1')?.state !== 'walk') return 'getAnimationState no informa del estado';
+    return true;
+  });
+
+  test('exportación: el juego web conserva máquinas de animación y sonidos', () => {
+    const data = normalizeExportedGameData({
+      name: 'Prueba',
+      animationMachines: { hero: { states: [{ name: 'idle', frames: ['a'] }] } },
+      sounds: [{ id: 'snd_1', name: 'Golpe', file: 'assets/sounds/snd_1.wav', mime: 'audio/wav' }],
+    });
+    if (!data.animationMachines || !data.animationMachines.hero) return 'perdió las máquinas de animación';
+    if (!data.sounds || data.sounds.length !== 1 || data.sounds[0].file !== 'assets/sounds/snd_1.wav') return 'perdió los sonidos';
+    const game = {
+      setActionBindings() {}, setPlayer2Bindings() {}, setDialogues() {}, setRuleGraph() {},
+      applyScene() {}, setCoopEnabled() {}, setSpriteAnimations() {},
+      setAnimationMachines(def) { this.machines = def; },
+      audio: null,
+    };
+    applyExportedProject(game, data, null);
+    if (!game.machines || !game.machines.hero) return 'no aplicó las máquinas de animación al juego exportado';
+    return true;
+  });
+
+  test('interpolación: el render dibuja entre la posición previa y la actual con alpha', () => {
+    const ecs = new ECS(4);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+    ecs.defineComponent('sprite', {
+      frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff], alpha: ['u8', 255],
+      flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0], squash: ['i16', 0],
+      outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+    });
+    const id = ecs.create({ transform: { x: Math.round(1 * FP), y: Math.round(2 * FP) }, sprite: { frame: 1 } });
+    const prev = {
+      x: new Float64Array(ecs.maxEntities + 1), y: new Float64Array(ecs.maxEntities + 1),
+      valid: new Uint8Array(ecs.maxEntities + 1),
+    };
+    prev.x[id] = Math.round(1 * FP);
+    prev.y[id] = Math.round(2 * FP);
+    prev.valid[id] = 1;
+    ecs.set(id, 'transform', { x: Math.round(3 * FP), y: Math.round(4 * FP) });
+    const r = Object.create(Renderer.prototype);
+    r.camera = { x: 2, y: 3, zoom: 1 };
+    r.cssWidth = 640;
+    r.cssHeight = 360;
+    const frame = { w: 32, h: 32, uv: [0, 0, 1, 1], page: 0, id: 1 };
+    r.atlas = { frameById: () => frame, frame: () => frame };
+    const quads = [];
+    r._quad = (f, wx, wy) => { quads.push([wx, wy]); };
+    r._quadCS = (f, wx, wy) => { quads.push([wx, wy]); };
+    r.drawECSSprites(ecs, 0, 0.5, prev);
+    if (quads.length !== 1) return `se dibujaron ${quads.length} quads (esperado 1)`;
+    if (Math.abs(quads[0][0] - 2) > 1e-4 || Math.abs(quads[0][1] - 3) > 1e-4) return `posición interpolada incorrecta (${quads[0]})`;
+    quads.length = 0;
+    r.drawECSSprites(ecs, 0, 1, prev);
+    if (Math.abs(quads[0][0] - 3) > 1e-4 || Math.abs(quads[0][1] - 4) > 1e-4) return 'alpha=1 no usa la posición actual';
+    // El muestreo previo del juego guarda las posiciones antes de mover.
+    const game = Object.create(SampleGame.prototype);
+    game.ecs = ecs;
+    game._interpPrev = prev;
+    ecs.set(id, 'transform', { x: Math.round(1 * FP), y: Math.round(2 * FP) });
+    game._snapshotTransforms();
+    if (prev.x[id] !== Math.round(1 * FP) || !prev.valid[id]) return '_snapshotTransforms no guardó la posición previa';
+    return true;
+  });
+
+  test('audio: pool de voces, sonido posicional, biblioteca y crossfade de música', () => {
+    const param = () => ({
+      value: 0,
+      setValueAtTime(v) { this.value = v; },
+      linearRampToValueAtTime(v) { this.value = v; },
+      exponentialRampToValueAtTime(v) { this.value = v; },
+      setTargetAtTime(v) { this.value = v; },
+      cancelScheduledValues() {},
+    });
+    const ctx = {
+      currentTime: 0, sampleRate: 48000, state: 'running', destination: {},
+      createGain() { return { gain: param(), connected: [], connect(t) { this.connected.push(t); } }; },
+      createDynamicsCompressor() {
+        return { threshold: param(), knee: param(), ratio: param(), attack: param(), release: param(), connect() {} };
+      },
+      createBiquadFilter() { return { type: '', frequency: param(), Q: param(), connect() {} }; },
+      createConvolver() { return { buffer: null, connect() {} }; },
+      createBuffer(ch, len) {
+        const chans = Array.from({ length: ch }, () => new Float32Array(len));
+        return { duration: len / 48000, getChannelData: (c) => chans[c] };
+      },
+      createBufferSource() {
+        return {
+          buffer: null, loop: false, playbackRate: { value: 1 }, started: null, stopped: null, onended: null,
+          connect() {},
+          start(when, offset) { this.started = when ?? 0; this.offset = offset || 0; },
+          stop(when) { this.stopped = when ?? 0; },
+        };
+      },
+      createStereoPanner() { return { pan: param(), connect() {} }; },
+      decodeAudioData(buf, ok) {
+        const p = Promise.resolve({ duration: 1.2, byteLength: buf.byteLength, getChannelData: () => new Float32Array(8) });
+        if (ok) p.then(ok, () => {});
+        return p;
+      },
+    };
+    const audio = new AudioSystem({ voiceLimit: 2 });
+    audio.ctx = ctx;
+    audio._buildGraph();
+    audio.ready = true;
+    audio._buildMusic();
+    const fakeBuffer = { duration: 1.2, getChannelData: () => new Float32Array(8) };
+    audio.buffers.set('boom', fakeBuffer);
+    audio.buffers.set('themeA', fakeBuffer);
+    audio.buffers.set('themeB', fakeBuffer);
+    if (audio.play('boom', 0, 1) !== true) return 'play no usó el búfer cargado';
+    if (!audio._playBuffer('boom', 0, 1)) return 'el pool no dejó reproducir la segunda voz';
+    if (audio._playBuffer('boom', 0, 1)) return 'el pool superó el límite de voces';
+    if (audio.voices.get('boom').size !== 2) return 'el pool no registró las voces activas';
+    let called = null;
+    const realPlay = audio.play.bind(audio);
+    audio.play = (name, pan, gain) => { called = { name, pan, gain }; return true; };
+    audio.playAt('boom', 5, 0, 0, 0);
+    if (!called || called.name !== 'boom' || Math.abs(called.pan - 5 / 9) > 1e-6 || Math.abs(called.gain - 1 / 1.6) > 1e-6) {
+      return 'playAt no calcula paneo y atenuación';
+    }
+    called = null;
+    audio.playAt('boom', 30, 0, 0, 0);
+    if (called) return 'playAt no descarta lo que está fuera de alcance';
+    audio.play = realPlay;
+    if (!audio.playMusicTrack('themeA', { fade: 0.5 })) return 'no arrancó la pista de música';
+    if (audio.musicTrack.name !== 'themeA' || !audio.musicTrack.source.loop) return 'la pista no quedó en bucle';
+    const first = audio.musicTrack;
+    if (!audio.playMusicTrack('themeB', { fade: 0.5 })) return 'no cambió de pista';
+    if (audio.musicTrack.name !== 'themeB') return 'no quedó activa la pista nueva';
+    if (first.source.stopped === null) return 'la pista anterior no se desvaneció';
+    if (!(first.gain.gain.value > 0 && first.gain.gain.value < 0.01)) return 'el fundido no bajó el volumen anterior';
+    audio.stopMusicTrack(0);
+    if (audio.musicTrack) return 'stopMusicTrack no detuvo la música';
+    audio.setSoundLibrary([{ type: 'sound', id: 'snd_1', name: 'Saludo', dataUrl: 'data:audio/wav;base64,AAAA' }]);
+    if (audio.libraryMap.get('snd_1') !== 'data:audio/wav;base64,AAAA' || audio.libraryMap.get('Saludo') !== 'data:audio/wav;base64,AAAA') {
+      return 'la biblioteca de sonidos no registró el recurso';
+    }
+    if (!audio.decodePromises.has('snd_1') && !audio.buffers.has('snd_1')) return 'el sonido de la biblioteca no se decodificó';
+    audio.setSoundLibrary([]);
+    if (audio.buffers.has('snd_1') || audio.pendingSources.has('snd_1')) return 'quitar el recurso no descargó el sonido';
     return true;
   });
 

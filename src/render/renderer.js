@@ -927,12 +927,21 @@ export class Renderer {
     }
   }
 
-  drawECSSprites(ecs, dt = 0) {
+  drawECSSprites(ecs, dt = 0, alpha = 1, prev = null) {
     const ids = ecs.query(['transform', 'sprite']);
     const t = ecs.component('transform');
     const s = ecs.component('sprite');
     const cam = this.camera;
     const zoom = cam.zoom;
+    const mix = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
+    const usePrev = !!(prev && prev.x && prev.y && prev.valid && mix < 1);
+    // Posición dibujada: interpola entre la foto del paso anterior y el estado actual.
+    const drawX = (id) => (usePrev && prev.valid[id]
+      ? (prev.x[id] + (t.x[id] - prev.x[id]) * mix) / FP
+      : t.x[id] / FP);
+    const drawY = (id) => (usePrev && prev.valid[id]
+      ? (prev.y[id] + (t.y[id] - prev.y[id]) * mix) / FP
+      : t.y[id] / FP);
     const list = this.spriteList || (this.spriteList = []);
     let n = 0;
     const marginTiles = 3;
@@ -940,17 +949,17 @@ export class Renderer {
     const halfH = this.cssHeight / 2 / (TILE_PX * zoom) + marginTiles;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
-      const alpha = s.alpha[id];
-      if (alpha <= 0) continue;
-      const wx = t.x[id] / FP;
-      const wy = t.y[id] / FP;
+      const alphaValue = s.alpha[id];
+      if (alphaValue <= 0) continue;
+      const wx = drawX(id);
+      const wy = drawY(id);
       if (Math.abs(wx - cam.x) > halfW || Math.abs(wy - cam.y) > halfH) continue;
       let e = list[n];
       if (!e) { e = list[n] = { id: 0, layer: 0, sort: 0, y: 0 }; }
       e.id = id;
       e.layer = s.layer[id];
       e.sort = wy * FP + s.sort[id];
-      e.y = t.y[id];
+      e.y = wy;
       n++;
     }
     list.length = n;
@@ -961,8 +970,8 @@ export class Renderer {
       const id = list[i].id;
       const sh = s.shadow[id];
       if (!sh) continue;
-      const wx = t.x[id] / FP;
-      const wy = t.y[id] / FP;
+      const wx = drawX(id);
+      const wy = drawY(id);
       const frame = this.atlas.frame('shadow');
       this._quad(frame, wx, wy, sh / 100, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, frame.h * zoom, 0);
     }
@@ -971,8 +980,8 @@ export class Renderer {
     for (let i = 0; i < list.length; i++) {
       const id = list[i].id;
       const frame = this.atlas.frameById(s.frame[id]);
-      const wx = t.x[id] / FP;
-      const wy = t.y[id] / FP;
+      const wx = drawX(id);
+      const wy = drawY(id);
       const turn = t.rot[id] | 0;
       let c = 1, s2 = 0;
       if (turn) { c = cosTurn(turn) / FP; s2 = sinTurn(turn) / FP; }

@@ -9,6 +9,7 @@ import { normalizeDialogueLibrary } from '../core/dialogues.js';
 import { normalizeProjectExtensions, applyExtensionRuntime } from '../core/extensions.js';
 import { ScriptRuntime } from '../scripting/probon-script.js';
 import { createDialoguePanel } from '../ui/dialogue-panel.js';
+import { AudioSystem } from '../audio/audio.js';
 
 const WEB_GAME_FORMAT = 'probon-web-game';
 
@@ -103,6 +104,21 @@ export function normalizeExportedGameData(raw) {
   let engineScript = '';
   if (src.scripts && typeof src.scripts === 'object' && typeof src.scripts.engine === 'string') engineScript = src.scripts.engine;
   else if (typeof src.engineCode === 'string') engineScript = src.engineCode;
+  const sounds = [];
+  for (const entry of Array.isArray(src.sounds) ? src.sounds : []) {
+    if (!entry || typeof entry !== 'object') continue;
+    const id = cleanText(entry.id, 60) || `snd_${sounds.length + 1}`;
+    const file = cleanText(entry.file, 200);
+    const dataUrl = typeof entry.dataUrl === 'string' ? entry.dataUrl : '';
+    if (!file && !dataUrl) continue;
+    sounds.push({
+      id,
+      name: cleanText(entry.name, 60) || id,
+      mime: cleanText(entry.mime, 80),
+      file,
+      dataUrl,
+    });
+  }
   return {
     format: WEB_GAME_FORMAT,
     version: Math.max(1, Math.trunc(Number(src.version) || 1)),
@@ -116,11 +132,35 @@ export function normalizeExportedGameData(raw) {
     actions2,
     coop,
     dialogues,
+    animationMachines: src.animationMachines && typeof src.animationMachines === 'object' && !Array.isArray(src.animationMachines)
+      ? JSON.parse(JSON.stringify(src.animationMachines)) : null,
     images,
+    sounds,
     scripts: { engine: engineScript },
     extensions: normalizeProjectExtensions(src.extensions),
     persist: !!src.persist,
   };
+}
+
+// Registra en el audio los sonidos del paquete a partir de sus búferes ya
+// descargados (o dataURL incrustados), por id y por nombre.
+export function registerExportedSounds(audio, sounds, soundBuffers) {
+  if (!audio || typeof audio.loadSound !== 'function' || !Array.isArray(sounds)) return 0;
+  let loaded = 0;
+  for (const entry of sounds) {
+    if (!entry) continue;
+    let src = null;
+    if (entry.dataUrl) src = entry.dataUrl;
+    else if (soundBuffers) {
+      const lookup = soundBuffers instanceof Map ? (k) => soundBuffers.get(k) : (k) => soundBuffers[k];
+      src = lookup(entry.id) || lookup(entry.file) || null;
+      if (src instanceof Promise) src = null;
+    }
+    if (!src) continue;
+    audio.loadSound(entry.id, src, entry.name && entry.name !== entry.id ? [entry.name] : []);
+    loaded++;
+  }
+  return loaded;
 }
 
 export function applyExportedProject(game, data, engine = null) {
@@ -131,6 +171,9 @@ export function applyExportedProject(game, data, engine = null) {
   game.setActionBindings(data.actions);
   if (typeof game.setPlayer2Bindings === 'function') game.setPlayer2Bindings(data.actions2);
   if (typeof game.setDialogues === 'function') game.setDialogues(data.dialogues);
+  if (data.animationMachines && typeof game.setAnimationMachines === 'function') {
+    try { game.setAnimationMachines(data.animationMachines); } catch (err) { /* animación opcional */ }
+  }
   game.setRuleGraph(data.rules);
   game.applyScene(data.scene);
   if (typeof game.setCoopEnabled === 'function') game.setCoopEnabled(!!data.coop, { ensurePlayer: false });
@@ -148,6 +191,15 @@ export function applyExportedProject(game, data, engine = null) {
     }
   }
   if (animations.length && typeof game.setSpriteAnimations === 'function') game.setSpriteAnimations(animations);
+  if (game.audio && typeof game.audio.setSoundLibrary === 'function') {
+    const inlineSounds = (data.sounds || [])
+      .filter((entry) => entry && entry.dataUrl)
+      .map((entry) => ({ type: 'sound', id: entry.id, name: entry.name, dataUrl: entry.dataUrl }));
+    if (inlineSounds.length) {
+      try { game.audio.setSoundLibrary(inlineSounds); } catch (err) { /* audio opcional */ }
+    }
+  }
+  registerExportedSounds(game.audio, data.sounds, game._soundBuffers || null);
   return true;
 }
 
@@ -215,6 +267,7 @@ export function createExportedGame(options = {}) {
   // otras ejecuciones. El paquete Android activa `persist` y guarda aquí su
   // partida para recuperarla al cerrar y volver a abrir la app.
   game.saveManager = { load: () => null, save: () => true, lastError: null };
+  game._soundBuffers = options.soundBuffers || null;
   if (engine && options.imageElements) registerExportedImages(engine, data.images, options.imageElements);
   applyExportedProject(game, data, engine);
   if (engine) engine.setGame(game);
@@ -509,6 +562,19 @@ export async function bootExportedGame(options = {}) {
         if (!entry.file) continue;
         imageElements[entry.id] = await loadImageElement(`${baseUrl}${entry.file}`, win);
       }
+      const soundBuffers = {};
+      for (const entry of data.sounds || []) {
+        if (!entry.file) continue;
+        try {
+          const res = await fetchImpl(`${baseUrl}${entry.file}`, { cache: 'force-cache' });
+          if (res && res.ok) soundBuffers[entry.id] = await res.arrayBuffer();
+        } catch (err) { /* un sonido que falta no impide jugar */ }
+      }
+      let audio = null;
+      try {
+        audio = new AudioSystem();
+        if (typeof window !== 'undefined') audio.unlock();
+      } catch (err) { audio = null; }
       if (!canvas) throw new Error('falta el lienzo del juego.');
       engine = new Engine(canvas, { seed: data.seed, radius: 2, workers: 1 });
       engine.resize();
@@ -517,7 +583,7 @@ export async function bootExportedGame(options = {}) {
       if (landing) landing.hidden = true;
       if (stage) stage.hidden = false;
       controller = createExportedGame({
-        data, engine, imageElements,
+        data, engine, imageElements, audio, soundBuffers,
         hooks: {
           toast: showToast,
           onLog: (line) => { try { console.log('[Juego]', line); } catch (err) { /* ignorar */ } },

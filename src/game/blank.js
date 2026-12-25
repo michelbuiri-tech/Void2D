@@ -6,6 +6,7 @@ import { SaveManager } from '../core/save.js';
 import { createData } from './data.js';
 import { PROJECT_KEY } from '../studio/project-store.js';
 import { PROJECT_MODE_BLANK } from '../studio/project-mode.js';
+import { AnimStateMachine, normalizeAnimMachine } from '../core/anim-state-machine.js';
 import {
   SCENE_BACKGROUND_DEFAULT, SCENE_CAMERA_ZOOM_MIN, SCENE_CAMERA_ZOOM_MAX,
   SCENE_OBJECT_LIMIT, SCENE_BACKGROUND_LAYERS_LIMIT,
@@ -197,6 +198,10 @@ export class BlankGame {
     this._dialogueLocalVars = {};
     this.spriteAnimations = [];
     this._frameAnimations = new Map();
+    this._animClips = new Map();
+    this.animationMachines = new Map();
+    this._spriteMachines = new Map();
+    this.animParameters = {};
     this.onSceneChange = null;
     this.testReturnSceneId = '';
     this.testSandbox = null;
@@ -245,7 +250,7 @@ export class BlankGame {
   }
 
   useProjectKeys(keys = {}) {
-    if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey));
+    if (keys.saveKey) this.saveManager = new SaveManager(String(keys.saveKey), this.saveManager?.storage || null);
     if (keys.projectKey) this.projectKey = String(keys.projectKey);
   }
 
@@ -588,11 +593,84 @@ export class BlankGame {
     }
     this.spriteAnimations = entries;
     this._frameAnimations = frameMap;
+    const clips = new Map();
+    for (const entry of entries) clips.set(entry.name, entry);
+    this._animClips = clips;
     return entries.length;
   }
 
   getSpriteAnimations() {
     return this.spriteAnimations.map((entry) => ({ ...entry, frames: entry.frames.slice() }));
+  }
+
+  // Máquinas de estados de animación con parámetros: se guardan en el
+  // proyecto y cada objeto de escena puede referenciar una con `animMachine`.
+  setAnimationMachines(raw) {
+    const list = Array.isArray(raw)
+      ? raw.map((entry) => ({ name: entry?.name, def: entry }))
+      : Object.entries(raw && typeof raw === 'object' ? raw : {}).map(([name, def]) => ({ name, def }));
+    this.animationMachines = new Map();
+    for (const { name, def } of list) {
+      const key = cleanText(name, 60);
+      if (!key) continue;
+      const normalized = normalizeAnimMachine(def);
+      if (normalized) this.animationMachines.set(key, normalized);
+    }
+    this._spriteMachines = new Map();
+    return this.animationMachines.size;
+  }
+
+  setAnimationMachine(name, def) {
+    const key = cleanText(name, 60);
+    if (!key) return false;
+    const normalized = normalizeAnimMachine(def);
+    if (!normalized) return false;
+    this.animationMachines.set(key, normalized);
+    for (const [spriteId, inst] of [...this._spriteMachines]) if (inst.name === key) this._spriteMachines.delete(spriteId);
+    return true;
+  }
+
+  getAnimationMachines() {
+    const out = {};
+    for (const [name, def] of this.animationMachines) out[name] = JSON.parse(JSON.stringify(def));
+    return out;
+  }
+
+  setAnimParameter(name, value) {
+    const key = cleanText(name, 60);
+    if (!key) return false;
+    this.animParameters[key] = typeof value === 'boolean' ? value : Number(value);
+    for (const inst of this._spriteMachines.values()) inst.machine.setParameter(key, value);
+    return true;
+  }
+
+  setAnimTrigger(name) {
+    const key = cleanText(name, 60);
+    if (!key) return false;
+    for (const inst of this._spriteMachines.values()) inst.machine.setTrigger(key);
+    return true;
+  }
+
+  getAnimationState(spriteId) {
+    const inst = this._spriteMachines.get(spriteId);
+    return inst ? inst.machine.getState() : null;
+  }
+
+  _spriteMachineFrame(obj, rec, fallback) {
+    const def = this.animationMachines.get(String(obj.animMachine || ''));
+    if (!def) return fallback;
+    let inst = this._spriteMachines.get(rec.id);
+    if (!inst || inst.def !== def) {
+      inst = { name: String(obj.animMachine), def, machine: new AnimStateMachine(def), lastTime: null };
+      for (const [name, value] of Object.entries(this.animParameters || {})) inst.machine.setParameter(name, value);
+      this._spriteMachines.set(rec.id, inst);
+    }
+    const time = this.testSandbox ? Number(this.testSandbox.time) || 0 : (Number(this.engine?.simTime) || 0);
+    const dt = inst.lastTime === null ? 0 : Math.max(0, Math.min(0.25, time - inst.lastTime));
+    inst.lastTime = time;
+    inst.machine.update(dt);
+    const frame = inst.machine.currentFrameName(this._animClips);
+    return frame && (!this.atlas || this.atlas.frames?.[frame]) ? frame : fallback;
   }
 
   _animatedFrameName(frameName, time = this.testSandbox ? Number(this.testSandbox.time) || 0 : 0) {
@@ -706,8 +784,12 @@ export class BlankGame {
         this._entityBySprite.delete(ent);
         ent = 0;
       }
+      const rawObj = rawObjects.get(rec.id);
       const pos = this.testing && this._testPos.has(rec.id) ? this._testPos.get(rec.id) : rec;
-      const frameName = this._animatedFrameName(rec.frame);
+      let frameName = this._animatedFrameName(rec.frame);
+      if (rawObj && typeof rawObj.animMachine === 'string' && rawObj.animMachine) {
+        frameName = this._spriteMachineFrame(rawObj, rec, frameName);
+      }
       const tx = Math.round(finite(pos.x, 0) * FP);
       const ty = Math.round(finite(pos.y, 0) * FP);
       const turn = rotationToTurn(rec.rotation);

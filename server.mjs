@@ -1045,15 +1045,91 @@ function aiStatus(provider) {
   return { configured: !!(cfg.url && cfg.model), hasUrl: !!cfg.url, hasModel: !!cfg.model, hasKey: !!cfg.key };
 }
 
-function sendApi(res, status, obj) {
+function sendApi(res, status, obj, extraHeaders = null) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...(extraHeaders || {}),
   });
   res.end(body);
 }
+
+// --- Límite de uso por cliente ------------------------------------------------
+// /api/ai gasta la clave del servidor y /api/loadtest lanza un hilo de trabajo:
+// ambos van limitados por IP con una ventana fija para que una sola persona no
+// pueda agotar la cuota ni encadenar pruebas de carga.
+const RATE_LIMITS = {
+  ai: { windowMs: 60_000, max: 20, globalMax: 120 },
+  loadtest: { windowMs: 60_000, max: 4, globalMax: 12 },
+};
+
+function rateLimitClientKey(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.socket?.remoteAddress || 'desconocido';
+}
+
+const rateBuckets = new Map();
+
+function bumpRateBucket(key, limit, now) {
+  let entry = rateBuckets.get(key);
+  if (!entry || now - entry.start >= limit.windowMs) {
+    entry = { start: now, count: 0 };
+    rateBuckets.set(key, entry);
+  }
+  entry.count++;
+  if (entry.count > limit.max) {
+    return { ok: false, retryAfter: Math.max(1, Math.ceil((entry.start + limit.windowMs - now) / 1000)) };
+  }
+  return { ok: true };
+}
+
+function checkRateLimit(bucket, req) {
+  const limit = RATE_LIMITS[bucket];
+  if (!limit) return { ok: true };
+  const now = Date.now();
+  const byIp = bumpRateBucket(`${bucket}:${rateLimitClientKey(req)}`, limit, now);
+  if (!byIp.ok) return byIp;
+  // Tope global además del tope por IP: la cabecera X-Forwarded-For se puede falsear.
+  return bumpRateBucket(`${bucket}:__global`, { windowMs: limit.windowMs, max: limit.globalMax }, now);
+}
+
+function rateLimited(res, result, message) {
+  sendApi(res, 429, { ok: false, error: message, retryAfter: result.retryAfter }, { 'Retry-After': String(result.retryAfter) });
+}
+
+const rateSweep = setInterval(() => {
+  const now = Date.now();
+  for (const [key, entry] of rateBuckets) {
+    const bucket = key.split(':')[0];
+    const limit = RATE_LIMITS[bucket];
+    if (!limit || now - entry.start >= limit.windowMs * 4) rateBuckets.delete(key);
+  }
+}, 60_000);
+if (rateSweep.unref) rateSweep.unref();
+
+// Cabeceras de seguridad para todas las respuestas (estáticas y de API).
+const SECURITY_HEADERS = {
+  'Content-Security-Policy': [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com https://*.freemilk.app",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' data: blob:",
+    "font-src 'self' data:",
+    "connect-src 'self' ws: wss: https://cloudflareinsights.com https://*.freemilk.app",
+    "worker-src 'self' blob:",
+    "frame-src 'self' blob: data:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'self' https://*.freemilk.app",
+  ].join('; '),
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'Permissions-Policy': 'camera=(), geolocation=(), microphone=(self), fullscreen=(self)',
+};
 
 function readJsonBody(req, limit = 262144) {
   return new Promise((resolve, reject) => {
@@ -1119,6 +1195,11 @@ async function handleAiApi(req, res, pathname, url) {
   }
   if (req.method !== 'POST') {
     sendApi(res, 405, { ok: false, error: 'Usa GET o POST en /api/ai.' });
+    return;
+  }
+  const limit = checkRateLimit('ai', req);
+  if (!limit.ok) {
+    rateLimited(res, limit, 'Demasiadas peticiones a la IA. Espera un momento y vuelve a intentarlo.');
     return;
   }
   let body;
@@ -1272,9 +1353,18 @@ function startLoadTestJob(raw) {
 }
 
 async function handleLoadTestApi(req, res, pathname, url) {
+  if (!apiOriginAllowed(req)) {
+    sendApi(res, 403, { ok: false, error: 'Origen no permitido para /api/loadtest.' });
+    return;
+  }
   if (req.method === 'GET') {
     const run = String(url?.searchParams?.get('run') || '').toLowerCase();
     if (run && run !== '0' && run !== 'false' && run !== 'off') {
+      const limit = checkRateLimit('loadtest', req);
+      if (!limit.ok) {
+        rateLimited(res, limit, 'Demasiadas pruebas de carga seguidas. Espera un momento.');
+        return;
+      }
       const params = {
         rooms: url.searchParams.get('rooms') ?? undefined,
         seconds: url.searchParams.get('seconds') ?? undefined,
@@ -1292,6 +1382,11 @@ async function handleLoadTestApi(req, res, pathname, url) {
   }
   if (req.method !== 'POST') {
     sendApi(res, 405, { ok: false, error: 'Usa GET o POST en /api/loadtest.' });
+    return;
+  }
+  const limit = checkRateLimit('loadtest', req);
+  if (!limit.ok) {
+    rateLimited(res, limit, 'Demasiadas pruebas de carga seguidas. Espera un momento.');
     return;
   }
   let body;
@@ -1336,6 +1431,12 @@ function serveApkDownload(req, res) {
 }
 
 const server = http.createServer((req, res) => {
+  // Toda respuesta sale con las cabeceras de seguridad.
+  const writeHead = res.writeHead.bind(res);
+  res.writeHead = (status, headers) => {
+    if (Array.isArray(headers)) return writeHead(status, headers);
+    return writeHead(status, { ...SECURITY_HEADERS, ...(headers || {}) });
+  };
   let pathname;
   let parsedUrl;
   try {
@@ -1363,6 +1464,12 @@ const server = http.createServer((req, res) => {
   }
   // Los guardados de sala no se sirven por HTTP: sólo los lee el servidor.
   if (pathname === '/saves' || pathname.startsWith('/saves/')) {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('404 · Void2D');
+    return;
+  }
+  // Los archivos y carpetas ocultos (.git, .gitignore, .env…) no se sirven por HTTP.
+  if (pathname.split('/').some((segment) => segment.startsWith('.'))) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('404 · Void2D');
     return;

@@ -17,6 +17,9 @@ export const Tile = Object.freeze({
   WoodFloor: 8,
   StoneFloor: 9,
   Wall: 10,
+  Mud: 11,
+  Lava: 12,
+  Swamp: 13,
 });
 
 export const TILE_DEFS = [
@@ -31,6 +34,9 @@ export const TILE_DEFS = [
   { id: 8, name: 'Suelo de madera', solid: false },
   { id: 9, name: 'Suelo de piedra', solid: false },
   { id: 10, name: 'Muro', solid: true, wall: true },
+  { id: 11, name: 'Lodo', solid: false, liquid: 'mud' },
+  { id: 12, name: 'Lava', solid: false, liquid: 'lava' },
+  { id: 13, name: 'Ciénaga', solid: false, liquid: 'swamp' },
 ];
 
 export function isSolidTile(tile) {

@@ -219,7 +219,7 @@ export class Studio {
       this.optimizer.onLog = (m) => this.log(m, 'warn');
       this.optimizer.onChange = () => { if (this.openState && this.rightTab === 'optimizer') this._renderOptimizer(); };
     }
-    this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId) });
+    this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId), storage: this.library.storage });
     this.projectVersions = this.versionStore.list();
     this.versionPreviewId = '';
     this.history = new History({
@@ -248,7 +248,7 @@ export class Studio {
   _bindProject(id) {
     this.projectId = id || '';
     this.store = new ProjectStore({ key: this.library.projectKey(this.projectId), storage: this.library.storage });
-    this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId) });
+    this.versionStore = new VersionStore({ key: this.library.versionsKey(this.projectId), storage: this.library.storage });
     this.projectVersions = this.versionStore.list();
     this.projects = this.library.list();
     this.game?.useProjectKeys?.({
@@ -1999,6 +1999,7 @@ export class Studio {
       resources: this._cloneJson(() => (this.resourceLibrary ? this.resourceLibrary.toJSON() : null)),
       blankScene: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getScene === 'function' ? this.game.getScene() : null)),
       dialogues: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getDialogues === 'function' ? this.game.getDialogues() : null)),
+      animationMachines: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getAnimationMachines === 'function' ? this.game.getAnimationMachines() : null)),
       ui: this.editor ? {
         layout: this.editor.uiLayoutText,
         hudTargets: [...(this.editor.hudTargets || [])],
@@ -2147,6 +2148,7 @@ export class Studio {
     }
     if (snapshot.resources && typeof snapshot.resources === 'object') {
       this.resourceLibrary = new ResourceLibrary(snapshot.resources);
+      this._syncAudioLibrary();
       if (this.openState && this.rightTab === 'resources') {
         const body = this._q('#studioRightBody');
         if (body) this._renderResources(body);
@@ -2163,6 +2165,10 @@ export class Studio {
       } catch (err) {
         this.log(`No se pudieron restaurar los diálogos: ${err.message}`, 'err');
       }
+    }
+    if (snapshot.animationMachines && this.isBlankProject() && typeof this.game?.setAnimationMachines === 'function') {
+      try { this.game.setAnimationMachines(snapshot.animationMachines); }
+      catch (err) { this.log(`No se pudieron restaurar las máquinas de animación: ${err.message}`, 'err'); }
     }
     if (snapshot.ui && this.editor) {
       const ui = snapshot.ui;
@@ -3266,19 +3272,31 @@ export class Studio {
     return typeof this.game?.engineCode === 'string' ? this.game.engineCode : '';
   }
 
-  _currentCustomModValue() {
+  _customModStorage() {
+    if (this.library?.storage) return this.library.storage;
+    try { if (typeof localStorage !== 'undefined') return localStorage; } catch (err) { /* sin almacenamiento */ }
+    return null;
+  }
+
+  _getCustomModCode() {
     try {
-      if (typeof localStorage !== 'undefined') return String(localStorage.getItem('probon.mod.custom') || '');
+      const storage = this._customModStorage();
+      return String(storage?.getItem('probon.mod.custom') || '');
     } catch (err) { /* sin almacenamiento */ }
     return '';
+  }
+
+  _currentCustomModValue() {
+    return this._getCustomModCode();
   }
 
   _setCustomModCode(code) {
     const text = typeof code === 'string' ? code : '';
     try {
-      if (typeof localStorage !== 'undefined') {
-        if (text) localStorage.setItem('probon.mod.custom', text);
-        else localStorage.removeItem('probon.mod.custom');
+      const storage = this._customModStorage();
+      if (storage) {
+        if (text) storage.setItem('probon.mod.custom', text);
+        else storage.removeItem('probon.mod.custom');
       }
     } catch (err) { /* ignorar */ }
     if (!this.mods) return;
@@ -3314,7 +3332,15 @@ export class Studio {
     this.resourceSelectedId = '';
     this.resourceDeleteId = '';
     this.resourceReplacementId = '';
+    this._syncAudioLibrary(lib.items);
     return lib;
+  }
+
+  // Los sonidos de la biblioteca de recursos se cargan en el sistema de audio
+  // (por id y por nombre) para poder reproducirlos con play/playAt/playMusicTrack.
+  _syncAudioLibrary(items = this.resourceLibrary?.items) {
+    if (!this.audio || typeof this.audio.setSoundLibrary !== 'function') return 0;
+    try { return this.audio.setSoundLibrary(Array.isArray(items) ? items : []); } catch (err) { return 0; }
   }
 
   _atlasImportsForProject(project, lib) {
@@ -3378,6 +3404,7 @@ export class Studio {
 
   _touchedResources(label = '') {
     if (label) this._recordHistory(label, 'recursos');
+    this._syncAudioLibrary();
     this.onLive?.();
     this._refreshResourcesPanel();
   }
@@ -4422,7 +4449,7 @@ export class Studio {
     let data = null;
     try { data = JSON.parse(JSON.stringify(this.game.data)); } catch (err) { data = null; }
     let customMod = '';
-    try { customMod = localStorage.getItem('probon.mod.custom') || ''; } catch (err) { customMod = ''; }
+    try { customMod = this._getCustomModCode(); } catch (err) { customMod = ''; }
     const mode = normalizeProjectMode(this.game?.mode);
     let resourcesJson = defaultResourceLibrary();
     let atlasImports = this.editor?.getAtlasImports?.() || [];
@@ -4468,6 +4495,7 @@ export class Studio {
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
       project.dialogues = typeof this.game.getDialogues === 'function' ? this.game.getDialogues() : emptyDialogueLibrary();
+      project.animationMachines = typeof this.game.getAnimationMachines === 'function' ? this.game.getAnimationMachines() : {};
       project.customMod = '';
     }
     return project;
@@ -5293,8 +5321,11 @@ export class Studio {
       if (this.mods) {
         const customMod = typeof project.customMod === 'string' ? project.customMod : '';
         try {
-          if (customMod) localStorage.setItem('probon.mod.custom', customMod);
-          else localStorage.removeItem('probon.mod.custom');
+          const storage = this._customModStorage();
+          if (storage) {
+            if (customMod) storage.setItem('probon.mod.custom', customMod);
+            else storage.removeItem('probon.mod.custom');
+          }
         } catch (err) { /* ignorar */ }
         if (customMod) {
           if (this.mods.get('custom')) this.mods.reload('custom', customMod);
@@ -5330,6 +5361,10 @@ export class Studio {
       if (blank && typeof this.game?.setDialogues === 'function') {
         try { this.game.setDialogues(project.dialogues || emptyDialogueLibrary()); }
         catch (err) { this.log(`No se pudieron aplicar los diálogos del proyecto: ${err.message}`, 'err'); }
+      }
+      if (blank && typeof this.game?.setAnimationMachines === 'function') {
+        try { this.game.setAnimationMachines(project.animationMachines || {}); }
+        catch (err) { this.log(`No se pudieron aplicar las máquinas de animación: ${err.message}`, 'err'); }
       }
       if (blank && this.dialogueEditor) {
         try { this.dialogueEditor.setState(project.dialogues || emptyDialogueLibrary()); }
