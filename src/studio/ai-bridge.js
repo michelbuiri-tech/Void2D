@@ -50,7 +50,7 @@ function findSceneObject2D(game, ref) {
     || null;
 }
 
-const COMMAND_DEFS = {
+export const COMMAND_DEFS = {
   create_item: {
     summary: 'Crea o actualiza un ítem del juego (sin tocar código).',
     args: { id: 'string', name: 'string', kind: 'resource|food|weapon|tool|building', value: 'number opcional', hotbar: 'boolean opcional' },
@@ -702,16 +702,9 @@ export class AIBridge {
     return parts.join('\n');
   }
 
-  async request(providerId, roleId, task, options = {}) {
-    const rid = this.roles[roleId] ? roleId : 'creador';
-    const role = this.getRole(rid);
+  // Envía mensajes al puente /api/ai y devuelve el texto de la respuesta.
+  async chat(providerId, messages, options = {}) {
     const provider = this.getProvider(providerId);
-    const order = text(task, 1000) || 'Crea contenido inicial para el juego usando las herramientas del motor.';
-    const codeSection = this._codeSection('Código actual en Código del motor (puedes reemplazarlo con write_code o ejecutarlo con run_code):');
-    const messages = [
-      { role: 'system', content: this.buildSystemPrompt(rid) },
-      { role: 'user', content: `Orden del usuario: ${order}${codeSection ? `\n\n${codeSection}` : ''}` },
-    ];
     let res;
     try {
       res = await fetch('/api/ai', {
@@ -719,21 +712,31 @@ export class AIBridge {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           provider: provider.id,
-          role: rid,
-          messages,
+          messages: Array.isArray(messages) ? messages : [],
           model: text(options.model, 120),
         }),
       });
     } catch (err) {
       throw new Error('No hay servidor Void2D para la conexión directa; usa el prompt manual.');
     }
-    void role;
     let data = null;
     try { data = await res.json(); } catch (err) { throw new Error(`El servidor Void2D respondió ${res.status} sin JSON.`); }
     if (!data || !data.ok) {
       throw new Error(data?.message || data?.error || 'La IA externa no está configurada en el servidor.');
     }
     return data.content || '';
+  }
+
+  async request(providerId, roleId, task, options = {}) {
+    const rid = this.roles[roleId] ? roleId : 'creador';
+    const provider = this.getProvider(providerId);
+    const order = text(task, 1000) || 'Crea contenido inicial para el juego usando las herramientas del motor.';
+    const codeSection = this._codeSection('Código actual en Código del motor (puedes reemplazarlo con write_code o ejecutarlo con run_code):');
+    const messages = [
+      { role: 'system', content: this.buildSystemPrompt(rid) },
+      { role: 'user', content: `Orden del usuario: ${order}${codeSection ? `\n\n${codeSection}` : ''}` },
+    ];
+    return this.chat(provider.id, messages, options);
   }
 
   async serverStatus() {

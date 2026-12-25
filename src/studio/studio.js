@@ -14,6 +14,7 @@ import { ShaderGraph } from './shader-graph.js';
 import { DialogueEditor } from './dialogue-editor.js';
 import { emptyDialogueLibrary } from '../core/dialogues.js';
 import { AIBridge } from './ai-bridge.js';
+import { AIFlow, describeFlowChange } from './ai-flow.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE, ENGINE_CODE_FILE } from './engine-code.js';
 import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
 import {
@@ -73,6 +74,7 @@ import { APP_VERSION } from '../ui/app-install.js';
 
 const RIGHT_TABS = [
   ['ia', 'IA'],
+  ['flow', 'Flujo IA'],
   ['inspector', 'Inspector'],
   ['extensions', 'Extensiones'],
   ['gallery', 'Galería'],
@@ -202,6 +204,12 @@ export class Studio {
       graph: this.graph, gallery: this.gallery, studio: this,
     });
     this.aiBridge = new AIBridge({ studio: this });
+    this.aiFlow = new AIFlow({
+      studio: this,
+      onChange: () => this._refreshAiFlow(),
+      notify: (m) => this.onToast?.(m),
+    });
+    this._flowAiStatus = null;
     this.engineCode = new EngineCode({ studio: this, storage: this.library?.storage || undefined });
     this.engineCode.onChange = () => this._syncEngineCodeUi();
     this.engineCode.onRun = (res) => {
@@ -726,6 +734,7 @@ export class Studio {
     else if (tab === 'resources') this._renderResources(body);
     else if (tab === 'extensions') this._renderExtensions(body);
     else if (tab === 'ia') this._renderAi(body);
+    else if (tab === 'flow') this._renderAiFlow(body);
     else if (tab === 'inspector') this._renderInspector(body);
     else if (tab === 'gallery') {
       this.gallery.mount(body, { onSaveProject: () => this.saveAll() });
@@ -2839,6 +2848,224 @@ export class Studio {
     box.scrollTop = box.scrollHeight;
   }
 
+  _flowStateLabel(state) {
+    return { idle: 'Listo', running: 'Ejecutando', paused: 'Pausado', done: 'Terminado', stopped: 'Detenido', error: 'Error' }[state] || String(state || 'Listo');
+  }
+
+  _flowStepStatusLabel(status) {
+    return { pensando: 'consultando IA', ejecutando: 'ejecutando', ok: 'ok', parcial: 'con errores', error: 'error' }[status] || String(status || '');
+  }
+
+  _refreshFlowProviderStatus() {
+    const el = this._q('#flowProviderStatus');
+    if (!el || !this.aiFlow) return;
+    const provider = this.aiBridge?.getProvider?.(this.aiFlow.provider);
+    if (!provider) { el.textContent = ''; return; }
+    if (!this._flowAiStatus) { el.textContent = `Proveedor ${provider.name}: comprobando /api/ai…`; return; }
+    const st = this._flowAiStatus;
+    if (!st.ok || !st.providers) {
+      el.textContent = `${provider.name}: sin respuesta de /api/ai. Configura ${provider.env} en el servidor para lanzarlo directo.`;
+      return;
+    }
+    const info = st.providers[provider.id];
+    el.textContent = info?.configured
+      ? `${provider.name}: listo en /api/ai.`
+      : `${provider.name}: sin configurar en el servidor (${provider.env}).`;
+  }
+
+  _flowStepEl(step) {
+    const card = document.createElement('div');
+    card.className = `flow-step ${step.status || 'pensando'}`;
+    const head = document.createElement('div');
+    head.className = 'flow-step-head';
+    const title = document.createElement('strong');
+    title.textContent = `Paso ${step.n}`;
+    const state = document.createElement('span');
+    state.className = `pill${step.status === 'ok' ? ' good' : step.status === 'error' ? ' bad' : ''}`;
+    state.textContent = this._flowStepStatusLabel(step.status);
+    const time = document.createElement('small');
+    time.textContent = fmtTime(step.finishedAt || step.startedAt);
+    head.append(title, state, time);
+    card.appendChild(head);
+    if (step.status === 'pensando') {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = `Consultando a ${this.aiFlow.providerName(step.provider || this.aiFlow.provider)}…`;
+      card.appendChild(p);
+    }
+    if (step.reply) {
+      const p = document.createElement('p');
+      p.className = 'flow-step-reply';
+      p.textContent = step.reply;
+      card.appendChild(p);
+    }
+    if (step.error) {
+      const p = document.createElement('p');
+      p.className = 'flow-step-error';
+      p.textContent = step.error;
+      card.appendChild(p);
+    }
+    if (Array.isArray(step.results) && step.results.length) {
+      const list = document.createElement('div');
+      list.className = 'flow-results';
+      for (const r of step.results) {
+        const row = document.createElement('div');
+        row.className = `flow-result ${r.ok ? 'ok' : 'err'}`;
+        const line = document.createElement('div');
+        const cmd = document.createElement('code');
+        cmd.textContent = r.command || 'orden';
+        const status = document.createElement('b');
+        status.textContent = r.ok ? ' OK' : ' ERROR';
+        line.append(cmd, status);
+        if (r.message) line.appendChild(document.createTextNode(` · ${r.message}`));
+        row.appendChild(line);
+        if (r.line) {
+          const raw = document.createElement('div');
+          raw.className = 'flow-result-line';
+          raw.textContent = `> ${r.line}`;
+          row.appendChild(raw);
+        }
+        const change = describeFlowChange(r.changed);
+        if (change) {
+          const changed = document.createElement('div');
+          changed.className = 'flow-result-change';
+          changed.textContent = `Cambió: ${change}`;
+          row.appendChild(changed);
+        }
+        list.appendChild(row);
+      }
+      card.appendChild(list);
+    }
+    if (Array.isArray(step.changes) && step.changes.length) {
+      const changes = document.createElement('div');
+      changes.className = 'flow-step-changes';
+      changes.textContent = `Cambios del paso: ${step.changes.join(' · ')}`;
+      card.appendChild(changes);
+    }
+    if (step.saved) {
+      const saved = document.createElement('div');
+      saved.className = 'flow-step-saved';
+      saved.textContent = 'Proyecto guardado tras este paso.';
+      card.appendChild(saved);
+    }
+    return card;
+  }
+
+  _refreshAiFlow() {
+    if (!this.openState || this.rightTab !== 'flow') return;
+    const body = this._q('#studioRightBody');
+    const flow = this.aiFlow;
+    if (!body || !flow) return;
+    const stateEl = body.querySelector('#flowState');
+    if (stateEl) {
+      stateEl.textContent = this._flowStateLabel(flow.state);
+      stateEl.className = `pill${flow.state === 'running' || flow.state === 'done' ? ' good' : flow.state === 'error' ? ' bad' : ''}`;
+    }
+    const startBtn = body.querySelector('#flowStart');
+    const pauseBtn = body.querySelector('#flowPause');
+    const resumeBtn = body.querySelector('#flowResume');
+    const stopBtn = body.querySelector('#flowStop');
+    if (startBtn) startBtn.disabled = flow.active;
+    if (pauseBtn) pauseBtn.disabled = flow.state !== 'running';
+    if (resumeBtn) resumeBtn.disabled = flow.state !== 'paused';
+    if (stopBtn) stopBtn.disabled = !flow.active;
+    const progress = body.querySelector('#flowProgress');
+    if (progress) {
+      const parts = [`${flow.steps.length} paso${flow.steps.length === 1 ? '' : 's'}`, this._flowStateLabel(flow.state), flow.providerName(flow.provider)];
+      if (flow.version?.name) parts.push(`versión: ${flow.version.name}`);
+      progress.textContent = flow.state === 'idle' && !flow.steps.length ? 'Sin iniciar.' : parts.join(' · ');
+    }
+    const reasonEl = body.querySelector('#flowReason');
+    if (reasonEl) {
+      reasonEl.style.display = flow.reason ? '' : 'none';
+      reasonEl.textContent = flow.reason ? `Estado: ${flow.reason}` : '';
+    }
+    const eventsEl = body.querySelector('#flowEvents');
+    if (eventsEl) {
+      eventsEl.innerHTML = '';
+      const events = flow.events.slice(-6);
+      if (!events.length) {
+        const p = document.createElement('div');
+        p.className = 'muted';
+        p.textContent = 'Sin eventos todavía.';
+        eventsEl.appendChild(p);
+      } else {
+        for (const ev of events) {
+          const row = document.createElement('div');
+          row.className = ev.kind === 'ok' ? 'ok' : ev.kind === 'err' ? 'err' : ev.kind === 'warn' ? 'warn' : '';
+          row.textContent = `${fmtTime(ev.ts)} · ${ev.text}`;
+          eventsEl.appendChild(row);
+        }
+        eventsEl.scrollTop = eventsEl.scrollHeight;
+      }
+    }
+    const logEl = body.querySelector('#flowLog');
+    if (logEl) {
+      logEl.innerHTML = '';
+      if (!flow.steps.length) {
+        const p = document.createElement('p');
+        p.className = 'muted';
+        p.textContent = 'La bitácora aparecerá aquí paso a paso, con estado, mensaje y qué cambió.';
+        logEl.appendChild(p);
+      } else {
+        for (const step of flow.steps) logEl.appendChild(this._flowStepEl(step));
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+    }
+    this._refreshFlowProviderStatus();
+  }
+
+  _renderAiFlow(body) {
+    const flow = this.aiFlow;
+    if (!flow) { body.innerHTML = '<p class="muted">Flujo IA no disponible.</p>'; return; }
+    const providers = this.aiBridge?.providers || [];
+    body.innerHTML = `
+      <div class="studio-panel-head">
+        <div><strong>FLUJO IA</strong><small>Objetivo completo sin estar pendiente</small></div>
+        <span class="pill" id="flowState">${esc(this._flowStateLabel(flow.state))}</span>
+      </div>
+      <p class="muted">Escribe un objetivo y lánzalo: el motor crea una versión antes de empezar, envía el objetivo, el estado compacto del proyecto y el catálogo de la consola a la IA configurada, ejecuta cada orden en la consola o el puente de IA, le devuelve los resultados y repite hasta terminar o llegar al límite. Guarda el proyecto tras cada paso y se pausa si los errores se repiten.</p>
+      <div class="field-row"><label>Objetivo</label><textarea id="flowObjective" class="json-editor" style="min-height:92px" spellcheck="false" placeholder="Ej.: Crea un nivel con una puerta, un objeto interactivo, un ítem nuevo y un script que lo use todo.">${esc(flow.draftObjective || flow.objective || '')}</textarea></div>
+      <div class="field-row"><label>IA</label><select id="flowProvider" aria-label="IA del flujo">${providers.map((p) => `<option value="${esc(p.id)}"${p.id === flow.provider ? ' selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div>
+      <p class="muted" id="flowProviderStatus">Proveedor: comprobando /api/ai…</p>
+      <div class="tool-row">
+        <button type="button" class="btn accent small" id="flowStart" data-focusable>Iniciar flujo</button>
+        <button type="button" class="btn ghost small" id="flowPause" data-focusable>Pausar</button>
+        <button type="button" class="btn ghost small" id="flowResume" data-focusable>Reanudar</button>
+        <button type="button" class="btn ghost small" id="flowStop" data-focusable>Detener</button>
+      </div>
+      <div class="tool-row"><span class="muted" id="flowProgress">Sin iniciar.</span></div>
+      <p class="muted flow-reason" id="flowReason" style="display:none"></p>
+      <div id="flowEvents" class="log-list" style="max-height:110px" aria-live="polite"></div>
+      <div id="flowLog" class="flow-log" aria-live="polite"></div>
+    `;
+    const objEl = body.querySelector('#flowObjective');
+    objEl?.addEventListener('input', () => { flow.draftObjective = objEl.value; });
+    const providerEl = body.querySelector('#flowProvider');
+    providerEl?.addEventListener('change', () => {
+      flow.provider = providerEl.value;
+      this._refreshFlowProviderStatus();
+    });
+    body.querySelector('#flowStart')?.addEventListener('click', () => {
+      if (objEl) flow.draftObjective = objEl.value;
+      const res = flow.start(objEl?.value || '', providerEl?.value || flow.provider);
+      if (!res.ok) this.onToast(res.message);
+      this._refreshAiFlow();
+    });
+    body.querySelector('#flowPause')?.addEventListener('click', () => { flow.pause(); });
+    body.querySelector('#flowResume')?.addEventListener('click', () => { flow.resume(); });
+    body.querySelector('#flowStop')?.addEventListener('click', () => { flow.stop(); });
+    this._flowAiStatus = null;
+    this._refreshAiFlow();
+    this.aiBridge?.serverStatus?.().then((st) => {
+      this._flowAiStatus = st && typeof st === 'object' ? st : { ok: false };
+      this._refreshFlowProviderStatus();
+    }).catch(() => {
+      this._flowAiStatus = { ok: false };
+      this._refreshFlowProviderStatus();
+    });
+  }
+
   _renderAi(body) {
     if (!this.aiMessages.length) {
       this.aiMessages.push({ role: 'assistant', text: 'Soy el copiloto IA local de Void2D, conectado al grafo de nodos, al runtime y a la galería pixel. Puedo cambiar clima/hora, crear colonos o limos, dar ítems, añadir/conectar nodos, pintar sprites y optimizar para 60 FPS. Prueba: «pon tormenta», «pinta un árbol», «crea un colono», «optimiza 60 FPS».' });
@@ -4554,7 +4781,8 @@ export class Studio {
     return project;
   }
 
-  saveAll() {
+  saveAll(options = {}) {
+    const quiet = !!options.quiet;
     let worldOk = this.game.save(true);
     const project = this.buildProject();
     // Si aún no hay proyecto en la biblioteca, el primer guardado lo crea.
@@ -4579,8 +4807,8 @@ export class Studio {
     const saved = this.library.save(this.projectId, project);
     if (saved) {
       this.projects = this.library.list();
-      this.log(`Proyecto «${project.name}» guardado en este dispositivo (assets, atlas externos, grafo, galería, datos, UI, shader, mods y versiones).`, 'ok');
-      this.onToast(worldOk ? `Proyecto «${project.name}» y partida guardados.` : `Proyecto «${project.name}» guardado; la partida no se pudo guardar.`);
+      if (!quiet) this.log(`Proyecto «${project.name}» guardado en este dispositivo (assets, atlas externos, grafo, galería, datos, UI, shader, mods y versiones).`, 'ok');
+      if (!quiet) this.onToast(worldOk ? `Proyecto «${project.name}» y partida guardados.` : `Proyecto «${project.name}» guardado; la partida no se pudo guardar.`);
       this.onLive();
     } else {
       const err = this.library.lastError || this.store.lastError || 'error';

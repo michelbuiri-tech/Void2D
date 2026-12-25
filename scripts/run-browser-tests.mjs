@@ -174,12 +174,75 @@ try {
     console.log(`FALLO · /api/planner: ${err.message || err}`);
     annotate(`/api/planner: ${err.message || err}`);
   }
+  // Flujo IA: versión previa, ejecución, guardado y fin en dos pasos simulados
+  // con el bucle real del Studio (la petición a /api/ai se sustituye por una mock).
+  let flowOk = false;
+  try {
+    const appReady = await page.evaluate(() => !!(window.__void2d && window.__void2d.ready)).catch(() => false);
+    if (!appReady) {
+      flowOk = true;
+      console.log('OMITIDA · Flujo IA: la app no arrancó en headless');
+    } else {
+      const flowReport = await page.evaluate(async () => {
+        const studio = window.__void2d.studio;
+        const flow = studio && studio.aiFlow;
+        if (!flow) return { ok: false, error: 'sin aiFlow en Studio' };
+        const origRequest = flow.request;
+        const origVersion = flow.createVersion;
+        const origSave = flow.save;
+        let versions = 0;
+        let saves = 0;
+        const seen = [];
+        flow.createVersion = (name) => { versions++; return { id: 'ver_ci', name }; };
+        flow.save = () => { saves++; return true; };
+        const answers = [
+          '```json\n{"reply":"Consulto el estado","commands":[{"command":"console","args":{"line":"stats"}}],"done":false}\n```',
+          '{"reply":"Objetivo terminado","commands":[],"done":true}',
+        ];
+        flow.request = async (provider, messages) => {
+          seen.push({ provider, msgs: Array.isArray(messages) ? messages.length : 0 });
+          return answers.shift() || '{"reply":"fin","commands":[],"done":true}';
+        };
+        try {
+          const started = flow.start('Prueba de flujo IA en CI', 'freebuff');
+          if (!started.ok) return { ok: false, error: started.message };
+          const deadline = performance.now() + 5000;
+          while (flow.active && performance.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+          const step1 = flow.steps[0];
+          return {
+            ok: flow.state === 'done' && versions === 1 && saves >= 1
+              && flow.steps.length === 2
+              && !!step1 && step1.results.length === 1 && step1.results[0].ok === true
+              && seen.length === 2 && seen[0].provider === 'freebuff' && seen[0].msgs >= 2,
+            state: flow.state,
+            versions,
+            saves,
+            steps: flow.steps.length,
+            results: step1 ? step1.results.length : 0,
+            error: flow.reason || (step1 && step1.error) || '',
+          };
+        } finally {
+          flow.request = origRequest;
+          flow.createVersion = origVersion;
+          flow.save = origSave;
+        }
+      });
+      flowOk = !!flowReport && flowReport.ok === true;
+      console.log(flowOk ? 'OK · Flujo IA: ejecuta pasos, guarda tras cada uno y crea versión previa' : `FALLO · Flujo IA: ${JSON.stringify(flowReport)}`);
+      if (!flowOk) annotate(`Flujo IA: ${JSON.stringify(flowReport).slice(0, 400)}`);
+    }
+  } catch (err) {
+    console.log(`FALLO · Flujo IA: ${err.message || err}`);
+    annotate(`Flujo IA: ${err.message || err}`);
+  }
   if (pageErrors.length) {
     console.log(`\nErrores de la página (${pageErrors.length}):`);
     for (const err of pageErrors.slice(0, 20)) console.log(err);
   }
   await browser.close();
-  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk) process.exit(1);
+  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk || !flowOk) process.exit(1);
 } catch (err) {
   const detail = err && err.stack ? err.stack : err;
   console.error(`No se pudieron ejecutar las pruebas del navegador: ${detail}`);

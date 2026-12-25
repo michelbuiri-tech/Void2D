@@ -28,6 +28,10 @@ import { Engine, FIXED_STEP } from '../engine.js';
 import { Input } from '../core/input.js';
 import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { parseAIResponse, AI_ROLES, AIBridge } from '../studio/ai-bridge.js';
+import {
+  AIFlow, AI_FLOW_LIMITS, parseFlowResponse, normalizeFlowCommands, buildFlowSystemPrompt,
+  executeFlowCommand, consoleLineFromCommand, diffFlowState,
+} from '../studio/ai-flow.js';
 import { EngineCode } from '../studio/engine-code.js';
 import { SDFFont } from '../ui/sdf-font.js';
 import { PixelGallery } from '../studio/pixel-gallery.js';
@@ -12630,6 +12634,92 @@ export function runTests(engine = null, game = null) {
     }
     if (targetWorld.getTile(2, 2) !== Tile.Wall) return 'el juego exportado no aplicó los tiles pintados';
     void calls;
+    return true;
+  });
+
+  test('flujo IA: lee respuestas JSON de FreeMilk, FreeBuff y otra IA y arma el prompt', () => {
+    const raw = parseFlowResponse('{"reply":"Listo","commands":[{"command":"console","args":{"line":"item add cristal Cristal"}}],"done":false}', 'freemilk');
+    if (raw.reply !== 'Listo' || raw.commands.length !== 1 || raw.commands[0].args.line !== 'item add cristal Cristal' || raw.done) {
+      return `no parseó el JSON directo de FreeMilk: ${JSON.stringify(raw)}`;
+    }
+    const fenced = parseFlowResponse('Aquí tienes el plan:\n```json\n{"reply":"Creo el nivel","commands":["scene create Nivel 2"],"finished":true}\n```\nGracias.', 'freebuff');
+    if (!fenced.done || fenced.commands.length !== 1 || fenced.commands[0].command !== 'console' || fenced.commands[0].args.line !== 'scene create Nivel 2') {
+      return `no aceptó el JSON en bloque de FreeBuff: ${JSON.stringify(fenced)}`;
+    }
+    const wrapped = parseFlowResponse('texto antes {"message":"Hecho","commands":[{"cmd":"scene","args":{"line":"create Nivel 3"}}],"complete":true} texto después', 'custom');
+    if (wrapped.reply !== 'Hecho' || !wrapped.done || wrapped.commands[0].command !== 'scene') return 'no aceptó el JSON rodeado de texto';
+    const doubled = parseFlowResponse(JSON.stringify(JSON.stringify({ reply: 'Doble', commands: [], done: true })), 'freebuff');
+    if (doubled.reply !== 'Doble' || !doubled.done || doubled.commands.length) return 'no aceptó un JSON codificado como cadena';
+    let invalid = null;
+    try { parseFlowResponse('sin json aquí', 'freemilk'); } catch (err) { invalid = err.message; }
+    if (!invalid) return 'debería rechazar una respuesta sin JSON';
+    if (normalizeFlowCommands([{ command: '' }, null]).length !== 0) return 'aceptó comandos vacíos';
+    if (normalizeFlowCommands(Array.from({ length: 40 }, () => ({ command: 'console', args: { line: 'stats' } }))).length !== AI_FLOW_LIMITS.maxCommandsPerStep) {
+      return 'no respetó el límite de órdenes por paso';
+    }
+    const promptMilk = buildFlowSystemPrompt({ providerId: 'freemilk' });
+    if (!promptMilk.includes('FreeMilk') || !promptMilk.includes('CATÁLOGO DE LA CONSOLA') || !promptMilk.includes('scene create Nivel 2') || !promptMilk.includes('ej.:')) {
+      return 'el prompt de FreeMilk no incluye instrucciones, catálogo con parámetros y ejemplos';
+    }
+    const promptBuff = buildFlowSystemPrompt({ providerId: 'freebuff' });
+    if (!promptBuff.includes('FreeBuff') || !promptBuff.includes('```json')) return 'el prompt de FreeBuff no adapta el formato';
+    const promptCustom = buildFlowSystemPrompt({ providerId: 'custom' });
+    if (!promptCustom.includes('Otra IA')) return 'el prompt de otra IA no se adapta';
+    return true;
+  });
+
+  test('flujo IA: ejecuta órdenes de consola o del puente con resultado estructurado', () => {
+    if (consoleLineFromCommand('scene', { line: 'create Nivel 2' }) !== 'scene create Nivel 2') return 'no armó la línea de consola';
+    if (consoleLineFromCommand('item', { line: 'item add cristal Cristal' }) !== 'item add cristal Cristal') return 'duplicó el comando en la línea';
+    const built = consoleLineFromCommand('item', { action: 'add', id: 'cristal', name: 'Cristal', stack: 99 });
+    if (!built.startsWith('item add cristal Cristal')) return `no convirtió los argumentos a línea: ${built}`;
+    const calls = [];
+    const studio = {
+      editor: {
+        executeCommand(line) {
+          calls.push(line);
+          if (line.includes('roto')) return { ok: false, message: 'ingrediente desconocido', line, changed: null };
+          return { ok: true, message: 'orden aplicada', line, data: { hecho: true }, changed: { type: 'items', id: 'cristal' } };
+        },
+      },
+      aiBridge: null,
+    };
+    const okRes = executeFlowCommand(studio, { command: 'console', args: { line: 'item add cristal Cristal' } });
+    if (!okRes.ok || okRes.message !== 'orden aplicada' || !okRes.changed || okRes.changed.id !== 'cristal' || !okRes.data?.hecho) {
+      return `no conservó el resultado estructurado: ${JSON.stringify(okRes)}`;
+    }
+    const direct = executeFlowCommand(studio, { command: 'scene', args: { line: 'create Nivel 2' } });
+    if (!direct.ok || calls[calls.length - 1] !== 'scene create Nivel 2') return 'no ejecutó una orden directa de consola';
+    const fail = executeFlowCommand(studio, { command: 'console', args: { line: 'recipe add roto' } });
+    if (fail.ok !== false || !fail.message.includes('ingrediente')) return 'no marcó el error de la consola';
+    const unknown = executeFlowCommand(studio, { command: 'inventado', args: {} });
+    if (unknown.ok !== false || !unknown.message.includes('desconocido')) return 'no rechazó un comando desconocido';
+    const diffs = diffFlowState({ resumen: { items: 1, nodosUI: 2 } }, { resumen: { items: 2, nodosUI: 2 } });
+    if (diffs.length !== 1 || !diffs[0].includes('items') || !diffs[0].includes('→')) return 'no describió qué cambió entre estados';
+    return true;
+  });
+
+  test('flujo IA: crea versión antes de empezar, pausa, reanuda y detiene', () => {
+    let versionName = '';
+    const flow = new AIFlow({
+      provider: 'freemilk',
+      createVersion: (name) => { versionName = name; return { id: 'ver_flujo', name }; },
+      save: () => true,
+      getState: () => ({ proyecto: 'Demo', resumen: { items: 0 } }),
+      execute: () => ({ ok: true, message: 'ok' }),
+      request: () => new Promise(() => {}),
+    });
+    if (flow.start('').ok) return 'aceptó un objetivo vacío';
+    const started = flow.start('Crea un nivel con una puerta', 'freebuff');
+    if (!started.ok || flow.state !== 'running' || flow.steps.length !== 1 || flow.steps[0].status !== 'pensando') {
+      return `no arrancó el flujo: ${JSON.stringify({ state: flow.state, steps: flow.steps.length })}`;
+    }
+    if (!versionName.includes('Antes de flujo IA') || !flow.version || flow.version.id !== 'ver_flujo') return 'no creó la versión antes de empezar';
+    if (flow.start('Otro objetivo').ok) return 'permitió dos flujos a la vez';
+    if (!flow.pause() || flow.state !== 'paused') return 'no pausó el flujo';
+    if (!flow.resume() || flow.state !== 'running') return 'no reanudó el flujo';
+    if (!flow.stop() || flow.state !== 'stopped' || flow.active) return 'no detuvo el flujo';
+    if (flow.pause() || flow.resume() || flow.stop()) return 'aceptó controles en estado detenido';
     return true;
   });
 
