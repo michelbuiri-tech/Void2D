@@ -325,12 +325,125 @@ try {
     console.log(`FALLO · Flujo IA manual: ${err.message || err}`);
     annotate(`Flujo IA manual: ${err.message || err}`);
   }
+  // Trabajos externos (sesiones de trabajo) por HTTP y MCP: crear trabajo,
+  // leer contexto del motor, ejecutar una orden de consola en la app abierta
+  // con su bitácora, esperar resultado con data/changed, terminar y tarjeta.
+  let flowExternalOk = false;
+  try {
+    const appReady = await page.evaluate(() => !!(window.__void2d && window.__void2d.ready)).catch(() => false);
+    if (!appReady) {
+      flowExternalOk = true;
+      console.log('OMITIDA · Trabajos externos: la app no arrancó en headless');
+    } else {
+      const jobReport = await page.evaluate(async () => {
+        const studio = window.__void2d.studio;
+        const fetchJson = async (url, opts = {}) => {
+          try {
+            const res = await fetch(url, opts);
+            const data = await res.json().catch(() => null);
+            return { status: res.status, data };
+          } catch (err) { return { status: 0, error: String(err?.message || err) }; }
+        };
+        const waitFor = async (fn, ms = 7000) => {
+          const end = performance.now() + ms;
+          while (performance.now() < end) {
+            const value = await fn();
+            if (value) return value;
+            await new Promise((resolve) => setTimeout(resolve, 60));
+          }
+          return null;
+        };
+        const created = await fetchJson('/api/planner/jobs', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ objective: 'Prueba de trabajo externo CI', provider: 'FreeBuff' }),
+        });
+        if (created.status !== 200 || !created.data?.id) return { ok: false, error: 'no creó el trabajo', detail: created };
+        const jobId = created.data.id;
+        const ctx = await waitFor(async () => {
+          const r = await fetchJson(`/api/planner/jobs/${jobId}/context`);
+          return r.data && r.data.pending === false && r.data.project
+            && Array.isArray(r.data.consoleCatalog) && r.data.consoleCatalog.length > 0 ? r.data : null;
+        }, 9000);
+        if (!ctx) return { ok: false, error: 'la app no publicó el contexto del motor' };
+        const order = await fetchJson(`/api/planner/jobs/${jobId}/orders`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ line: 'item add prueba_job_ci Prueba stack=1' }),
+        });
+        if (order.status !== 200 || !order.data?.id) return { ok: false, error: 'no encoló la orden', detail: order };
+        const resultsRes = await fetchJson(`/api/planner/jobs/${jobId}/results?after=0&wait=7000`);
+        const first = resultsRes.data?.results?.[0];
+        if (resultsRes.status !== 200 || !first || first.ok !== true) {
+          return { ok: false, error: 'no llegó el resultado de la app', detail: resultsRes };
+        }
+        if (!first.changed || first.changed.id !== 'prueba_job_ci') {
+          return { ok: false, error: 'el resultado no conserva changed estructurado', first };
+        }
+        const logged = await waitFor(() => {
+          const job = studio?.externalJobs?.get?.(jobId);
+          return job && Array.isArray(job.steps) && job.steps.length >= 1 ? job : null;
+        }, 3000);
+        if (!logged) return { ok: false, error: 'la app no anotó el paso en la bitácora de trabajos externos' };
+        const ctx2 = await waitFor(async () => {
+          const r = await fetchJson(`/api/planner/jobs/${jobId}/context`);
+          return r.data && r.data.project && JSON.stringify(r.data.project).includes('prueba_job_ci') ? r.data : null;
+        }, 4000);
+        if (!ctx2) return { ok: false, error: 'el contexto no se actualizó tras la orden' };
+        const finished = await fetchJson(`/api/planner/jobs/${jobId}/finish`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ status: 'done', message: 'Prueba terminada' }),
+        });
+        const detail = await fetchJson(`/api/planner/jobs/${jobId}`);
+        if (finished.status !== 200 || detail.data?.job?.status !== 'done') {
+          return { ok: false, error: 'no marcó el trabajo como terminado', finished, detail };
+        }
+        const init = await fetchJson('/api/mcp', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'ci', version: '1' } } }),
+        });
+        const tools = await fetchJson('/api/mcp', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+        });
+        const statusCall = await fetchJson('/api/mcp', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'void2d_status', arguments: {} } }),
+        });
+        const toolNames = Array.isArray(tools.data?.result?.tools) ? tools.data.result.tools.map((t) => t.name) : [];
+        const mcpOk = init.data?.result?.serverInfo?.name === 'void2d-probon'
+          && toolNames.includes('void2d_create_job')
+          && toolNames.includes('void2d_get_context')
+          && toolNames.includes('void2d_send_order')
+          && toolNames.includes('void2d_wait_results')
+          && toolNames.includes('void2d_finish_job')
+          && statusCall.data?.result?.structuredContent?.ok === true;
+        studio?.open?.();
+        studio?.showRight?.('flow');
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const cardPromptsOk = !!(document.querySelector('#iaConnFreeMilk')?.value.includes('FreeMilk')
+          && document.querySelector('#iaConnFreeBuff')?.value.includes('FreeBuff')
+          && document.querySelector('#iaConnMcp')?.textContent.includes('/api/mcp'));
+        return {
+          ok: true && !!logged && !!ctx2 && mcpOk && cardPromptsOk,
+          mcpOk,
+          cardPromptsOk,
+          jobId,
+          error: !mcpOk ? 'MCP' : !cardPromptsOk ? 'tarjeta Conexión IA' : '',
+        };
+      });
+      flowExternalOk = !!jobReport && jobReport.ok === true;
+      console.log(flowExternalOk ? 'OK · Trabajos externos: trabajo, contexto, orden, bitácora, MCP y tarjeta Conexión IA' : `FALLO · Trabajos externos: ${JSON.stringify(jobReport)}`);
+      if (!flowExternalOk) annotate(`Trabajos externos: ${JSON.stringify(jobReport).slice(0, 400)}`);
+    }
+  } catch (err) {
+    console.log(`FALLO · Trabajos externos: ${err.message || err}`);
+    annotate(`Trabajos externos: ${err.message || err}`);
+  }
   if (pageErrors.length) {
     console.log(`\nErrores de la página (${pageErrors.length}):`);
     for (const err of pageErrors.slice(0, 20)) console.log(err);
   }
   await browser.close();
-  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk || !flowOk || !flowManualOk) process.exit(1);
+  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk || !flowOk || !flowManualOk || !flowExternalOk) process.exit(1);
 } catch (err) {
   const detail = err && err.stack ? err.stack : err;
   console.error(`No se pudieron ejecutar las pruebas del navegador: ${detail}`);

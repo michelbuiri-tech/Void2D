@@ -34,6 +34,8 @@ import {
 import {
   createPlannerBridge, executePlannerOrder, normalizePlannerOrder, PLANNER_LIMITS,
 } from './studio/planner-bridge.js';
+import { flowProjectState, buildConsoleCatalog } from './studio/ai-flow.js';
+import { mountAiConnectCard } from './studio/ai-connect.js';
 import {
   SessionStatsStore, emptySessionStats, sessionStatsFromGame, hasStatsValues,
 } from './core/session-stats.js';
@@ -90,6 +92,7 @@ let netSelectedRoom = 0;
 let netLoadTest = { running: false, request: null, result: null, error: '', startedAt: 0 };
 const pwaInstaller = createPwaInstaller(window, navigator);
 let appInstallPanel = null;
+let aiConnectPanel = null;
 let gameReady = false;
 let blankTesting = false;
 let blankTestSession = null;
@@ -1716,8 +1719,12 @@ async function measureFpsNow(seconds = FPS_MEASURE_SECONDS) {
 // puente de IA para comandos 2D o el copiloto local para órdenes en español.
 async function handlePlannerOrder(order) {
   if (!studio) return { ok: false, reply: 'El Studio aún no está listo.', results: [] };
+  if (order && Number(order.jobId) > 0 && typeof studio.runExternalJobOrder === 'function') {
+    const outcome = await studio.runExternalJobOrder(order);
+    return outcome || { ok: false, reply: 'No se pudo ejecutar la orden del trabajo externo.', results: [] };
+  }
   const normalized = normalizePlannerOrder(order);
-  if (!normalized.text && !normalized.commands.length) return { ok: false, reply: 'Orden vacía.', results: [] };
+  if (!normalized.text && !normalized.commands.length && !normalized.line) return { ok: false, reply: 'Orden vacía.', results: [] };
   const outcome = executePlannerOrder(normalized, { aiBridge: studio.aiBridge, copilot: studio.ai });
   const reply = String(outcome?.reply || '');
   if (reply) toast(`Planificador: ${reply.slice(0, 140)}`);
@@ -1730,7 +1737,7 @@ async function handlePlannerOrder(order) {
 // Encola una orden en /api/planner (para enviarla desde la propia app).
 async function submitPlannerOrder(order) {
   const body = normalizePlannerOrder(order);
-  if (!body.text && !body.commands.length) return { ok: false, error: 'Falta texto o comandos.' };
+  if (!body.text && !body.commands.length && !body.line) return { ok: false, error: 'Falta texto, línea o comandos.' };
   try {
     const res = await fetch('/api/planner', {
       method: 'POST',
@@ -1744,11 +1751,28 @@ async function submitPlannerOrder(order) {
   }
 }
 
+function buildPlannerContextPayload() {
+  return {
+    project: studio ? flowProjectState(studio) : null,
+    consoleCatalog: buildConsoleCatalog(),
+    app: {
+      ready: !!gameReady,
+      projectName: studio?.projectName || '',
+      mode: studio?.game?.mode || '',
+    },
+  };
+}
+
 function buildSettings() {
   const body = $('settingsBody');
   if (!body) return;
+  if (aiConnectPanel?.dispose) aiConnectPanel.dispose();
+  aiConnectPanel = null;
   body.innerHTML = `
     ${appInstallSectionHtml()}
+    <section class="editor-section" id="settingsAiConnect">
+      <div id="settingsAiConnectCard"></div>
+    </section>
     <section class="editor-section">
       <h3>Audio</h3>
       <div class="field-row"><label>Música</label><input type="checkbox" id="setMusic" ${settings.music ? 'checked' : ''}></div>
@@ -1838,6 +1862,13 @@ function buildSettings() {
     installer: pwaInstaller,
     onToast: (m) => toast(m),
   });
+  const aiConnectHost = $('settingsAiConnectCard');
+  if (aiConnectHost) {
+    aiConnectPanel = mountAiConnectCard(aiConnectHost, {
+      origin: typeof location !== 'undefined' ? location.origin : '',
+      storage: projectLibrary?.storage || (typeof localStorage !== 'undefined' ? localStorage : null),
+    });
+  }
 }
 
 function renderBindings() {
@@ -3153,6 +3184,10 @@ async function boot() {
   // que envían Buffy u otras IA de chat; el resultado vuelve al servidor.
   plannerBridge = createPlannerBridge({
     onOrder: async (order) => handlePlannerOrder(order),
+    onJobs: (jobs) => {
+      try { studio?.syncExternalJobs?.(jobs); } catch (err) { /* ignorar */ }
+    },
+    onContextRequest: () => buildPlannerContextPayload(),
     onResult: (result) => {
       try {
         studio?.log?.(`Planificador externo → ${result.ok ? 'ok' : 'error'}${result.reply ? `: ${result.reply.slice(0, 120)}` : ''}`, result.ok ? 'ok' : 'err');

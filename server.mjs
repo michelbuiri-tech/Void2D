@@ -1255,6 +1255,8 @@ const RATE_LIMITS = {
   planner: { windowMs: 60_000, max: 60, globalMax: 240 },
   plannerPoll: { windowMs: 60_000, max: 240, globalMax: 1200 },
   plannerResult: { windowMs: 60_000, max: 60, globalMax: 240 },
+  plannerContext: { windowMs: 60_000, max: 120, globalMax: 480 },
+  mcp: { windowMs: 60_000, max: 180, globalMax: 720 },
 };
 
 function rateLimitClientKey(req) {
@@ -1386,12 +1388,19 @@ function apiOriginAllowed(req) {
 // ?token=; sin token sólo se atiende al mismo origen, a clientes sin Origin
 // (scripts) o a direcciones de la red local, y se rechaza a una web ajena que
 // el navegador marca como cross-site.
+function plannerTokenConfigured() {
+  return !!String(process.env.PLANNER_TOKEN || '');
+}
+
 function plannerTokenOk(req, url) {
   const expected = String(process.env.PLANNER_TOKEN || '');
   if (!expected) return false;
   const header = req.headers['x-planner-token'];
   const fromHeader = Array.isArray(header) ? header[0] : header;
-  const provided = String(fromHeader || url?.searchParams?.get('token') || '');
+  const auth = String(req.headers.authorization || '');
+  const bearerMatch = /^Bearer\s+(.+)$/i.exec(auth);
+  const fromBearer = bearerMatch ? bearerMatch[1].trim() : '';
+  const provided = String(fromHeader || fromBearer || url?.searchParams?.get('token') || '');
   return safeEqual(provided, expected);
 }
 
@@ -1505,35 +1514,207 @@ async function handleAiApi(req, res, pathname, url) {
 }
 
 // Planificador externo: una IA de chat (Buffy, FreeMilk, FreeBuff u otra)
-// puede enviar órdenes en español o comandos 2D al motor de la app abierta.
-// El servidor guarda la cola y los resultados; la app consulta las órdenes y
-// las ejecuta en el puente de IA, y devuelve el resultado a esta cola.
+// puede enviar órdenes en español, líneas de consola o comandos del puente al
+// motor de la app abierta. Además de la cola simple, mantiene trabajos
+// (objetivo + contexto del motor + órdenes + resultados estructurados) para
+// que una app de IA externa los dirija por HTTP o MCP sin copiar y pegar.
 const plannerOrders = [];
 const plannerResults = [];
+const plannerJobs = [];
+const plannerWaiters = new Set();
+const plannerApp = { lastPollAt: 0, pollCount: 0 };
+const plannerContext = { project: null, consoleCatalog: [], app: null, updatedAt: 0 };
 let plannerNextId = 1;
+let plannerNextJobId = 1;
+const PLANNER_JOBS_MAX = 40;
+const PLANNER_CONTEXT_MAX_AGE_MS = 60_000;
+const PLANNER_WAIT_MAX_MS = 10_000;
+const PLANNER_RESULT_DATA_MAX = 2000;
+const PLANNER_RESULT_CHANGED_MAX = 1000;
+const PLANNER_APP_ONLINE_MS = 5000;
+const MCP_PROTOCOL_VERSION = '2025-03-26';
+
+function boundPlannerValue(value, max = 2000) {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  try {
+    const json = JSON.stringify(value);
+    if (json.length <= max) return value;
+    return { resumen: `${json.slice(0, max)}…` };
+  } catch (err) {
+    return String(value).slice(0, max);
+  }
+}
+
 const plannerResultSummary = (raw) => {
   const src = raw && typeof raw === 'object' ? raw : {};
   const id = Math.trunc(Number(src.id) || 0);
+  const jobId = Math.max(0, Math.trunc(Number(src.jobId) || 0));
   const reply = String(src.reply ?? '').slice(0, 800);
   const results = [];
   for (const item of Array.isArray(src.results) ? src.results.slice(0, 24) : []) {
     if (!item || typeof item !== 'object') continue;
-    results.push({
+    const entry = {
       command: String(item.command ?? '').slice(0, 60),
       ok: item.ok !== false,
       message: String(item.message ?? '').slice(0, 400),
-    });
+    };
+    if (item.line) entry.line = String(item.line).slice(0, 400);
+    if (item.data !== undefined && item.data !== null) entry.data = boundPlannerValue(item.data, PLANNER_RESULT_DATA_MAX);
+    if (item.changed !== undefined && item.changed !== null) entry.changed = boundPlannerValue(item.changed, PLANNER_RESULT_CHANGED_MAX);
+    results.push(entry);
   }
-  return { id, ts: Date.now(), ok: src.ok !== false, reply, results };
+  const out = { id, jobId, ts: Date.now(), ok: src.ok !== false, reply, results };
+  if (src.data !== undefined && src.data !== null) out.data = boundPlannerValue(src.data, PLANNER_RESULT_DATA_MAX);
+  if (src.changed !== undefined && src.changed !== null) out.changed = boundPlannerValue(src.changed, PLANNER_RESULT_CHANGED_MAX);
+  if (src.saved) out.saved = true;
+  return out;
 };
 
-function plannerEnqueue(raw) {
+function plannerFindJob(id) {
+  const jid = Math.trunc(Number(id) || 0);
+  if (!(jid > 0)) return null;
+  return plannerJobs.find((job) => job.id === jid) || null;
+}
+
+function plannerJobSummary(job) {
+  if (!job) return null;
+  return {
+    id: job.id,
+    objective: job.objective,
+    provider: job.provider || '',
+    status: job.status,
+    createdAt: job.createdAt,
+    updatedAt: job.updatedAt,
+    finishedAt: job.finishedAt,
+    message: job.message || '',
+    error: job.error || '',
+    orderCount: plannerOrders.filter((order) => order.jobId === job.id).length,
+    resultCount: plannerResults.filter((result) => result.jobId === job.id).length,
+  };
+}
+
+function plannerJobDetail(job) {
+  if (!job) return null;
+  const base = plannerJobSummary(job);
+  return {
+    ...base,
+    orders: plannerOrders.filter((order) => order.jobId === job.id).slice(-24),
+    results: plannerResults.filter((result) => result.jobId === job.id).slice(-24),
+  };
+}
+
+function plannerCreateJob(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const objective = String(src.objective ?? src.goal ?? src.objetivo ?? src.text ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 2000);
+  if (!objective) return null;
+  const provider = String(src.provider ?? src.ai ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 40);
+  const now = Date.now();
+  const job = {
+    id: plannerNextJobId++,
+    objective,
+    provider,
+    status: 'open',
+    createdAt: now,
+    updatedAt: now,
+    finishedAt: 0,
+    message: '',
+    error: '',
+  };
+  plannerJobs.push(job);
+  while (plannerJobs.length > PLANNER_JOBS_MAX) {
+    const idx = plannerJobs.findIndex((j) => j.status !== 'open');
+    if (idx >= 0) plannerJobs.splice(idx, 1);
+    else plannerJobs.shift();
+  }
+  return job;
+}
+
+function plannerFinishJob(job, raw = {}) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const requested = String(src.status ?? src.estado ?? '').toLowerCase();
+  const status = requested === 'error' || src.ok === false ? 'error' : 'done';
+  job.status = status;
+  job.finishedAt = Date.now();
+  job.updatedAt = job.finishedAt;
+  job.message = String(src.message ?? src.reply ?? src.result ?? '').slice(0, 800);
+  job.error = status === 'error'
+    ? String(src.error ?? src.message ?? 'Error indicado por la IA externa.').slice(0, 800)
+    : '';
+  notifyPlannerWaiters(job.id);
+  return job;
+}
+
+function plannerEnqueue(raw, options = {}) {
   const order = normalizePlannerOrder(raw);
-  if (!order.text && !order.commands.length) return null;
-  const entry = { id: plannerNextId++, ts: Date.now(), ...order };
+  if (!order.text && !order.commands.length && !order.line) return null;
+  const jobId = Math.max(0, Math.trunc(Number(options.jobId ?? raw?.jobId) || 0));
+  const entry = {
+    id: plannerNextId++,
+    ts: Date.now(),
+    jobId,
+    ...(options.jobObjective ? { jobObjective: String(options.jobObjective).slice(0, 600) } : {}),
+    ...order,
+  };
   plannerOrders.push(entry);
   while (plannerOrders.length > PLANNER_LIMITS.queueMax) plannerOrders.shift();
+  const job = plannerFindJob(jobId);
+  if (job) job.updatedAt = Date.now();
   return entry;
+}
+
+function sanitizePlannerCatalog(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const item of list.slice(0, 200)) {
+    if (!item || typeof item !== 'object') continue;
+    const name = String(item.name ?? '').slice(0, 60);
+    if (!name) continue;
+    const entry = { name, desc: String(item.desc ?? '').slice(0, 320) };
+    if (Array.isArray(item.usages)) entry.usages = item.usages.slice(0, 18).map((u) => String(u).slice(0, 160));
+    if (item.example) entry.example = String(item.example).slice(0, 260);
+    if (Array.isArray(item.aliases)) entry.aliases = item.aliases.slice(0, 12).map((a) => String(a).slice(0, 40));
+    out.push(entry);
+  }
+  return out;
+}
+
+function plannerAppConnected() {
+  return plannerApp.lastPollAt > 0 && Date.now() - plannerApp.lastPollAt < PLANNER_APP_ONLINE_MS;
+}
+
+function plannerContextPayload(jobId = 0) {
+  const jid = Math.max(0, Math.trunc(Number(jobId) || 0));
+  const lastResults = plannerResults
+    .filter((result) => !jid || result.jobId === jid)
+    .slice(-20);
+  const lastOrders = plannerOrders
+    .filter((order) => !jid || order.jobId === jid)
+    .slice(-20);
+  return {
+    ok: true,
+    jobId: jid,
+    pending: !plannerContext.updatedAt,
+    updatedAt: plannerContext.updatedAt,
+    appConnected: plannerAppConnected(),
+    lastPollAt: plannerApp.lastPollAt,
+    project: plannerContext.project || null,
+    consoleCatalog: Array.isArray(plannerContext.consoleCatalog) ? plannerContext.consoleCatalog : [],
+    app: plannerContext.app || null,
+    lastResults,
+    lastOrders,
+  };
+}
+
+function plannerNeedContext() {
+  if (!plannerContext.updatedAt) return true;
+  if (Date.now() - plannerContext.updatedAt > PLANNER_CONTEXT_MAX_AGE_MS) return true;
+  return plannerJobs.some((job) => job.status === 'open' && job.createdAt > plannerContext.updatedAt);
+}
+
+function plannerTokenStatus() {
+  return { configured: plannerTokenConfigured() };
 }
 
 function plannerStatusPayload() {
@@ -1544,35 +1725,363 @@ function plannerStatusPayload() {
     limits: PLANNER_LIMITS,
     orders: plannerOrders.slice(-20),
     results: plannerResults.slice(-20),
+    jobs: plannerJobs.slice(-20).map(plannerJobSummary),
+    contextUpdatedAt: plannerContext.updatedAt,
+    token: plannerTokenStatus(),
+    app: { connected: plannerAppConnected(), lastPollAt: plannerApp.lastPollAt },
   };
 }
 
-async function handlePlannerApi(req, res, pathname, url) {
+function plannerWait(jobId, check, waitMs) {
+  let immediate = null;
+  try { immediate = check(); } catch (err) { immediate = null; }
+  if (immediate) return Promise.resolve(immediate);
+  const wait = Math.max(0, Math.min(PLANNER_WAIT_MAX_MS, Number(waitMs) || 0));
+  if (!wait) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const waiter = {
+      jobId: Math.max(0, Math.trunc(Number(jobId) || 0)),
+      check,
+      resolve,
+      timer: null,
+    };
+    waiter.timer = setTimeout(() => {
+      plannerWaiters.delete(waiter);
+      let value = null;
+      try { value = check(); } catch (err) { value = null; }
+      resolve(value || null);
+    }, wait);
+    if (waiter.timer.unref) waiter.timer.unref();
+    plannerWaiters.add(waiter);
+  });
+}
+
+function notifyPlannerWaiters(jobId = 0) {
+  const jid = Math.max(0, Math.trunc(Number(jobId) || 0));
+  for (const waiter of [...plannerWaiters]) {
+    if (jid > 0 && waiter.jobId > 0 && waiter.jobId !== jid) continue;
+    if (jid === 0 && waiter.jobId > 0) continue;
+    let value = null;
+    try { value = waiter.check(); } catch (err) { value = null; }
+    if (!value) continue;
+    plannerWaiters.delete(waiter);
+    if (waiter.timer) clearTimeout(waiter.timer);
+    try { waiter.resolve(value); } catch (err) { /* ignorar */ }
+  }
+}
+
+async function plannerJobResultsPayload(job, after, waitMs) {
+  const since = Math.max(0, Math.trunc(Number(after) || 0));
+  const collect = () => plannerResults.filter((result) => result.jobId === job.id && result.id > since);
+  const check = () => {
+    const results = collect();
+    const jobNow = plannerFindJob(job.id) || job;
+    return (results.length || jobNow.status !== 'open') ? { results, job: jobNow } : null;
+  };
+  const wait = Math.max(0, Math.min(PLANNER_WAIT_MAX_MS, Number(waitMs) || 0));
+  if (wait > 0) await plannerWait(job.id, check, wait);
+  const results = collect();
+  const jobNow = plannerFindJob(job.id) || job;
+  const pendingOrders = plannerOrders
+    .filter((order) => order.jobId === job.id && order.id > since && !plannerResults.some((r) => r.id === order.id))
+    .map((order) => order.id)
+    .slice(-20);
+  return {
+    ok: true,
+    jobId: job.id,
+    job: plannerJobSummary(jobNow),
+    results,
+    pendingOrders,
+    finished: jobNow.status !== 'open',
+    message: jobNow.message || '',
+    error: jobNow.error || '',
+  };
+}
+
+function plannerMcpResult(payload, isError = false) {
+  const textValue = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  return {
+    content: [{ type: 'text', text: String(textValue).slice(0, 120000) }],
+    structuredContent: payload && typeof payload === 'object' ? payload : { value: payload },
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+function plannerMcpTools() {
+  const jobIdSchema = { type: ['string', 'number'], description: 'Id del trabajo devuelto por void2d_create_job.' };
+  return [
+    {
+      name: 'void2d_status',
+      description: 'Consulta el estado del servidor Void2D: testigo configurado, trabajos, app abierta y últimas órdenes/resultados.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+    {
+      name: 'void2d_create_job',
+      description: 'Crea un trabajo con un objetivo para que la app abierta de Void2D lo dirija por HTTP/MCP. Devuelve el id del trabajo.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          objective: { type: 'string', description: 'Objetivo completo que debe realizar la IA sobre el motor.' },
+          provider: { type: 'string', description: 'FreeMilk, FreeBuff u otra IA que dirige el trabajo.' },
+        },
+        required: ['objective'],
+      },
+    },
+    {
+      name: 'void2d_get_context',
+      description: 'Lee el contexto del motor abierto: proyecto, catálogo de la consola (parámetros y ejemplos) y últimos resultados/órdenes.',
+      inputSchema: { type: 'object', properties: { jobId: jobIdSchema } },
+    },
+    {
+      name: 'void2d_send_order',
+      description: 'Encola una orden de consola ({line}) o del puente de IA ({command, args} o {commands}) para el trabajo. Si waitMs es mayor que 0 espera el resultado estructurado.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          jobId: jobIdSchema,
+          line: { type: 'string', description: 'Orden exacta de la consola del editor, por ejemplo "item add cristal Cristal stack=99".' },
+          command: { type: 'string', description: 'Nombre de un comando del puente o de la consola.' },
+          args: { type: 'object', description: 'Argumentos del comando.' },
+          commands: { type: 'array', description: 'Lista de comandos {command,args}.' },
+          text: { type: 'string', description: 'Orden en español (compatibilidad).' },
+          waitMs: { type: 'number', description: 'Espera máxima en ms (0 a 10000) para devolver el resultado.' },
+        },
+      },
+    },
+    {
+      name: 'void2d_wait_results',
+      description: 'Espera o consulta los resultados estructurados (con data y changed) de las órdenes de un trabajo.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          jobId: jobIdSchema,
+          after: { type: 'number', description: 'Último id de resultado ya leído.' },
+          waitMs: { type: 'number', description: 'Espera máxima en ms (0 a 10000).' },
+        },
+        required: ['jobId'],
+      },
+    },
+    {
+      name: 'void2d_finish_job',
+      description: 'Marca el trabajo como terminado (done) o con error (error).',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          jobId: jobIdSchema,
+          status: { type: 'string', enum: ['done', 'error'] },
+          message: { type: 'string', description: 'Resumen del resultado para la bitácora.' },
+          error: { type: 'string', description: 'Motivo si el trabajo termina con error.' },
+        },
+        required: ['jobId'],
+      },
+    },
+  ];
+}
+
+async function callPlannerMcpTool(name, rawArgs) {
+  const args = rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {};
+  const jobId = Math.trunc(Number(args.jobId ?? args.job ?? args.id) || 0);
+  if (name === 'void2d_status') {
+    return plannerMcpResult({ ok: true, ...plannerStatusPayload(), token: plannerTokenStatus() });
+  }
+  if (name === 'void2d_create_job') {
+    const job = plannerCreateJob(args);
+    if (!job) return plannerMcpResult({ ok: false, error: 'Falta objective con el objetivo del trabajo.' }, true);
+    return plannerMcpResult({ ok: true, id: job.id, job: plannerJobSummary(job) });
+  }
+  if (name === 'void2d_get_context') {
+    const job = jobId > 0 ? plannerFindJob(jobId) : null;
+    if (jobId > 0 && !job) return plannerMcpResult({ ok: false, error: `Trabajo ${jobId} no encontrado.` }, true);
+    return plannerMcpResult({
+      ...plannerContextPayload(job ? job.id : 0),
+      ...(job ? { job: plannerJobSummary(job), objective: job.objective } : {}),
+    });
+  }
+  if (name === 'void2d_send_order') {
+    let job = null;
+    if (jobId > 0) {
+      job = plannerFindJob(jobId);
+      if (!job) return plannerMcpResult({ ok: false, error: `Trabajo ${jobId} no encontrado.` }, true);
+      if (job.status !== 'open') return plannerMcpResult({ ok: false, error: `El trabajo ${jobId} ya está terminado (${job.status}).` }, true);
+    }
+    const source = args.order && typeof args.order === 'object' && !Array.isArray(args.order)
+      ? args.order
+      : (typeof args.order === 'string' ? { text: args.order } : args);
+    const order = plannerEnqueue(source, { jobId: job ? job.id : 0, jobObjective: job ? job.objective : '' });
+    if (!order) return plannerMcpResult({ ok: false, error: 'Falta line (consola), commands (puente de IA) o text en la orden.' }, true);
+    const waitMs = Math.max(0, Math.min(PLANNER_WAIT_MAX_MS, Number(args.waitMs ?? args.wait ?? 0) || 0));
+    if (waitMs > 0) {
+      const check = () => {
+        const result = plannerResults.find((r) => r.id === order.id);
+        if (result) return { result };
+        const jobNow = order.jobId ? plannerFindJob(order.jobId) : null;
+        if (jobNow && jobNow.status !== 'open') return { result: null, job: plannerJobSummary(jobNow), finished: true };
+        return null;
+      };
+      const waited = await plannerWait(order.jobId || 0, check, waitMs);
+      return plannerMcpResult({
+        ok: true,
+        orderId: order.id,
+        jobId: order.jobId,
+        status: waited && waited.result ? 'done' : waited && waited.finished ? 'finished' : 'queued',
+        result: waited && waited.result ? waited.result : null,
+        job: waited && waited.job ? waited.job : null,
+      });
+    }
+    return plannerMcpResult({ ok: true, orderId: order.id, jobId: order.jobId, status: 'queued', order: { id: order.id, jobId: order.jobId } });
+  }
+  if (name === 'void2d_wait_results') {
+    const job = plannerFindJob(jobId);
+    if (!job) return plannerMcpResult({ ok: false, error: `Trabajo ${jobId} no encontrado o falta jobId.` }, true);
+    const after = Math.trunc(Number(args.after ?? args.since ?? 0) || 0);
+    const waitMs = Math.max(0, Math.min(PLANNER_WAIT_MAX_MS, Number(args.waitMs ?? args.wait ?? 0) || 0));
+    return plannerMcpResult(await plannerJobResultsPayload(job, after, waitMs));
+  }
+  if (name === 'void2d_finish_job') {
+    const job = plannerFindJob(jobId);
+    if (!job) return plannerMcpResult({ ok: false, error: `Trabajo ${jobId} no encontrado o falta jobId.` }, true);
+    plannerFinishJob(job, args);
+    return plannerMcpResult({ ok: true, job: plannerJobSummary(job) });
+  }
+  return plannerMcpResult({ ok: false, error: `Herramienta MCP desconocida: "${name}". Usa void2d_status, void2d_create_job, void2d_get_context, void2d_send_order, void2d_wait_results o void2d_finish_job.` }, true);
+}
+
+async function handleMcpApi(req, res, pathname, url) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-planner-token, mcp-protocol-version');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   if (req.method === 'OPTIONS') {
-    res.writeHead(204, { Allow: 'GET, POST, OPTIONS', 'Cache-Control': 'no-store' });
+    res.writeHead(204, {
+      Allow: 'POST, OPTIONS',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-planner-token, mcp-protocol-version',
+      'Access-Control-Allow-Methods': 'POST, OPTIONS',
+      'Cache-Control': 'no-store',
+    });
+    res.end();
+    return;
+  }
+  if (!plannerAccessAllowed(req, url)) {
+    sendApi(res, 403, {
+      jsonrpc: '2.0',
+      id: null,
+      error: { code: -32001, message: 'Origen no permitido para /api/mcp. Envía x-planner-token o ?token= (o llama desde la app o la red local).' },
+    });
+    return;
+  }
+  if (req.method !== 'POST') {
+    sendApi(res, 405, { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Usa POST con JSON-RPC 2.0 en /api/mcp.' } });
+    return;
+  }
+  const limit = checkRateLimit('mcp', req);
+  if (!limit.ok) {
+    sendApi(res, 429, {
+      jsonrpc: '2.0', id: null,
+      error: { code: -32000, message: 'Demasiadas peticiones MCP. Espera un momento.' },
+    }, { 'Retry-After': String(limit.retryAfter) });
+    return;
+  }
+  let body;
+  try { body = await readJsonBody(req, 131072); } catch (err) {
+    sendApi(res, 400, { jsonrpc: '2.0', id: null, error: { code: -32700, message: err.message } });
+    return;
+  }
+  const batch = Array.isArray(body);
+  const messages = batch ? body : [body];
+  const responses = [];
+  for (const msg of messages) {
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg) || msg.jsonrpc !== '2.0' || typeof msg.method !== 'string') {
+      if (msg && typeof msg === 'object' && Object.prototype.hasOwnProperty.call(msg, 'id')) {
+        responses.push({ jsonrpc: '2.0', id: msg.id ?? null, error: { code: -32600, message: 'Solicitud JSON-RPC inválida.' } });
+      }
+      continue;
+    }
+    const hasId = Object.prototype.hasOwnProperty.call(msg, 'id') && msg.id !== null && msg.id !== undefined;
+    if (!hasId) continue; // notificación (p. ej. notifications/initialized): no lleva respuesta
+    const id = msg.id;
+    if (msg.method === 'initialize') {
+      const requested = typeof msg.params?.protocolVersion === 'string' && msg.params.protocolVersion
+        ? msg.params.protocolVersion : MCP_PROTOCOL_VERSION;
+      responses.push({
+        jsonrpc: '2.0', id,
+        result: {
+          protocolVersion: requested,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'void2d-probon', version: '1.0.0' },
+        },
+      });
+    } else if (msg.method === 'ping') {
+      responses.push({ jsonrpc: '2.0', id, result: {} });
+    } else if (msg.method === 'tools/list') {
+      responses.push({ jsonrpc: '2.0', id, result: { tools: plannerMcpTools() } });
+    } else if (msg.method === 'tools/call') {
+      const toolName = String(msg.params?.name || '');
+      try {
+        const result = await callPlannerMcpTool(toolName, msg.params?.arguments || {});
+        responses.push({ jsonrpc: '2.0', id, result });
+      } catch (err) {
+        responses.push({ jsonrpc: '2.0', id, result: plannerMcpResult({ ok: false, error: err?.message || String(err) }, true) });
+      }
+    } else {
+      responses.push({ jsonrpc: '2.0', id, error: { code: -32601, message: `Método MCP no encontrado: ${msg.method}` } });
+    }
+  }
+  if (!responses.length) {
+    res.writeHead(202, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+  res.writeHead(200, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(JSON.stringify(batch ? responses : responses[0]));
+}
+
+async function handlePlannerApi(req, res, pathname, url) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-planner-token');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      Allow: 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-planner-token',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Cache-Control': 'no-store',
+    });
     res.end();
     return;
   }
   if (!plannerAccessAllowed(req, url)) {
     sendApi(res, 403, {
       ok: false,
-      error: 'Origen no permitido para /api/planner. Llama desde la app, la red local o envía x-planner-token (o ?token=).',
+      error: 'Origen no permitido para /api/planner. Llama desde la app, la red local o envía x-planner-token (o ?token= / Authorization: Bearer).',
     });
     return;
   }
-  // El planificador está pensado para órdenes externas (Buffy, FreeMilk u otra
-  // IA, desde el chat o el navegador): con token o desde el mismo origen o la
-  // red local, con límite de peticiones por IP; la app abierta ejecuta la orden.
+  // Cola simple del planificador (compatibilidad con Buffy y pruebas).
   if (pathname === '/api/planner/poll') {
     if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/poll.' }); return; }
     const limit = checkRateLimit('plannerPoll', req);
     if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
+    plannerApp.lastPollAt = Date.now();
+    plannerApp.pollCount++;
     const afterRaw = url.searchParams.get('after') ?? url.searchParams.get('since') ?? '0';
     const after = Math.trunc(Number(afterRaw) || 0);
     const limitRaw = Math.trunc(Number(url.searchParams.get('limit')) || PLANNER_LIMITS.queueMax);
     const limitCount = Math.max(1, Math.min(PLANNER_LIMITS.queueMax, Number.isFinite(limitRaw) ? limitRaw : PLANNER_LIMITS.queueMax));
     const orders = plannerOrders.filter((order) => order.id > after).slice(0, limitCount);
-    sendApi(res, 200, { ok: true, orders, nextId: plannerNextId });
+    sendApi(res, 200, {
+      ok: true,
+      orders,
+      nextId: plannerNextId,
+      jobs: plannerJobs.slice(-20).map(plannerJobSummary),
+      needContext: plannerNeedContext(),
+      contextUpdatedAt: plannerContext.updatedAt,
+    });
     return;
   }
   if (pathname === '/api/planner/result') {
@@ -1583,10 +2092,112 @@ async function handlePlannerApi(req, res, pathname, url) {
     try { body = await readJsonBody(req, 65536); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
     const result = plannerResultSummary(body);
     if (!(result.id > 0)) { sendApi(res, 400, { ok: false, error: 'Falta el id de la orden.' }); return; }
+    if (!result.jobId) {
+      const sourceOrder = plannerOrders.find((order) => order.id === result.id);
+      if (sourceOrder?.jobId) result.jobId = sourceOrder.jobId;
+    }
     plannerResults.push(result);
     while (plannerResults.length > PLANNER_LIMITS.resultMax) plannerResults.shift();
+    const job = plannerFindJob(result.jobId);
+    if (job) job.updatedAt = Date.now();
+    notifyPlannerWaiters(result.jobId || 0);
     sendApi(res, 200, { ok: true, result });
     return;
+  }
+  // Contexto del motor enviado por la app abierta (proyecto, catálogo y app).
+  if (pathname === '/api/planner/context') {
+    if (req.method === 'GET') {
+      const limit = checkRateLimit('plannerPoll', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
+      const jobId = Math.trunc(Number(url.searchParams.get('job') ?? url.searchParams.get('jobId') ?? 0) || 0);
+      const job = jobId > 0 ? plannerFindJob(jobId) : null;
+      if (jobId > 0 && !job) { sendApi(res, 404, { ok: false, error: `Trabajo ${jobId} no encontrado.` }); return; }
+      sendApi(res, 200, { ...plannerContextPayload(job ? job.id : 0), ...(job ? { job: plannerJobSummary(job), objective: job.objective } : {}) });
+      return;
+    }
+    if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa GET o POST en /api/planner/context.' }); return; }
+    const limit = checkRateLimit('plannerContext', req);
+    if (!limit.ok) { rateLimited(res, limit, 'Demasiadas actualizaciones de contexto. Espera un momento.'); return; }
+    let body;
+    try { body = await readJsonBody(req, 524288); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+    const src = body && typeof body === 'object' && body.context && typeof body.context === 'object' ? body.context : (body || {});
+    plannerContext.project = boundPlannerValue(src.project ?? null, 60000);
+    plannerContext.consoleCatalog = sanitizePlannerCatalog(src.consoleCatalog);
+    plannerContext.app = boundPlannerValue(src.app ?? null, 3000);
+    plannerContext.updatedAt = Date.now();
+    sendApi(res, 200, { ok: true, updatedAt: plannerContext.updatedAt, catalog: plannerContext.consoleCatalog.length });
+    return;
+  }
+  // Trabajos: crear con objetivo, listar y consultar.
+  if (pathname === '/api/planner/jobs') {
+    if (req.method === 'GET') {
+      const limit = checkRateLimit('plannerPoll', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
+      sendApi(res, 200, { ok: true, jobs: plannerJobs.slice(-20).map(plannerJobSummary), contextUpdatedAt: plannerContext.updatedAt, appConnected: plannerAppConnected() });
+      return;
+    }
+    if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa GET o POST en /api/planner/jobs.' }); return; }
+    const limit = checkRateLimit('planner', req);
+    if (!limit.ok) { rateLimited(res, limit, 'Demasiados trabajos al planificador. Espera un momento.'); return; }
+    let body;
+    try { body = await readJsonBody(req, 32768); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+    const job = plannerCreateJob(body);
+    if (!job) { sendApi(res, 400, { ok: false, error: 'Falta objective (objetivo del trabajo).' }); return; }
+    sendApi(res, 200, { ok: true, id: job.id, job: plannerJobSummary(job), jobDetail: plannerJobDetail(job) });
+    return;
+  }
+  const jobMatch = /^\/api\/planner\/jobs\/(\d+)(?:\/(context|orders|results|finish))?$/.exec(pathname);
+  if (jobMatch) {
+    const jobId = Math.trunc(Number(jobMatch[1]) || 0);
+    const action = jobMatch[2] || '';
+    const job = plannerFindJob(jobId);
+    if (!job) { sendApi(res, 404, { ok: false, error: `Trabajo ${jobId} no encontrado.` }); return; }
+    if (!action) {
+      if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/jobs/:id.' }); return; }
+      const limit = checkRateLimit('plannerPoll', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
+      sendApi(res, 200, { ok: true, job: plannerJobDetail(job) });
+      return;
+    }
+    if (action === 'context') {
+      if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/jobs/:id/context.' }); return; }
+      const limit = checkRateLimit('plannerPoll', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
+      sendApi(res, 200, { ...plannerContextPayload(job.id), job: plannerJobSummary(job), objective: job.objective });
+      return;
+    }
+    if (action === 'orders') {
+      if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa POST en /api/planner/jobs/:id/orders.' }); return; }
+      const limit = checkRateLimit('planner', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas órdenes al planificador. Espera un momento.'); return; }
+      if (job.status !== 'open') { sendApi(res, 409, { ok: false, error: `El trabajo ${job.id} ya está terminado (${job.status}).` }); return; }
+      let body;
+      try { body = await readJsonBody(req, 65536); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+      const entry = plannerEnqueue(body, { jobId: job.id, jobObjective: job.objective });
+      if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta line (consola), commands/command (puente de IA) o text en la orden.' }); return; }
+      sendApi(res, 200, { ok: true, id: entry.id, jobId: job.id, order: entry });
+      return;
+    }
+    if (action === 'results') {
+      if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/jobs/:id/results.' }); return; }
+      const limit = checkRateLimit('plannerPoll', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
+      const after = Math.trunc(Number(url.searchParams.get('after') ?? url.searchParams.get('since') ?? '0') || 0);
+      const waitMs = Math.max(0, Math.min(PLANNER_WAIT_MAX_MS, Number(url.searchParams.get('wait') ?? url.searchParams.get('waitMs') ?? 0) || 0));
+      const payload = await plannerJobResultsPayload(job, after, waitMs);
+      sendApi(res, 200, payload);
+      return;
+    }
+    if (action === 'finish') {
+      if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa POST en /api/planner/jobs/:id/finish.' }); return; }
+      const limit = checkRateLimit('planner', req);
+      if (!limit.ok) { rateLimited(res, limit, 'Demasiadas órdenes al planificador. Espera un momento.'); return; }
+      let body;
+      try { body = await readJsonBody(req, 16384); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+      plannerFinishJob(job, body);
+      sendApi(res, 200, { ok: true, job: plannerJobSummary(job) });
+      return;
+    }
   }
   if (pathname === '/api/planner/send' && req.method === 'GET') {
     const limit = checkRateLimit('planner', req);
@@ -1597,20 +2208,26 @@ async function handlePlannerApi(req, res, pathname, url) {
       try { commands = JSON.parse(rawCommands); } catch (err) { commands = null; }
       if (commands === null) { sendApi(res, 400, { ok: false, error: 'commands debe ser JSON válido.' }); return; }
     }
-    const entry = plannerEnqueue({ text: url.searchParams.get('text') || url.searchParams.get('order') || '', role: url.searchParams.get('role') || '', commands });
-    if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta text (orden) o commands (lista de comandos).' }); return; }
+    const entry = plannerEnqueue({
+      text: url.searchParams.get('text') || url.searchParams.get('order') || '',
+      line: url.searchParams.get('line') || '',
+      role: url.searchParams.get('role') || '',
+      commands,
+    });
+    if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta text, line (consola) o commands (lista de comandos).' }); return; }
     sendApi(res, 200, { ok: true, id: entry.id, order: entry });
     return;
   }
-  if (pathname === '/api/planner') {
+  if (pathname === '/api/planner' || pathname === '/api/planner/status') {
     if (req.method === 'GET') { sendApi(res, 200, plannerStatusPayload()); return; }
+    if (pathname === '/api/planner/status') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/status.' }); return; }
     if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa GET, POST o /api/planner/send en /api/planner.' }); return; }
     const limit = checkRateLimit('planner', req);
     if (!limit.ok) { rateLimited(res, limit, 'Demasiadas órdenes al planificador. Espera un momento.'); return; }
     let body;
     try { body = await readJsonBody(req); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
     const entry = plannerEnqueue(body);
-    if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta un texto de orden o una lista de comandos.' }); return; }
+    if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta un texto de orden, una línea de consola o una lista de comandos.' }); return; }
     sendApi(res, 200, { ok: true, id: entry.id, order: entry });
     return;
   }
@@ -1795,6 +2412,12 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/ai') {
     handleAiApi(req, res, pathname, parsedUrl).catch((err) => {
       try { sendApi(res, 500, { ok: false, error: err?.message || 'Error interno del puente IA.' }); } catch (e) { /* ignorar */ }
+    });
+    return;
+  }
+  if (pathname === '/api/mcp' || pathname === '/mcp') {
+    handleMcpApi(req, res, pathname, parsedUrl).catch((err) => {
+      try { sendApi(res, 500, { jsonrpc: '2.0', id: null, error: { code: -32603, message: err?.message || 'Error interno del servidor MCP.' } }); } catch (e) { /* ignorar */ }
     });
     return;
   }

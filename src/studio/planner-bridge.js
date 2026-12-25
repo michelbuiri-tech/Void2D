@@ -64,21 +64,28 @@ export function parsePlannerPlan(text) {
   return { reply, commands };
 }
 
-// Orden externa normalizada: texto en español, rol del puente y comandos.
+// Orden externa normalizada: texto en español, línea de consola, rol y comandos.
 export function normalizePlannerOrder(raw) {
   const src = typeof raw === 'string' ? { text: raw } : (raw && typeof raw === 'object' ? raw : {});
   const text = cleanText(src.text ?? src.order ?? src.prompt ?? src.message ?? '', PLANNER_ORDER_MAX);
+  const line = cleanText(src.line ?? src.console ?? '', 1000);
   const role = cleanText(src.role, 24) || 'creador';
-  let commands = normalizePlannerCommands(src.commands);
+  const kind = cleanText(src.kind, 16) || (line ? 'console' : '');
+  let rawCommands = src.commands;
+  if (!rawCommands && typeof src.command === 'string' && src.command.trim()) {
+    const args = src.args && typeof src.args === 'object' && !Array.isArray(src.args) ? clonePlainArgs(src.args) : {};
+    rawCommands = [{ command: src.command, args }];
+  }
+  let commands = normalizePlannerCommands(rawCommands);
   let reply = cleanText(src.reply, 800);
-  if (!commands.length && text) {
+  if (!commands.length && !line && text) {
     const plan = parsePlannerPlan(text);
     if (plan) {
       commands = plan.commands;
       if (!reply && plan.reply) reply = plan.reply;
     }
   }
-  return { text, role, commands, reply };
+  return { text, role, commands, reply, line, kind };
 }
 
 // Ejecuta una orden sobre el puente de IA (comandos 2D u otros) o sobre el
@@ -86,6 +93,14 @@ export function normalizePlannerOrder(raw) {
 export function executePlannerOrder(order, hosts = {}) {
   const normalized = normalizePlannerOrder(order);
   const replyPrefix = normalized.reply ? `${normalized.reply} ` : '';
+  if (normalized.line) {
+    if (!hosts.aiBridge || typeof hosts.aiBridge.execute !== 'function') {
+      return { ok: false, reply: 'El puente de IA no está disponible.', results: [] };
+    }
+    const results = hosts.aiBridge.execute(normalized.role || 'creador', [{ command: 'console', args: { line: normalized.line } }]) || [];
+    const ok = results.length > 0 && results.every((r) => r && r.ok !== false);
+    return { ok, reply: `${replyPrefix}${ok ? 'Orden de consola aplicada.' : 'La orden de consola falló.'}`.trim(), results };
+  }
   if (normalized.commands.length) {
     if (!hosts.aiBridge || typeof hosts.aiBridge.execute !== 'function') {
       return { ok: false, reply: 'El puente de IA no está disponible.', results: [] };
@@ -119,6 +134,30 @@ export function executePlannerOrder(order, hosts = {}) {
   return { ok: false, reply: 'La orden externa está vacía.', results: [] };
 }
 
+function boundPlannerValue(value, max = 2000) {
+  if (value === undefined || value === null) return undefined;
+  try {
+    const json = JSON.stringify(value);
+    if (json.length <= max) return value;
+    return { resumen: `${json.slice(0, max)}…` };
+  } catch (err) {
+    return String(value).slice(0, max);
+  }
+}
+
+function plannerResultList(results) {
+  const out = [];
+  for (const r of Array.isArray(results) ? results.slice(0, 24) : []) {
+    if (!r || typeof r !== 'object') continue;
+    const item = { command: cleanText(r.command, 60), ok: r.ok !== false, message: cleanText(r.message, 400) };
+    if (r.line) item.line = cleanText(r.line, 400);
+    if (r.data !== undefined && r.data !== null) item.data = boundPlannerValue(r.data, 2000);
+    if (r.changed !== undefined && r.changed !== null) item.changed = boundPlannerValue(r.changed, 1000);
+    out.push(item);
+  }
+  return out;
+}
+
 // Cliente que consulta el servidor periódicamente, ejecuta las órdenes que
 // llegan y publica el resultado. Se puede usar con fetch inyectado en pruebas.
 export function createPlannerBridge(options = {}) {
@@ -127,6 +166,8 @@ export function createPlannerBridge(options = {}) {
   const intervalMs = Math.max(250, Number(options.intervalMs) || 800);
   const onOrder = typeof options.onOrder === 'function' ? options.onOrder : () => ({ ok: false, reply: 'Sin manejador.', results: [] });
   const onResult = typeof options.onResult === 'function' ? options.onResult : null;
+  const onJobs = typeof options.onJobs === 'function' ? options.onJobs : null;
+  const onContextRequest = typeof options.onContextRequest === 'function' ? options.onContextRequest : null;
   let timer = null;
   let polling = false;
   let disposed = false;
@@ -134,6 +175,37 @@ export function createPlannerBridge(options = {}) {
   let handled = 0;
   let lastResult = null;
   let lastError = '';
+  let lastJobs = [];
+  let lastJobsSig = '';
+  let lastContextAt = 0;
+  let lastContextError = '';
+  let lastContextAttempt = 0;
+
+  async function postContext(force = false) {
+    if (!onContextRequest) return { ok: false, skipped: true };
+    const now = Date.now();
+    if (!force && now - lastContextAttempt < 2000) return { ok: false, throttled: true };
+    lastContextAttempt = now;
+    try {
+      const payload = await onContextRequest();
+      if (!payload || typeof payload !== 'object') return { ok: false, error: 'Contexto vacío.' };
+      const res = await fetchImpl(`${baseUrl}/api/planner/context`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!res || !res.ok) {
+        lastContextError = `HTTP ${res ? res.status : 'sin respuesta'}`;
+        return { ok: false, error: lastContextError };
+      }
+      lastContextAt = Date.now();
+      lastContextError = '';
+      return { ok: true, at: lastContextAt };
+    } catch (err) {
+      lastContextError = String(err?.message || err);
+      return { ok: false, error: lastContextError };
+    }
+  }
 
   async function pollOnce() {
     if (!fetchImpl || disposed || polling) return { ok: false, skipped: true };
@@ -145,6 +217,16 @@ export function createPlannerBridge(options = {}) {
         return { ok: false, error: lastError };
       }
       const data = await res.json();
+      const jobs = Array.isArray(data?.jobs) ? data.jobs : [];
+      const jobsSig = JSON.stringify(jobs.map((j) => [j?.id, j?.status, j?.objective]));
+      if (jobsSig !== lastJobsSig) {
+        lastJobsSig = jobsSig;
+        lastJobs = jobs;
+        if (onJobs) { try { onJobs(jobs); } catch (err) { /* ignorar */ } }
+      }
+      if (data?.needContext && onContextRequest) {
+        await postContext();
+      }
       const orders = Array.isArray(data?.orders) ? data.orders : [];
       for (const order of orders) {
         const id = Math.trunc(Number(order?.id) || 0);
@@ -154,12 +236,21 @@ export function createPlannerBridge(options = {}) {
         catch (err) { outcome = { ok: false, reply: String(err?.message || err), results: [] }; }
         const result = {
           id,
+          jobId: Math.trunc(Number(order?.jobId) || 0),
           ok: !(outcome && outcome.ok === false),
           reply: cleanText(outcome?.reply, 800),
-          results: Array.isArray(outcome?.results) ? outcome.results.slice(0, 24) : [],
+          results: plannerResultList(outcome?.results),
         };
+        if (outcome?.data !== undefined && outcome.data !== null) result.data = boundPlannerValue(outcome.data, 2000);
+        if (outcome?.changed !== undefined && outcome.changed !== null) result.changed = boundPlannerValue(outcome.changed, 1000);
+        if (outcome?.saved) result.saved = true;
         handled++;
         lastResult = { ...result, ts: Date.now() };
+        // En los trabajos externos el contexto del proyecto se actualiza antes
+        // de publicar el resultado para que la IA externa lea el estado nuevo.
+        if (Number(order?.jobId) > 0 && onContextRequest) {
+          try { await postContext(true); } catch (err) { /* el resultado sigue */ }
+        }
         try {
           await fetchImpl(`${baseUrl}/api/planner/result`, {
             method: 'POST',
@@ -173,7 +264,7 @@ export function createPlannerBridge(options = {}) {
         if (onResult) { try { onResult(lastResult); } catch (err) { /* ignorar */ } }
       }
       lastError = '';
-      return { ok: true, orders: orders.length, lastId };
+      return { ok: true, orders: orders.length, lastId, jobs: jobs.length };
     } catch (err) {
       lastError = String(err?.message || err);
       return { ok: false, error: lastError };
@@ -194,11 +285,14 @@ export function createPlannerBridge(options = {}) {
   }
 
   return {
-    pollOnce, start, stop,
+    pollOnce, start, stop, postContext,
     get lastId() { return lastId; },
     get handled() { return handled; },
     get lastResult() { return lastResult; },
     get lastError() { return lastError; },
+    get lastJobs() { return lastJobs; },
+    get lastContextAt() { return lastContextAt; },
+    get lastContextError() { return lastContextError; },
     get running() { return !!timer; },
     dispose() { disposed = true; stop(); },
   };

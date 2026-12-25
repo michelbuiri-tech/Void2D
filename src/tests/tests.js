@@ -202,6 +202,13 @@ import {
   executePlannerOrder, createPlannerBridge,
 } from '../studio/planner-bridge.js';
 import {
+  AI_CONNECT_TOKEN_KEY, normalizeServerOrigin, plannerEndpoints, buildAiConnectPrompts,
+  loadPlannerToken, savePlannerToken,
+} from '../studio/ai-connect.js';
+import {
+  createExternalJob, syncExternalJobsState, executeExternalJobOrder,
+} from '../studio/planner-jobs.js';
+import {
   FPS_MEASURE_SECONDS, summarizeFpsSamples, deviceInfoFromNavigator, normalizeFpsReport,
   buildFpsReport, measureFpsSamples, formatFpsReport,
 } from '../core/fps-measure.js';
@@ -12564,6 +12571,111 @@ export function runTests(engine = null, game = null) {
     if (!copilotOut.ok || copilotText !== 'mueve el objeto NPC a 2, 3' || copilotOut.results.length !== 1) return 'executePlannerOrder no delegó la orden en español al copiloto';
     const emptyOut = executePlannerOrder({}, { aiBridge, copilot });
     if (emptyOut.ok) return 'una orden vacía no debería ejecutarse';
+    return true;
+  });
+
+  test('planificador externo: trabajos con contexto, órdenes de consola y resultados estructurados', () => {
+    const lineOrder = normalizePlannerOrder({ line: 'item add cristal Cristal stack=99' });
+    if (lineOrder.line !== 'item add cristal Cristal stack=99' || lineOrder.kind !== 'console' || lineOrder.commands.length) {
+      return 'normalizePlannerOrder no leyó la orden de consola';
+    }
+    const commandOrder = normalizePlannerOrder({ command: 'spawn_object', args: { frame: 'hero', x: 2, y: 2 } });
+    if (commandOrder.commands.length !== 1 || commandOrder.commands[0].command !== 'spawn_object' || commandOrder.commands[0].args.x !== 2) {
+      return 'normalizePlannerOrder no leyó el comando del puente';
+    }
+    const seen = [];
+    const lineOut = executePlannerOrder({ line: 'stats' }, {
+      aiBridge: {
+        execute(role, commands) {
+          seen.push({ role, commands });
+          return [{ command: 'console', ok: true, message: 'ok', data: { sesion: 1 }, changed: { tipo: 'x' } }];
+        },
+      },
+    });
+    if (!lineOut.ok || seen.length !== 1 || seen[0].commands[0].command !== 'console' || seen[0].commands[0].args.line !== 'stats') {
+      return 'executePlannerOrder no ejecutó la línea de consola';
+    }
+    if (!lineOut.results[0] || lineOut.results[0].changed?.tipo !== 'x') return 'executePlannerOrder perdió el resultado estructurado';
+
+    let saves = 0;
+    let versionName = '';
+    const fakeStudio = {
+      projectName: 'Demo',
+      game: { mode: 'blank', data: { items: {}, recipes: {}, buildings: {}, enemies: {} } },
+      editor: {
+        executeCommand(line) {
+          return { ok: true, message: 'ítem creado', line, data: { hecho: true }, changed: { type: 'items', id: 'cristal' } };
+        },
+      },
+      aiBridge: null,
+      ai: null,
+      saveAll(options) { saves++; return !!(options && options.quiet); },
+      _pushVersion(name) { versionName = name; return { id: 'ver_ext', name }; },
+      _refreshAiFlow() {},
+      onLive() {},
+      log() {},
+    };
+    const job = createExternalJob({ id: 7, objective: 'Crear un ítem', status: 'open' });
+    fakeStudio.externalJobs = new Map([[7, job]]);
+    const res = executeExternalJobOrder(fakeStudio, { jobId: 7, line: 'item add cristal Cristal' });
+    if (!res.outcome.ok || res.outcome.changed?.id !== 'cristal' || res.outcome.data?.hecho !== true) {
+      return `la orden externa no devolvió data y changed: ${JSON.stringify(res.outcome)}`;
+    }
+    if (!res.step.saved || saves !== 1 || job.steps.length !== 1 || job.steps[0].results[0].changed?.id !== 'cristal') {
+      return 'la orden externa no guardó o no anotó el paso en la bitácora';
+    }
+    syncExternalJobsState(fakeStudio, [{ id: 7, objective: 'Crear un ítem', status: 'done', message: 'Listo' }]);
+    if (job.status !== 'done' || !job.events.some((ev) => ev.text.includes('terminado'))) {
+      return 'syncExternalJobsState no marcó el trabajo terminado en la bitácora';
+    }
+    const newJobs = syncExternalJobsState(fakeStudio, [{ id: 8, objective: 'Trabajo nuevo', status: 'open' }]);
+    if (!newJobs.some((j) => j.id === 8) || !versionName.includes('Antes de trabajo externo')) {
+      return 'syncExternalJobsState no creó la versión previa del trabajo nuevo';
+    }
+    return true;
+  });
+
+  test('conexión IA: URL, estado del testigo y prompts para FreeMilk y FreeBuff con HTTP y MCP', () => {
+    if (normalizeServerOrigin({ origin: 'https://motor.example/' }) !== 'https://motor.example') return 'no normalizó la URL del servidor';
+    if (normalizeServerOrigin({ origin: 'https://appassets.androidplatform.net' }) !== '') return 'la APK sin servidor no debería mostrar URL';
+    const endpoints = plannerEndpoints('https://motor.example', 'tok 1');
+    if (!endpoints.http.jobs.endsWith('/api/planner/jobs?token=tok%201') || !endpoints.http.results.includes('/api/planner/jobs/{id}/results?after={after}&wait=10000')) {
+      return 'las direcciones HTTP del planificador son incorrectas';
+    }
+    if (!endpoints.mcp.endsWith('/api/mcp?token=tok%201')) return 'la dirección MCP no incluye el testigo';
+    const withToken = buildAiConnectPrompts({ origin: 'https://motor.example', token: 'secreto', tokenConfigured: true });
+    if (!withToken.freeMilk.includes('FreeMilk') || !withToken.freeBuff.includes('FreeBuff') || withToken.freeMilk === withToken.freeBuff) {
+      return 'los prompts de FreeMilk y FreeBuff no están adaptados por separado';
+    }
+    for (const textValue of [withToken.freeMilk, withToken.freeBuff]) {
+      if (!textValue.includes('https://motor.example/api/mcp')
+        || !textValue.includes('https://motor.example/api/planner/jobs')
+        || !textValue.includes('secreto')
+        || !textValue.includes('void2d_create_job')
+        || !textValue.includes('void2d_send_order')
+        || !textValue.includes('void2d_wait_results')
+        || !textValue.includes('void2d_finish_job')
+        || !textValue.includes('/context')
+        || !textValue.includes('data')
+        || !textValue.includes('changed')) {
+        return 'un prompt de Conexión IA no incluye URL, testigo, herramientas MCP o pasos HTTP';
+      }
+    }
+    if (!withToken.freeBuff.includes('Custom MCP') || !withToken.freeMilk.includes('MCP')) return 'FreeBuff no indica cómo conectar su Custom MCP';
+    const noToken = buildAiConnectPrompts({ origin: 'https://motor.example', token: '', tokenConfigured: true });
+    if (!noToken.freeBuff.includes('TU_PLANNER_TOKEN')) return 'el prompt no avisa del testigo pendiente cuando el servidor lo tiene configurado';
+    const noAuth = buildAiConnectPrompts({ origin: 'https://motor.example', token: '', tokenConfigured: false });
+    if (!noAuth.freeMilk.includes('sin testigo configurado')) return 'el prompt no explica el estado sin testigo';
+    const memory = {
+      data: {},
+      getItem(k) { return this.data[k] ?? null; },
+      setItem(k, v) { this.data[k] = String(v); },
+      removeItem(k) { delete this.data[k]; },
+    };
+    savePlannerToken(memory, 'abc');
+    if (memory.data[AI_CONNECT_TOKEN_KEY] !== 'abc' || loadPlannerToken(memory) !== 'abc') return 'el testigo no se guarda en el dispositivo';
+    savePlannerToken(memory, '');
+    if (loadPlannerToken(memory) !== '') return 'el testigo no se borra al vaciarlo';
     return true;
   });
 

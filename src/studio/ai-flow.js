@@ -522,7 +522,7 @@ export function executeFlowCommand(studio, command) {
   }
 }
 
-function sanitizeFlowResult(result, command) {
+export function sanitizeFlowResult(result, command) {
   const res = result && typeof result === 'object' ? result : {};
   const out = {
     command: cleanText(res.command || command?.command || '', 40),

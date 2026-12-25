@@ -15,6 +15,8 @@ import { DialogueEditor } from './dialogue-editor.js';
 import { emptyDialogueLibrary } from '../core/dialogues.js';
 import { AIBridge } from './ai-bridge.js';
 import { AIFlow, describeFlowChange, buildManualFlowPrompt } from './ai-flow.js';
+import { syncExternalJobsState, executeExternalJobOrder } from './planner-jobs.js';
+import { mountAiConnectCard } from './ai-connect.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE, ENGINE_CODE_FILE } from './engine-code.js';
 import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
 import {
@@ -214,6 +216,8 @@ export class Studio {
     this._flowManualPending = null;
     this._flowManualPrompt = '';
     this._flowManualCopyStatus = '';
+    this.externalJobs = new Map();
+    this._aiConnectCard = null;
     this.engineCode = new EngineCode({ studio: this, storage: this.library?.storage || undefined });
     this.engineCode.onChange = () => this._syncEngineCodeUi();
     this.engineCode.onRun = (res) => {
@@ -2914,6 +2918,61 @@ export class Studio {
     try { el.focus(); el.select(); } catch (err) { /* ignorar */ }
   }
 
+  // Trabajos externos del planificador: la app los detecta y ejecuta sus
+  // órdenes con el mismo ejecutor y bitácora que el Flujo IA.
+  syncExternalJobs(jobs) {
+    return syncExternalJobsState(this, jobs);
+  }
+
+  runExternalJobOrder(order) {
+    const res = executeExternalJobOrder(this, order);
+    return res.outcome;
+  }
+
+  _externalJobStatusLabel(status) {
+    return { open: 'en curso', done: 'terminado', error: 'con error' }[status] || String(status || '');
+  }
+
+  _renderExternalJobsInto(container) {
+    if (!container) return;
+    container.innerHTML = '';
+    if (!(this.externalJobs instanceof Map) || !this.externalJobs.size) return;
+    const jobs = [...this.externalJobs.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    for (const job of jobs) {
+      const card = document.createElement('div');
+      card.className = `flow-step flow-external-job ${job.status === 'error' ? 'error' : job.status === 'done' ? 'ok' : 'ejecutando'}`;
+      const head = document.createElement('div');
+      head.className = 'flow-step-head';
+      const title = document.createElement('strong');
+      title.textContent = `Trabajo externo #${job.id}`;
+      const state = document.createElement('span');
+      state.className = `pill${job.status === 'done' ? ' good' : job.status === 'error' ? ' bad' : ''}`;
+      state.textContent = this._externalJobStatusLabel(job.status);
+      const time = document.createElement('small');
+      time.textContent = fmtTime(job.finishedAt || job.createdAt);
+      head.append(title, state, time);
+      card.appendChild(head);
+      const objective = document.createElement('p');
+      objective.className = 'flow-step-reply';
+      objective.textContent = `Objetivo: ${job.objective || '(sin objetivo)'}`;
+      card.appendChild(objective);
+      if (job.version?.name) {
+        const ver = document.createElement('div');
+        ver.className = 'flow-step-saved';
+        ver.textContent = `Versión previa: ${job.version.name}`;
+        card.appendChild(ver);
+      }
+      for (const ev of (job.events || []).slice(-4)) {
+        const row = document.createElement('div');
+        row.className = `flow-external-event ${ev.kind === 'ok' ? 'ok' : ev.kind === 'err' ? 'err' : ev.kind === 'warn' ? 'warn' : ''}`;
+        row.textContent = `${fmtTime(ev.ts)} · ${ev.text}`;
+        card.appendChild(row);
+      }
+      for (const step of job.steps || []) card.appendChild(this._flowStepEl(step));
+      container.appendChild(card);
+    }
+  }
+
   _flowStateLabel(state) {
     return { idle: 'Listo', running: 'Ejecutando', paused: 'Pausado', done: 'Terminado', stopped: 'Detenido', error: 'Error' }[state] || String(state || 'Listo');
   }
@@ -3109,6 +3168,8 @@ export class Studio {
         eventsEl.scrollTop = eventsEl.scrollHeight;
       }
     }
+    const extHost = body.querySelector('#flowExternalJobs');
+    if (extHost) this._renderExternalJobsInto(extHost);
     const logEl = body.querySelector('#flowLog');
     if (logEl) {
       logEl.innerHTML = '';
@@ -3128,6 +3189,8 @@ export class Studio {
   _renderAiFlow(body) {
     const flow = this.aiFlow;
     if (!flow) { body.innerHTML = '<p class="muted">Flujo IA no disponible.</p>'; return; }
+    if (this._aiConnectCard?.dispose) this._aiConnectCard.dispose();
+    this._aiConnectCard = null;
     const providers = this.aiBridge?.providers || [];
     body.innerHTML = `
       <div class="studio-panel-head">
@@ -3165,7 +3228,9 @@ export class Studio {
       <div class="tool-row"><span class="muted" id="flowProgress">Sin iniciar.</span></div>
       <p class="muted flow-reason" id="flowReason" style="display:none"></p>
       <div id="flowEvents" class="log-list" style="max-height:110px" aria-live="polite"></div>
+      <div id="flowExternalJobs" class="flow-external-jobs"></div>
       <div id="flowLog" class="flow-log" aria-live="polite"></div>
+      <div id="flowAiConnect"></div>
     `;
     const objEl = body.querySelector('#flowObjective');
     objEl?.addEventListener('input', () => { flow.draftObjective = objEl.value; });
@@ -3224,6 +3289,13 @@ export class Studio {
       this._submitFlowManualResponse();
     });
     this._flowAiStatus = null;
+    const connectHost = body.querySelector('#flowAiConnect');
+    if (connectHost) {
+      this._aiConnectCard = mountAiConnectCard(connectHost, {
+        origin: typeof location !== 'undefined' ? location.origin : '',
+        storage: this.library?.storage || (typeof localStorage !== 'undefined' ? localStorage : null),
+      });
+    }
     this._refreshAiFlow();
     this.aiBridge?.serverStatus?.().then((st) => {
       this._flowAiStatus = st && typeof st === 'object' ? st : { ok: false };
