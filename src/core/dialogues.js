@@ -485,6 +485,7 @@ export class DialogueRuntime {
     this.current = null;
     this.steps = 0;
     this.lastError = '';
+    this.history = [];
   }
 
   setLibrary(raw) {
@@ -541,9 +542,52 @@ export class DialogueRuntime {
     this.conversation = dialogue;
     this.steps = 0;
     this.current = null;
+    this.history = [];
     this.nodeId = dialogueStartNodeId(dialogue);
     this._resolve(this.nodeId);
     return this.getState();
+  }
+
+  // Restaura una conversación guardada en la misma línea o elección, sin volver
+  // a ejecutar las acciones ya aplicadas ni reiniciar desde el principio.
+  restore(snapshot) {
+    const data = snapshot && typeof snapshot === 'object' ? snapshot : null;
+    if (!data || !data.dialogueId || !data.nodeId) return false;
+    const dialogue = this.library.dialogues.find((d) => d.id === data.dialogueId);
+    if (!dialogue) return false;
+    const node = dialogue.nodes.find((n) => n.id === data.nodeId);
+    if (!node || (node.kind !== 'line' && node.kind !== 'choice')) return false;
+    this.active = true;
+    this.finished = false;
+    this.dialogueId = dialogue.id;
+    this.conversation = dialogue;
+    this.steps = Math.max(0, Math.trunc(Number(data.step) || 0));
+    this.nodeId = node.id;
+    this.lastError = '';
+    this.history = [];
+    if (node.kind === 'choice') {
+      const options = this._visibleOptions(node);
+      if (!options.length) { this._finish(); return true; }
+      this.current = {
+        kind: 'choice', nodeId: node.id, next: '', text: node.text || '',
+        speaker: '', portrait: '', options,
+      };
+    } else {
+      this.current = {
+        kind: 'line', nodeId: node.id, next: node.next || '', text: node.text || '',
+        speaker: node.speaker || '', portrait: node.portrait || '',
+        options: [],
+      };
+      this._logHistory({ kind: 'line', speaker: this.current.speaker || '', text: this.current.text || '' });
+    }
+    return true;
+  }
+
+  _logHistory(entry) {
+    if (!entry) return;
+    if (entry.kind === 'line' && !entry.text && !entry.speaker) return;
+    this.history.push({ kind: entry.kind, speaker: entry.speaker || '', text: entry.text || '' });
+    if (this.history.length > 64) this.history.shift();
   }
 
   advance() {
@@ -560,6 +604,7 @@ export class DialogueRuntime {
     const wanted = Math.trunc(Number(index));
     const option = (this.current.options || []).find((entry) => entry.index === wanted);
     if (!option) return this.getState();
+    this._logHistory({ kind: 'reply', speaker: '', text: option.label });
     this.steps++;
     this._runActions(option.actions);
     this._resolve(option.next || '');
@@ -585,6 +630,7 @@ export class DialogueRuntime {
     this.active = false;
     this.current = null;
     this.nodeId = '';
+    this.history = [];
     return this.getState();
   }
 
@@ -681,6 +727,7 @@ export class DialogueRuntime {
         portrait: node.portrait || '',
         options: [],
       };
+      this._logHistory({ kind: 'line', speaker: this.current.speaker, text: this.current.text });
       return;
     }
     this._finish();
@@ -691,6 +738,7 @@ export class DialogueRuntime {
     this.finished = true;
     this.current = null;
     this.nodeId = '';
+    this.history = [];
   }
 
   getState() {
@@ -707,6 +755,7 @@ export class DialogueRuntime {
         portrait: '',
         options: [],
         step: this.steps,
+        history: [],
         error: this.lastError || '',
       };
     }
@@ -722,6 +771,7 @@ export class DialogueRuntime {
       portrait: this.current.portrait || '',
       options: (this.current.options || []).map((opt) => ({ index: opt.index, label: opt.label })),
       step: this.steps,
+      history: this.history.map((entry) => ({ ...entry })),
       error: this.lastError || '',
     };
   }

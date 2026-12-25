@@ -921,6 +921,14 @@ export class Studio {
     const imported = this.editor?.getImportedFrameNames ? this.editor.getImportedFrameNames() : [];
     const frames = imported.filter((name) => atlas?.frames && atlas.frames[name]);
     if (!frames.includes(this.blankFrameChoice)) this.blankFrameChoice = frames[0] || '';
+    const dialogueLib = typeof game.getDialogues === 'function' ? game.getDialogues() : { dialogues: [] };
+    const dialogues = Array.isArray(dialogueLib.dialogues) ? dialogueLib.dialogues : [];
+    const dialogueLabel = (ref) => {
+      if (!ref) return '';
+      const found = dialogues.find((d) => d.id === ref)
+        || dialogues.find((d) => String(d.name || '').toLowerCase() === String(ref).toLowerCase());
+      return found ? found.name : String(ref);
+    };
     const frameOptionsFor = (current = '') => {
       const names = [...frames];
       if (current && !names.includes(current)) names.unshift(current);
@@ -1008,7 +1016,7 @@ export class Studio {
           <button type="button" class="blank-tree-visibility" data-blank-visible="${esc(obj.id)}" data-focusable aria-pressed="${hidden ? 'false' : 'true'}" aria-label="${hidden ? 'Mostrar' : 'Ocultar'} ${esc(obj.name)}" title="${hidden ? 'Oculto' : 'Visible'}">${icon(hidden ? 'eyeOff' : 'eye')}</button>
           <button type="button" class="blank-tree-select" data-blank-select="${esc(obj.id)}" data-focusable aria-pressed="${isSelected ? 'true' : 'false'}">
             <strong>${esc(obj.name)}</strong>
-            <small>${esc(obj.frame)} · x ${Number(obj.x).toFixed(2)} · y ${Number(obj.y).toFixed(2)}${isCtrl ? ' · controlado' : ''}${hidden ? ' · oculto' : ''}${objPrefab ? ` · prefab ${esc(objPrefab.name)}` : ''}</small>
+            <small>${esc(obj.frame)} · x ${Number(obj.x).toFixed(2)} · y ${Number(obj.y).toFixed(2)}${isCtrl ? ' · controlado' : ''}${hidden ? ' · oculto' : ''}${obj.dialogue ? ` · diálogo ${esc(dialogueLabel(obj.dialogue))}` : ''}${objPrefab ? ` · prefab ${esc(objPrefab.name)}` : ''}</small>
           </button>
           <div class="blank-tree-actions">
             <button type="button" class="btn ghost small" data-blank-object-up="${esc(obj.id)}" data-focusable ${info.index <= 0 ? 'disabled' : ''} aria-label="Subir ${esc(obj.name)}">↑</button>
@@ -1023,9 +1031,10 @@ export class Studio {
     const selectedPrefabTpl = selectedPrefab ? (selectedPrefab.objects.find((o) => o.id === selected.prefabPartId) || null) : null;
     const selectedOverrides = selected?.prefabOverrides || {};
     const modifiedProps = Object.keys(selectedOverrides).filter((k) => selectedOverrides[k]);
-    const prefabPropRows = [['name', 'Nombre'], ['frame', 'Frame'], ['visible', 'Visible'], ['x', 'X'], ['y', 'Y'], ['rotation', 'Rotación']];
+    const prefabPropRows = [['name', 'Nombre'], ['frame', 'Frame'], ['visible', 'Visible'], ['x', 'X'], ['y', 'Y'], ['rotation', 'Rotación'], ['dialogue', 'Diálogo']];
     const prefabValueText = (prop, value) => {
       if (prop === 'visible') return value === false ? 'no' : 'sí';
+      if (prop === 'dialogue') return value ? dialogueLabel(value) : 'sin conversación';
       if (typeof value === 'number') return value.toFixed(2);
       return String(value ?? '');
     };
@@ -1109,10 +1118,19 @@ export class Studio {
       const colCfg = selected.collider || { enabled: true, solid: false, width: 1, height: 1 };
       const camFollowCfg = selected.cameraFollow || { enabled: true, smooth: 9, offsetX: 0, offsetY: 0 };
       const charModeOptions = CHARACTER_MODES.map((mode) => `<option value="${mode}"${charCfg.mode === mode ? ' selected' : ''}>${esc(CHARACTER_MODE_LABELS[mode] || mode)}</option>`).join('');
+      const dialogueOptions = [
+        `<option value=""${!selected.dialogue ? ' selected' : ''}>Sin conversación</option>`,
+        ...dialogues.map((d) => `<option value="${esc(d.id)}"${selected.dialogue === d.id ? ' selected' : ''}>${esc(d.name)}</option>`),
+      ];
+      if (selected.dialogue && !dialogues.some((d) => d.id === selected.dialogue)) {
+        dialogueOptions.push(`<option value="${esc(selected.dialogue)}" selected>${esc(dialogueLabel(selected.dialogue))}</option>`);
+      }
       return `
       <div class="field-row"><label for="blankObjName">Nombre</label><input id="blankObjName" type="text" maxlength="40" value="${esc(selected.name)}" data-focusable></div>
       <div class="field-row"><label for="blankObjFrame">Frame</label><select id="blankObjFrame" data-focusable>${frameOptionsFor(selected.frame)}</select></div>
       <div class="field-row"><label for="blankObjParent">Padre</label><select id="blankObjParent" data-focusable><option value="">Sin padre (raíz)</option>${parentOptions}</select></div>
+      <div class="field-row"><label for="blankObjDialogue">Conversación al interactuar</label><select id="blankObjDialogue" data-focusable>${dialogueOptions.join('')}</select></div>
+      <p class="muted">Al pulsar interactuar a menos de dos tiles del objeto se abre esta conversación en el juego.</p>
       <div class="blank-sprite-fields">
         <label>X local<input id="blankObjX" type="number" step="0.25" value="${Number(selected.x).toFixed(2)}" data-focusable aria-label="X local de ${esc(selected.name)}"></label>
         <label>Y local<input id="blankObjY" type="number" step="0.25" value="${Number(selected.y).toFixed(2)}" data-focusable aria-label="Y local de ${esc(selected.name)}"></label>
@@ -1598,6 +1616,18 @@ export class Studio {
           return;
         }
         this._blankTreeEdited('Padre del objeto actualizado.', 'Escena: editar objeto');
+      });
+      const dialogueInput = body.querySelector('#blankObjDialogue');
+      dialogueInput?.addEventListener('change', () => {
+        if (!game.updateSceneSprite(selected.id, { dialogue: dialogueInput.value })) {
+          this.onToast('No se pudo guardar la conversación del objeto.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited(
+          dialogueInput.value ? 'Conversación del objeto actualizada.' : 'Conversación del objeto quitada.',
+          'Escena: conversación del objeto',
+        );
       });
       const applyTransform = () => {
         const x = parseFloat(body.querySelector('#blankObjX')?.value);

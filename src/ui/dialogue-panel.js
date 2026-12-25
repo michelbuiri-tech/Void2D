@@ -1,6 +1,7 @@
 // Panel de diálogo táctil compartido por BlankGame en la app y por los juegos
 // 2D exportados: muestra el retrato, el hablante, el texto y las opciones de la
-// conversación activa, y avanza con la acción de interactuar o tocando la caja.
+// conversación activa, permite recorrerlas con teclado o mando y guarda un
+// registro desplegable de las líneas y respuestas ya vistas.
 const DIALOGUE_PANEL_MARKUP = `
   <div class="dialogue-box">
     <div class="dialogue-portrait-wrap hidden" data-dialogue-portrait-wrap>
@@ -10,7 +11,9 @@ const DIALOGUE_PANEL_MARKUP = `
       <header class="dialogue-head">
         <strong data-dialogue-speaker></strong>
         <span data-dialogue-step class="muted"></span>
+        <button type="button" class="btn ghost small dialogue-log-toggle" data-dialogue-log-toggle aria-expanded="false">Registro</button>
       </header>
+      <div data-dialogue-log class="dialogue-log hidden" role="log" aria-label="Registro de líneas vistas"></div>
       <p data-dialogue-text></p>
       <div data-dialogue-choices class="dialogue-choices"></div>
       <button type="button" class="btn accent dialogue-continue hidden" data-dialogue-continue>Continuar</button>
@@ -58,6 +61,22 @@ export function createDialoguePanel(options = {}) {
   let panel = options.panel || null;
   if (panel) {
     if (!panel.querySelector('[data-dialogue-text]')) panel.innerHTML = DIALOGUE_PANEL_MARKUP;
+    if (!panel.querySelector('[data-dialogue-log]')) {
+      const box = panel.querySelector('.dialogue-main') || panel;
+      const head = panel.querySelector('.dialogue-head');
+      const log = doc.createElement('div');
+      log.className = 'dialogue-log hidden';
+      log.setAttribute('data-dialogue-log', '');
+      log.setAttribute('role', 'log');
+      box.insertBefore(log, head ? head.nextSibling : box.firstChild);
+      const btn = doc.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn ghost small dialogue-log-toggle';
+      btn.setAttribute('data-dialogue-log-toggle', '');
+      btn.setAttribute('aria-expanded', 'false');
+      btn.textContent = 'Registro';
+      (head || box).appendChild(btn);
+    }
   } else {
     panel = doc.createElement('section');
     panel.className = 'blank-dialogue-panel hidden';
@@ -75,6 +94,8 @@ export function createDialoguePanel(options = {}) {
   const textEl = panel.querySelector('[data-dialogue-text]');
   const choicesEl = panel.querySelector('[data-dialogue-choices]');
   const continueBtn = panel.querySelector('[data-dialogue-continue]');
+  const logToggle = panel.querySelector('[data-dialogue-log-toggle]');
+  const logEl = panel.querySelector('[data-dialogue-log]');
   const getAtlas = () => {
     if (typeof options.getAtlas === 'function') {
       try { return options.getAtlas(); } catch (err) { return null; }
@@ -83,6 +104,9 @@ export function createDialoguePanel(options = {}) {
   };
   let signature = '';
   let hidden = panel.classList.contains('hidden');
+  let logOpen = false;
+  let currentHistory = [];
+  let currentCursor = 0;
 
   const onAdvance = () => {
     if (typeof options.onAdvance === 'function') options.onAdvance();
@@ -90,6 +114,61 @@ export function createDialoguePanel(options = {}) {
   const onChoose = (index) => {
     if (typeof options.onChoose === 'function') options.onChoose(index);
   };
+  const onMove = (delta) => {
+    if (typeof options.onMove === 'function') options.onMove(delta);
+  };
+  const onConfirm = () => {
+    if (typeof options.onConfirm === 'function') options.onConfirm();
+  };
+
+  const renderLog = (history = currentHistory) => {
+    if (!logEl) return;
+    logEl.innerHTML = '';
+    const entries = Array.isArray(history) ? history : [];
+    if (!entries.length) {
+      const empty = doc.createElement('p');
+      empty.className = 'muted dialogue-log-empty';
+      empty.textContent = 'Aún no hay líneas vistas en esta conversación.';
+      logEl.appendChild(empty);
+    } else {
+      for (const entry of entries) {
+        const row = doc.createElement('div');
+        row.className = `dialogue-log-entry${entry && entry.kind === 'reply' ? ' reply' : ''}`;
+        if (entry && entry.speaker) {
+          const who = doc.createElement('strong');
+          who.textContent = entry.speaker;
+          row.appendChild(who);
+        }
+        const txt = doc.createElement('span');
+        txt.textContent = entry && entry.kind === 'reply' ? `» ${entry.text || ''}` : (entry?.text || '');
+        row.appendChild(txt);
+        logEl.appendChild(row);
+      }
+    }
+    logEl.classList.toggle('hidden', !logOpen);
+    if (logToggle) logToggle.setAttribute('aria-expanded', logOpen ? 'true' : 'false');
+    if (logOpen) logEl.scrollTop = logEl.scrollHeight;
+  };
+
+  const applyCursor = () => {
+    if (!choicesEl) return;
+    const buttons = choicesEl.querySelectorAll('[data-dialogue-choice]');
+    buttons.forEach((btn, pos) => {
+      const active = pos === currentCursor;
+      btn.classList.toggle('selected', active);
+      btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
+  };
+
+  const toggleLog = () => {
+    logOpen = !logOpen;
+    renderLog();
+  };
+
+  logToggle?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    toggleLog();
+  });
 
   panel.addEventListener('click', (event) => {
     if (event.target?.closest?.('button')) return;
@@ -100,6 +179,27 @@ export function createDialoguePanel(options = {}) {
     onAdvance();
   });
 
+  // Teclado cuando el panel está abierto: flechas para moverse, Intro/Espacio
+  // para confirmar y Escape para cerrar (si el anfitrión lo permite).
+  const onKeyDown = (event) => {
+    if (hidden) return;
+    const key = String(event.key || '');
+    if (key === 'ArrowUp' || key === 'ArrowLeft') {
+      event.preventDefault?.();
+      if (panel.dataset.kind === 'choice') onMove(-1);
+    } else if (key === 'ArrowDown' || key === 'ArrowRight') {
+      event.preventDefault?.();
+      if (panel.dataset.kind === 'choice') onMove(1);
+    } else if (key === 'Enter' || key === ' ') {
+      if (panel.dataset.kind === 'choice') { event.preventDefault?.(); onConfirm(); }
+      else if (panel.dataset.kind === 'line') { event.preventDefault?.(); onAdvance(); }
+    } else if (key === 'Escape' && typeof options.onClose === 'function') {
+      event.preventDefault?.();
+      options.onClose();
+    }
+  };
+  if (typeof doc.addEventListener === 'function') doc.addEventListener('keydown', onKeyDown);
+
   const hide = () => {
     if (!hidden) {
       panel.classList.add('hidden');
@@ -107,6 +207,11 @@ export function createDialoguePanel(options = {}) {
     }
     panel.removeAttribute('data-kind');
     signature = '';
+    logOpen = false;
+    currentHistory = [];
+    currentCursor = 0;
+    if (logEl) { logEl.innerHTML = ''; logEl.classList.add('hidden'); }
+    if (logToggle) { logToggle.textContent = 'Registro'; logToggle.setAttribute('aria-expanded', 'false'); }
   };
 
   const update = (state, updateOptions = {}) => {
@@ -122,13 +227,19 @@ export function createDialoguePanel(options = {}) {
     panel.dataset.kind = state.kind || '';
     panel.dataset.dialogue = state.dialogueId || '';
     const optionsList = Array.isArray(state.options) ? state.options : [];
+    const history = Array.isArray(state.history) ? state.history : [];
+    const cursorRaw = Math.trunc(Number(state.cursor) || 0);
+    const cursor = optionsList.length ? Math.max(0, Math.min(optionsList.length - 1, cursorRaw)) : 0;
     const sig = [
       state.dialogueId || '', state.nodeId || '', state.kind || '', state.step ?? '',
       state.speaker || '', state.text || '', state.portrait || '',
       optionsList.map((opt) => `${opt.index}:${opt.label}`).join('|'),
+      cursor, history.length,
     ].join('§');
     if (sig === signature) return true;
     signature = sig;
+    currentHistory = history;
+    currentCursor = cursor;
     if (speakerEl) speakerEl.textContent = state.speaker || (state.kind === 'choice' ? (state.dialogueName || '') : '');
     if (stepEl) stepEl.textContent = typeof state.step === 'number' && state.active ? `${state.step + 1}` : '';
     if (textEl) textEl.textContent = state.text || '';
@@ -148,8 +259,11 @@ export function createDialoguePanel(options = {}) {
         choicesEl.appendChild(btn);
       }
       choicesEl.classList.toggle('hidden', !optionsList.length);
+      applyCursor();
     }
     if (continueBtn) continueBtn.classList.toggle('hidden', state.kind !== 'line');
+    if (logToggle) logToggle.textContent = logOpen ? 'Ocultar registro' : 'Registro';
+    renderLog(history);
     const hasPortrait = !!state.portrait && drawDialoguePortrait(portraitCanvas, getAtlas(), state.portrait);
     if (portraitWrap) portraitWrap.classList.toggle('hidden', !hasPortrait);
     if (!hasPortrait && portraitCanvas && typeof portraitCanvas.getContext === 'function') {
@@ -165,7 +279,10 @@ export function createDialoguePanel(options = {}) {
     panel,
     update,
     hide,
+    toggleLog,
+    get logOpen() { return logOpen; },
     destroy() {
+      if (typeof doc.removeEventListener === 'function') doc.removeEventListener('keydown', onKeyDown);
       if (typeof panel.remove === 'function') panel.remove();
     },
   };

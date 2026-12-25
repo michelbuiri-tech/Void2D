@@ -16,7 +16,7 @@ export const SCENE_BACKGROUND_LAYERS_LIMIT = 16;
 export const SCENE_LAYER_SPEED_MIN = -8;
 export const SCENE_LAYER_SPEED_MAX = 8;
 export const PREFAB_LIMIT = 64;
-export const PREFAB_OVERRIDE_PROPS = ['name', 'frame', 'visible', 'x', 'y', 'rotation', 'parentId', 'order'];
+export const PREFAB_OVERRIDE_PROPS = ['name', 'frame', 'visible', 'x', 'y', 'rotation', 'parentId', 'order', 'dialogue'];
 
 function finite(v, fallback) {
   const n = Number(v);
@@ -189,6 +189,8 @@ function normalizeSceneObject(src, index, usedIds, prefabContext = null) {
   for (const field of ['image', 'imageResourceId', 'imageId', 'sound', 'soundId', 'audio', 'audioId', 'clip', 'font', 'fontId', 'script', 'scriptId', 'animMachine']) {
     if (typeof src[field] === 'string' && src[field].trim()) obj[field] = cleanText(src[field], 120);
   }
+  // Conversación del proyecto que abre este objeto al interactuar cerca de él.
+  if (typeof src.dialogue === 'string' && src.dialogue.trim()) obj.dialogue = cleanText(src.dialogue, 120);
   // Datos de componentes de extensiones locales: se conservan aunque la
   // extensión esté desactivada para no perder lo guardado en la escena.
   const ext = normalizeExtData(src.ext ?? src.extensionData);

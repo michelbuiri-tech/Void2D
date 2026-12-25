@@ -321,6 +321,7 @@ export function createExportedGame(options = {}) {
     }
     sandbox.mode = 'game';
     sandbox.skipDialogueStart = true;
+    sandbox.restoreDialogue = snapshot.dialogue && typeof snapshot.dialogue === 'object' ? snapshot.dialogue : null;
     if (!game.attachTestSandbox(sandbox)) return false;
     visited.clear();
     if (Array.isArray(snapshot.visited)) {
@@ -400,6 +401,7 @@ export function createExportedGame(options = {}) {
       visited: [...savedVisited],
       completed: !!completed,
       inventory: game.inventory && typeof game.inventory === 'object' ? { ...game.inventory } : null,
+      dialogue: typeof game.getDialogueSaveState === 'function' ? game.getDialogueSaveState() : null,
     };
   }
 
@@ -618,6 +620,8 @@ export async function bootExportedGame(options = {}) {
         container: touchStage,
         onAdvance: () => { try { controller.game.advanceDialogue(); } catch (err) { /* ignorar */ } },
         onChoose: (index) => { try { controller.game.chooseDialogue(index); } catch (err) { /* ignorar */ } },
+        onMove: (delta) => { try { controller.game.moveDialogueCursor(delta); } catch (err) { /* ignorar */ } },
+        onConfirm: () => { try { controller.game.confirmDialogue(); } catch (err) { /* ignorar */ } },
       });
       const p1Jump = data.actions.jump.touch === 'button';
       const p2Jump = !!(data.coop && data.actions2 && data.actions2.jump && data.actions2.jump.touch === 'button');

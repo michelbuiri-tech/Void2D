@@ -904,6 +904,13 @@ button{font:inherit;color:inherit;cursor:pointer}
 .blank-dialogue-panel .dialogue-choice{text-align:left;min-height:44px;padding:9px 12px;font-size:14px;border-radius:9px;border:1px solid var(--border);background:rgba(255,255,255,.05);color:var(--ink)}
 .blank-dialogue-panel .dialogue-continue{align-self:flex-end;min-height:42px;padding:8px 16px;border-radius:9px;border:0;background:var(--accent);color:#04170f;font-weight:800;font-size:13px}
 .blank-dialogue-panel .dialogue-continue.hidden{display:none!important}
+.blank-dialogue-panel .dialogue-head .dialogue-log-toggle{margin-left:auto;min-height:32px;padding:4px 9px;font-size:11px;border-radius:8px;border:1px solid var(--border);background:rgba(255,255,255,.05);color:var(--ink)}
+.blank-dialogue-panel .dialogue-log{max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding:7px 9px;border-radius:8px;border:1px solid var(--border);background:rgba(0,0,0,.28);font-size:12px}
+.blank-dialogue-panel .dialogue-log.hidden{display:none!important}
+.blank-dialogue-panel .dialogue-log-entry{display:flex;gap:6px;line-height:1.35}
+.blank-dialogue-panel .dialogue-log-entry strong{color:var(--accent);flex:0 0 auto;font-size:11px}
+.blank-dialogue-panel .dialogue-log-entry.reply span{color:#b9e8cf}
+.blank-dialogue-panel .dialogue-choice.selected{border-color:#8ff0c8;box-shadow:0 0 0 2px rgba(111,224,180,.35);background:rgba(111,224,180,.14)}
 .export-toast{position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:80;padding:8px 14px;border-radius:10px;background:rgba(10,34,27,.95);border:1px solid rgba(121,221,178,.45);font-size:12px;max-width:90vw;text-align:center}
 @media (hover:hover) and (pointer:fine){.export-jump{display:none}}
 .colony-hud{position:absolute;inset:0;pointer-events:none;font-size:12px}

@@ -10724,6 +10724,250 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('diálogos: interactuar con objetos, cursor, guardado de la conversación y registro', () => {
+    const lib = normalizeDialogueLibrary({
+      dialogues: [{
+        id: 'dlg_npc', name: 'Saludo del NPC', startOnPlay: false,
+        nodes: [
+          { id: 's', kind: 'start', next: 'l1' },
+          { id: 'l1', kind: 'line', speaker: 'Aldeano', text: 'Hola, viajero.', next: 'c1' },
+          { id: 'c1', kind: 'choice', text: '¿Qué dices?', options: [
+            { id: 'o1', label: 'Aceptar', next: 'l2' },
+            { id: 'o2', label: 'Preguntar', next: 'l3' },
+          ] },
+          { id: 'l2', kind: 'line', speaker: 'Aldeano', text: 'Gracias.', next: '' },
+          { id: 'l3', kind: 'line', speaker: 'Aldeano', text: 'Claro.', next: '' },
+        ],
+      }],
+    });
+
+    // 1) Runtime: registro de líneas/respuestas y restauración del estado.
+    const rt = new DialogueRuntime(lib);
+    let st = rt.start('dlg_npc');
+    if (st.history.length !== 1 || st.history[0].text !== 'Hola, viajero.') return 'el registro no apuntó la primera línea';
+    st = rt.advance();
+    if (st.kind !== 'choice' || st.history.length !== 1) return 'la elección no debe apuntar todavía una respuesta';
+    const savedChoice = { dialogueId: st.dialogueId, nodeId: st.nodeId, step: st.step };
+    st = rt.choose(1);
+    if (st.text !== 'Claro.' || st.history.length !== 3 || st.history[1].kind !== 'reply' || st.history[1].text !== 'Preguntar') {
+      return 'el registro no apuntó la respuesta elegida y la línea siguiente';
+    }
+    const rt2 = new DialogueRuntime(lib);
+    if (!rt2.restore(savedChoice)) return 'restore no restauró la elección';
+    const rst = rt2.getState();
+    if (rst.kind !== 'choice' || rst.nodeId !== 'c1' || rst.options.length !== 2 || rst.step !== savedChoice.step) {
+      return 'la elección restaurada no coincide con la guardada';
+    }
+    rt2.close();
+    if (rt2.getState().history.length !== 0) return 'el registro no se vacía al cerrar la conversación';
+    const rt3 = new DialogueRuntime(lib);
+    if (!rt3.restore({ dialogueId: 'dlg_npc', nodeId: 'l2', step: 4 })) return 'restore no restauró una línea';
+    if (rt3.getState().text !== 'Gracias.') return 'la línea restaurada no es la correcta';
+
+    // 2) BlankGame: objeto con conversación, interacción a menos de 2 tiles,
+    // cursor con mando/teclado, confirmación y guardado de la partida.
+    const game = new BlankGame({ saveKey: 'probon.test.dialogue.objects' });
+    let savedData = null;
+    game.saveManager = { load: () => null, save: (data) => { savedData = data; return true; }, lastError: null };
+    const fake = blankExportFakeEngine();
+    fake.engine.atlas.frames.hero = { id: 70, w: 16, h: 16 };
+    fake.engine.atlas.frames.npc = { id: 71, w: 16, h: 16 };
+    const keys = { interact: false, up: false, down: false, left: false, right: false };
+    fake.engine.input.isDown = (action) => !!keys[action];
+    game.setup(fake.engine);
+    const hero = game.addSceneSprite('hero', { x: 2, y: 2 });
+    const npc = game.addSceneSprite('npc', { x: 3.5, y: 2 });
+    if (!hero || !npc) return 'no se crearon los sprites de la prueba de diálogos';
+    game.setDialogues(lib);
+    if (!game.updateSceneSprite(npc.id, { dialogue: 'dlg_npc' })) return 'no se pudo asignar la conversación al objeto';
+    const activeScene = game.getScene().scenes.find((s) => s.id === game.getScene().activeSceneId);
+    if (activeScene.objects.find((o) => o.id === npc.id)?.dialogue !== 'dlg_npc') return 'la conversación no quedó guardada en la escena';
+    if (!game.startTest()) return 'no arrancó la prueba para diálogos de objetos';
+    st = game.getDialogueState();
+    if (st.active) return 'una conversación sin inicio al jugar no debe abrirse sola';
+    keys.interact = true;
+    game.stepTestSandbox(1 / 60);
+    st = game.getDialogueState();
+    if (!st.active || st.dialogueId !== 'dlg_npc' || st.text !== 'Hola, viajero.') return 'interactuar cerca del objeto no abrió su conversación';
+    keys.interact = false;
+    game.stepTestSandbox(1 / 60);
+    keys.interact = true;
+    game.stepTestSandbox(1 / 60);
+    st = game.getDialogueState();
+    if (st.kind !== 'choice' || st.cursor !== 0) return 'la conversación no llegó a la elección con el cursor inicial';
+    keys.interact = false;
+    keys.down = true;
+    game.stepTestSandbox(1 / 60);
+    st = game.getDialogueState();
+    if (st.cursor !== 1) return 'bajar con el mando no movió el cursor';
+    keys.down = false;
+    game.stepTestSandbox(1 / 60);
+    keys.up = true;
+    game.stepTestSandbox(1 / 60);
+    st = game.getDialogueState();
+    if (st.cursor !== 0) return 'subir con el mando no movió el cursor';
+    keys.up = false;
+    game.stepTestSandbox(1 / 60);
+    keys.down = true;
+    game.stepTestSandbox(1 / 60);
+    st = game.getDialogueState();
+    if (st.cursor !== 1) return 'el cursor no volvió a la segunda opción';
+    keys.down = false;
+    if (!game.save()) return 'no se guardó la partida durante la elección';
+    if (!savedData || !savedData.dialogue || savedData.dialogue.active !== true || savedData.dialogue.nodeId !== 'c1' || savedData.dialogue.cursor !== 1) {
+      return 'el guardado no incluyó la conversación activa con su nodo y cursor';
+    }
+    game.stepTestSandbox(1 / 60);
+    keys.interact = true;
+    game.stepTestSandbox(1 / 60);
+    st = game.getDialogueState();
+    if (st.text !== 'Claro.') return 'confirmar con interactuar no eligió la opción marcada por el cursor';
+    if (st.history.length !== 3 || st.history[1].kind !== 'reply' || st.history[1].text !== 'Preguntar') {
+      return 'el historial no incluye la respuesta elegida';
+    }
+    game.stopTest();
+
+    const game2 = new BlankGame({ saveKey: 'probon.test.dialogue.objects' });
+    game2.saveManager = { load: () => savedData, save: () => true, lastError: null };
+    game2.setup(blankExportFakeEngine().engine);
+    if (game2.getDialogues().dialogues.length !== 1) return 'la partida guardada no conservó los diálogos';
+    if (!game2.startTest()) return 'no se pudo reabrir la partida con la conversación guardada';
+    st = game2.getDialogueState();
+    if (!st.active || st.kind !== 'choice' || st.nodeId !== 'c1' || st.cursor !== 1) {
+      return 'al reabrir la partida no se restauró la elección en su nodo y cursor';
+    }
+    game2.stopTest();
+
+    // 3) Un objeto a más de dos tiles no abre su conversación.
+    const game3 = new BlankGame({ saveKey: 'probon.test.dialogue.far' });
+    game3.saveManager = { load: () => null, save: () => true, lastError: null };
+    const fake3 = blankExportFakeEngine();
+    fake3.engine.atlas.frames.hero = { id: 70, w: 16, h: 16 };
+    fake3.engine.atlas.frames.npc = { id: 71, w: 16, h: 16 };
+    let farInteract = false;
+    fake3.engine.input.isDown = (action) => action === 'interact' && farInteract;
+    game3.setup(fake3.engine);
+    game3.addSceneSprite('hero', { x: 0, y: 0 });
+    const farNpc = game3.addSceneSprite('npc', { x: 5, y: 0 });
+    game3.setDialogues(lib);
+    game3.updateSceneSprite(farNpc.id, { dialogue: 'dlg_npc' });
+    if (!game3.startTest()) return 'no arrancó la prueba del objeto lejano';
+    farInteract = true;
+    game3.stepTestSandbox(1 / 60);
+    if (game3.getDialogueState().active) return 'se abrió el diálogo de un objeto a más de dos tiles';
+    game3.stopTest();
+
+    // 4) Exportación web: game.json conserva la conversación del objeto y el
+    // juego exportado abre el diálogo al interactuar y restaura la elección.
+    const fixture = webExportFixture();
+    fixture.dialogues = lib;
+    fixture.blankScene.scenes[0].objects.push({
+      id: 'npc', name: 'Aldeano', frame: 'hero', parentId: '', visible: true, order: 1, x: 1, y: 0, rotation: 0, dialogue: 'dlg_npc',
+    });
+    const built = buildWebGameExport(fixture, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), persist: true });
+    if (!built.ok) return `la exportación con diálogo en objeto falló: ${JSON.stringify(built.missing)}`;
+    const json = JSON.parse(built.files.find((f) => f.path === 'game.json').data);
+    const exportedScene = json.scene.scenes.find((s) => s.id === 'scene_1');
+    const exportedNpc = exportedScene && exportedScene.objects.find((o) => o.id === 'npc');
+    if (!exportedNpc || exportedNpc.dialogue !== 'dlg_npc') return 'game.json perdió la conversación asignada al objeto';
+    const exportedData = normalizeExportedGameData(json);
+    const fe = blankExportFakeEngine();
+    const exKeys = { interact: false, down: false };
+    fe.engine.input.isDown = (action) => !!exKeys[action];
+    const storage = memoryStorage();
+    const exController = createExportedGame({
+      data: exportedData, engine: fe.engine,
+      imageElements: { img_hero: { width: 2, height: 1 } }, storage, persist: true,
+    });
+    if (!exController.started) return 'el juego exportado con diálogo de objeto no arrancó';
+    exKeys.interact = true;
+    exController.game.stepTestSandbox(1 / 60);
+    st = exController.game.getDialogueState();
+    if (!st.active || st.dialogueId !== 'dlg_npc') return 'el juego exportado no abrió el diálogo del objeto al interactuar';
+    exKeys.interact = false;
+    exController.game.stepTestSandbox(1 / 60);
+    exKeys.interact = true;
+    exController.game.stepTestSandbox(1 / 60);
+    if (exController.game.getDialogueState().kind !== 'choice') return 'el juego exportado no llegó a la elección';
+    exKeys.interact = false;
+    exController.game.stepTestSandbox(1 / 60);
+    exKeys.down = true;
+    exController.game.stepTestSandbox(1 / 60);
+    if (exController.game.getDialogueState().cursor !== 1) return 'el juego exportado no movió el cursor';
+    exKeys.down = false;
+    exController.game.stepTestSandbox(1 / 60);
+    if (!exController.save()) return 'el juego exportado no guardó la elección activa';
+    exController.stop();
+    const fe2 = blankExportFakeEngine();
+    const restored = createExportedGame({
+      data: exportedData, engine: fe2.engine,
+      imageElements: { img_hero: { width: 2, height: 1 } }, storage, persist: true,
+    });
+    st = restored.game.getDialogueState();
+    if (!restored.started || !st.active || st.kind !== 'choice' || st.cursor !== 1) {
+      return 'el juego exportado no restauró la elección guardada al reabrir';
+    }
+    restored.stop();
+    return true;
+  });
+
+  test('panel de diálogo: cursor resaltado, registro desplegable y teclado', () => {
+    if (typeof document === 'undefined') return true;
+    const container = document.createElement('div');
+    document.body.appendChild(container);
+    let panel = null;
+    try {
+      let moved = 0, confirmed = 0, chosen = -1, advanced = 0;
+      panel = createDialoguePanel({
+        doc: document, container,
+        onAdvance: () => { advanced++; },
+        onChoose: (index) => { chosen = index; },
+        onMove: (delta) => { moved += delta; },
+        onConfirm: () => { confirmed++; },
+      });
+      if (!panel) return 'no se creó el panel de diálogo';
+      panel.update({
+        active: true, dialogueId: 'dlg_npc', dialogueName: 'Prueba', nodeId: 'c1', kind: 'choice',
+        speaker: '', text: '¿Qué dices?', portrait: '', step: 1, cursor: 1,
+        options: [{ index: 0, label: 'Aceptar' }, { index: 1, label: 'Preguntar' }],
+        history: [
+          { kind: 'line', speaker: 'Aldeano', text: 'Hola, viajero.' },
+          { kind: 'reply', speaker: '', text: 'Preguntar' },
+        ],
+      });
+      const buttons = panel.panel.querySelectorAll('[data-dialogue-choice]');
+      if (buttons.length !== 2) return 'el panel no dibujó las opciones';
+      if (!buttons[1].classList.contains('selected') || buttons[0].classList.contains('selected')) return 'el cursor no resalta la opción indicada';
+      const logToggle = panel.panel.querySelector('[data-dialogue-log-toggle]');
+      const logEl = panel.panel.querySelector('[data-dialogue-log]');
+      if (!logToggle || !logEl || !logEl.classList.contains('hidden')) return 'el registro debe empezar plegado';
+      logToggle.click();
+      if (logEl.classList.contains('hidden') || !panel.logOpen) return 'el botón Registro no desplegó el historial';
+      if (!logEl.textContent.includes('Hola, viajero.') || !logEl.textContent.includes('Preguntar') || !logEl.textContent.includes('Aldeano')) {
+        return 'el registro no muestra hablante y texto';
+      }
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+      if (moved !== 1) return 'la flecha abajo no movió el cursor';
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+      if (confirmed !== 1) return 'Intro no confirmó la opción';
+      buttons[0].click();
+      if (chosen !== 0) return 'tocar una opción no la eligió directamente';
+      panel.update({
+        active: true, dialogueId: 'dlg_npc', dialogueName: 'Prueba', nodeId: 'l1', kind: 'line',
+        speaker: 'Aldeano', text: 'Hola', portrait: '', options: [], step: 0, cursor: 0, history: [],
+      });
+      if (logEl.classList.contains('hidden')) return 'el registro debe seguir desplegado mientras la conversación sigue';
+      panel.update(null);
+      if (panel.logOpen || !logEl.classList.contains('hidden')) return 'el panel no plegó el registro al cerrarse';
+      panel.destroy();
+      panel = null;
+      return true;
+    } finally {
+      if (panel) panel.destroy();
+      container.remove();
+    }
+  });
+
   test('IndexedDB: almacén síncrono en memoria con volcado asíncrono', () => {
     const calls = [];
     const backend = {

@@ -2639,6 +2639,8 @@ async function boot() {
       container: app || document.body,
       onAdvance: () => { try { game?.advanceDialogue?.(); } catch (err) { /* ignorar */ } },
       onChoose: (index) => { try { game?.chooseDialogue?.(index); } catch (err) { /* ignorar */ } },
+      onMove: (delta) => { try { game?.moveDialogueCursor?.(delta); } catch (err) { /* ignorar */ } },
+      onConfirm: () => { try { game?.confirmDialogue?.(); } catch (err) { /* ignorar */ } },
     });
   }
   // Estadísticas por proyecto: si hay partida guardada se continúa su sesión;

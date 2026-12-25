@@ -27,7 +27,7 @@ import {
   normalizeRuleGraphState, validateRuleGraph, VisualRuleRuntime, isRuleLikeKind,
 } from '../core/visual-rules.js';
 import {
-  normalizeDialogueLibrary, DialogueRuntime, initialDialogueId,
+  normalizeDialogueLibrary, DialogueRuntime, initialDialogueId, findDialogue,
 } from '../core/dialogues.js';
 
 export const BLANK_MOVE_SPEED = 4.5;
@@ -196,6 +196,9 @@ export class BlankGame {
     this.dialogueLibrary = normalizeDialogueLibrary(null);
     this._dialogueRuntime = null;
     this._dialogueLocalVars = {};
+    this._dialogueCursor = 0;
+    this._dialogueNodeKey = '';
+    this._savedDialogueState = null;
     this.spriteAnimations = [];
     this._frameAnimations = new Map();
     this._animClips = new Map();
@@ -239,6 +242,9 @@ export class BlankGame {
       if (saved.dialogues) {
         try { this.dialogueLibrary = normalizeDialogueLibrary(saved.dialogues); }
         catch (err) { this.dialogueLibrary = normalizeDialogueLibrary(null); }
+      }
+      if (saved.dialogue && typeof saved.dialogue === 'object') {
+        this._savedDialogueState = saved.dialogue;
       }
     }
     engine.input?.setActionBindings?.(this.actionBindings, this.actionBindings2);
@@ -471,40 +477,199 @@ export class BlankGame {
     const runtime = this._ensureDialogueRuntime();
     const wanted = ref || initialDialogueId(this.dialogueLibrary);
     if (!wanted && !this.dialogueLibrary.dialogues.length) return this.getDialogueState();
-    return runtime.start(wanted);
+    runtime.start(wanted);
+    return this.getDialogueState();
+  }
+
+  _emptyDialogueState() {
+    return {
+      active: false, finished: false, dialogueId: '', dialogueName: '', nodeId: '',
+      kind: '', speaker: '', text: '', portrait: '', options: [], step: 0, history: [], cursor: 0, error: '',
+    };
   }
 
   getDialogueState() {
     const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
-    if (!runtime) {
-      return {
-        active: false, finished: false, dialogueId: '', dialogueName: '', nodeId: '',
-        kind: '', speaker: '', text: '', portrait: '', options: [], step: 0, error: '',
-      };
+    if (!runtime) return this._emptyDialogueState();
+    const state = runtime.getState();
+    const options = Array.isArray(state.options) ? state.options : [];
+    const sig = [
+      state.dialogueId || '', state.nodeId || '', state.kind || '',
+      options.map((opt) => opt.index).join(','),
+    ].join('|');
+    if (sig !== this._dialogueNodeKey) {
+      this._dialogueNodeKey = sig;
+      this._dialogueCursor = 0;
     }
-    return runtime.getState();
+    if (options.length) {
+      this._dialogueCursor = Math.max(0, Math.min(options.length - 1, this._dialogueCursor | 0));
+    } else {
+      this._dialogueCursor = 0;
+    }
+    return { ...state, cursor: this._dialogueCursor, history: Array.isArray(state.history) ? state.history : [] };
   }
 
   isDialogueActive() {
     return !!this.getDialogueState().active;
   }
 
+  moveDialogueCursor(delta = 1) {
+    const state = this.getDialogueState();
+    if (!state.active || state.kind !== 'choice' || !state.options.length) return state;
+    const count = state.options.length;
+    const step = Number(delta) >= 0 ? 1 : -1;
+    this._dialogueCursor = ((this._dialogueCursor + step) % count + count) % count;
+    return this.getDialogueState();
+  }
+
+  confirmDialogue() {
+    const state = this.getDialogueState();
+    if (!state.active) return state;
+    if (state.kind === 'line') return this.advanceDialogue();
+    if (state.kind !== 'choice') return state;
+    const option = state.options[this._dialogueCursor];
+    if (!option) return state;
+    return this.chooseDialogue(option.index);
+  }
+
   advanceDialogue() {
     const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
     if (!runtime) return this.getDialogueState();
-    return runtime.advance();
+    runtime.advance();
+    return this.getDialogueState();
   }
 
   chooseDialogue(index) {
     const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
     if (!runtime) return this.getDialogueState();
-    return runtime.choose(index);
+    runtime.choose(index);
+    return this.getDialogueState();
   }
 
   closeDialogue() {
     const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
     if (!runtime) return this.getDialogueState();
-    return runtime.close();
+    runtime.close();
+    this._dialogueNodeKey = '';
+    this._dialogueCursor = 0;
+    return this.getDialogueState();
+  }
+
+  // Objeto visible de la escena activa con conversación asignada a menos de
+  // `maxTiles` tiles del punto indicado. El objeto controlado no cuenta.
+  _dialogueTargetNear(x, y, maxTiles = 2) {
+    const state = this._sceneState();
+    const active = this._activeScene(state);
+    if (!active || !Array.isArray(active.objects)) return null;
+    const px = finite(x, 0);
+    const py = finite(y, 0);
+    const limit = Math.max(0.1, Number(maxTiles) > 0 ? Number(maxTiles) : 2);
+    const maxD2 = limit * limit;
+    const controlledId = this.testSandbox?.scene?.controlledId || this.scene?.controlledId || active.controlledId || '';
+    let best = null;
+    let bestD = maxD2;
+    for (const obj of active.objects) {
+      if (!obj || obj.visible === false) continue;
+      const ref = typeof obj.dialogue === 'string' ? obj.dialogue.trim() : '';
+      if (!ref) continue;
+      if (controlledId && obj.id === controlledId) continue;
+      if (!findDialogue(this.dialogueLibrary, ref)) continue;
+      const pos = (this.testSandbox?.positions?.get(obj.id)) || { x: finite(obj.x, 0), y: finite(obj.y, 0) };
+      const dx = finite(pos.x, 0) - px;
+      const dy = finite(pos.y, 0) - py;
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= bestD) { bestD = d2; best = obj; }
+    }
+    return best;
+  }
+
+  // Abre la conversación del objeto con diálogo más cercano al sprite indicado
+  // (por defecto el controlado). Devuelve el estado o null si no hay ninguno.
+  interactWithDialogue(spriteId = '') {
+    const sb = this.testSandbox;
+    const ctrlId = spriteId || (sb?.scene?.controlledId || this.scene?.controlledId || '');
+    const sbPos = ctrlId && sb?.positions?.get(ctrlId);
+    const sceneObj = ctrlId ? findObjectById(this._activeScene(this._sceneState()), ctrlId) : null;
+    const pos = sbPos || (sceneObj ? { x: finite(sceneObj.x, 0), y: finite(sceneObj.y, 0) } : null);
+    if (!pos) return null;
+    const target = this._dialogueTargetNear(pos.x, pos.y, 2);
+    if (!target) return null;
+    return this.startDialogue(target.dialogue);
+  }
+
+  // Estado completo del diálogo para el guardado: variables del grafo y de los
+  // diálogos, y la conversación activa con su nodo, paso y opciones visibles.
+  getDialogueSaveState() {
+    const state = this.getDialogueState();
+    const vars = {};
+    const graphVars = normalizeRuleGraphState(this.ruleGraph).variables;
+    for (const [name, value] of Object.entries(graphVars)) vars[name] = Number(value) || 0;
+    if (this._dialogueLocalVars && typeof this._dialogueLocalVars === 'object') {
+      for (const [name, value] of Object.entries(this._dialogueLocalVars)) {
+        if (Number.isFinite(Number(value))) vars[name] = Number(value);
+      }
+    }
+    const sb = this.testSandbox;
+    if (sb) {
+      if (sb.rules && typeof sb.rules.getVariables === 'function') {
+        for (const [name, value] of Object.entries(sb.rules.getVariables())) {
+          if (Number.isFinite(Number(value))) vars[name] = Number(value);
+        }
+      }
+      if (sb.dialogueVars && typeof sb.dialogueVars === 'object') {
+        for (const [name, value] of Object.entries(sb.dialogueVars)) {
+          if (Number.isFinite(Number(value))) vars[name] = Number(value);
+        }
+      }
+    }
+    return {
+      version: 1,
+      vars,
+      active: !!state.active,
+      dialogueId: state.active ? state.dialogueId || '' : '',
+      nodeId: state.active ? state.nodeId || '' : '',
+      step: state.active ? Math.max(0, Math.trunc(Number(state.step) || 0)) : 0,
+      kind: state.active ? state.kind || '' : '',
+      options: state.active ? (state.options || []).map((opt) => opt.index) : [],
+      cursor: state.active ? this._dialogueCursor | 0 : 0,
+    };
+  }
+
+  restoreDialogueState(saved) {
+    if (!saved || typeof saved !== 'object') return false;
+    const vars = saved.vars && typeof saved.vars === 'object' ? saved.vars : {};
+    const graph = normalizeRuleGraphState(this.ruleGraph || { nodes: [], edges: [], variables: {} });
+    let graphChanged = false;
+    for (const [name, value] of Object.entries(vars)) {
+      const n = Number(value);
+      if (!Number.isFinite(n)) continue;
+      graph.variables[name] = n;
+      graphChanged = true;
+    }
+    if (graphChanged) this.ruleGraph = graph;
+    const sb = this.testSandbox;
+    if (sb && sb.rules) {
+      if (typeof sb.rules.setVariable === 'function') {
+        for (const [name, value] of Object.entries(vars)) sb.rules.setVariable(name, Number(value) || 0);
+      }
+      sb.dialogueVars = { ...(sb.dialogueVars || {}), ...vars };
+    }
+    this._dialogueLocalVars = { ...(this._dialogueLocalVars || {}), ...vars };
+    let restored = false;
+    if (saved.active && saved.dialogueId && saved.nodeId) {
+      const runtime = this._ensureDialogueRuntime();
+      if (runtime && typeof runtime.restore === 'function') {
+        restored = !!runtime.restore({
+          dialogueId: saved.dialogueId, nodeId: saved.nodeId,
+          step: saved.step, options: saved.options,
+        });
+        this._dialogueNodeKey = '';
+        const st = this.getDialogueState();
+        const maxCursor = Math.max(0, (st.options?.length || 1) - 1);
+        this._dialogueCursor = Math.max(0, Math.min(maxCursor, Math.trunc(Number(saved.cursor) || 0)));
+      }
+    }
+    return restored;
   }
 
   // Reglas visuales del grafo de Studio: se ejecutan sobre la copia temporal
@@ -990,6 +1155,7 @@ export class BlankGame {
         collider: { ...normalizeCollider(obj.collider, DEFAULT_COLLIDER) },
         cameraFollow: { ...normalizeCameraFollow(obj.cameraFollow, DEFAULT_CAMERA_FOLLOW) },
       };
+      if (obj.dialogue) part.dialogue = obj.dialogue;
       return copyExtensionFields(obj, copyResourceFields(obj, part));
     });
     return { objects, dependencies: [...dependencies] };
@@ -1445,17 +1611,22 @@ export class BlankGame {
     if (patch.cameraFollow && typeof patch.cameraFollow === 'object') {
       obj.cameraFollow = normalizeCameraFollow({ ...obj.cameraFollow, ...patch.cameraFollow }, obj.cameraFollow);
     }
+    if (patch.dialogue !== undefined) {
+      const next = typeof patch.dialogue === 'string' ? cleanText(patch.dialogue, 120) : '';
+      if (next) obj.dialogue = next;
+      else delete obj.dialogue;
+    }
     if (obj.prefabId) {
       const prefab = findPrefabByRef(draft, obj.prefabId);
       const tpl = prefab?.objects.find((o) => o.id === obj.prefabPartId);
       if (prefab && tpl) {
         if (!obj.prefabOverrides) obj.prefabOverrides = {};
         const ov = obj.prefabOverrides;
-        for (const prop of ['name', 'frame', 'visible', 'x', 'y', 'rotation']) {
+        for (const prop of ['name', 'frame', 'visible', 'x', 'y', 'rotation', 'dialogue']) {
           if (patch[prop] === undefined) continue;
           const a = obj[prop];
           const b = tpl[prop];
-          const same = (typeof a === 'number' && typeof b === 'number') ? Math.abs(a - b) < 0.001 : a === b;
+          const same = (typeof a === 'number' && typeof b === 'number') ? Math.abs(a - b) < 0.001 : (a ?? '') === (b ?? '');
           if (same) delete ov[prop]; else ov[prop] = true;
         }
         if (patch.parentId !== undefined) {
@@ -1784,6 +1955,7 @@ export class BlankGame {
             prefabId, prefabInstanceId: instanceId, prefabPartId: rootTpl.id,
             prefabOverrides: {},
           };
+          if (rootTpl.dialogue) rootObj.dialogue = rootTpl.dialogue;
           copyExtensionFields(rootTpl, copyResourceFields(rootTpl, rootObj));
           scene.objects.push(rootObj);
           place.set(rootTpl.id, { obj: rootObj, sceneId: newId });
@@ -1808,6 +1980,7 @@ export class BlankGame {
               prefabId, prefabInstanceId: instanceId, prefabPartId: tpl.id,
               prefabOverrides: {},
             };
+            if (tpl.dialogue) newObj.dialogue = tpl.dialogue;
             copyExtensionFields(tpl, copyResourceFields(tpl, newObj));
             scene.objects.push(newObj);
             entry = { obj: newObj, sceneId: newId };
@@ -1823,6 +1996,10 @@ export class BlankGame {
             if (!ov.x && obj.x !== tpl.x) { obj.x = tpl.x; changed = true; }
             if (!ov.y && obj.y !== tpl.y) { obj.y = tpl.y; changed = true; }
             if (!ov.rotation && obj.rotation !== tpl.rotation) { obj.rotation = tpl.rotation; changed = true; }
+            if (!ov.dialogue && (obj.dialogue || '') !== (tpl.dialogue || '')) {
+              if (tpl.dialogue) obj.dialogue = tpl.dialogue; else delete obj.dialogue;
+              changed = true;
+            }
             if (!isRoot && !ov.order && obj.order !== tpl.order) { obj.order = tpl.order; changed = true; }
             if (!isRoot && !ov.parentId) {
               const mappedParent = tpl.parentId && place.has(tpl.parentId) ? place.get(tpl.parentId).sceneId : rootSceneId;
@@ -1953,6 +2130,9 @@ export class BlankGame {
       } else if (prop === 'rotation') {
         part.rotation = normalizeAngleDegrees(obj.rotation);
         delete ov.rotation;
+      } else if (prop === 'dialogue') {
+        if (obj.dialogue) part.dialogue = obj.dialogue; else delete part.dialogue;
+        delete ov.dialogue;
       }
     }
     if (this._prefabParentCycle(prefab.objects)) {
@@ -2007,6 +2187,10 @@ export class BlankGame {
       else if (prop === 'x') { obj.x = part.x; delete ov.x; }
       else if (prop === 'y') { obj.y = part.y; delete ov.y; }
       else if (prop === 'rotation') { obj.rotation = part.rotation; delete ov.rotation; }
+      else if (prop === 'dialogue') {
+        if (part.dialogue) obj.dialogue = part.dialogue; else delete obj.dialogue;
+        delete ov.dialogue;
+      }
       else if (prop === 'order') { obj.order = part.order; delete ov.order; }
     }
     obj.prefabOverrides = ov;
@@ -2267,8 +2451,17 @@ export class BlankGame {
     // (no al restaurar una partida guardada ni en la prueba dentro de Studio,
     // donde el editor de diálogos tiene su propia vista previa).
     if (sandbox.mode === 'game' && !sandbox.skipDialogueStart && !this.studioMode) {
-      const startId = initialDialogueId(this.dialogueLibrary);
-      if (startId) this.startDialogue(startId);
+      const savedDialogue = sandbox.restoreDialogue || this._savedDialogueState || null;
+      if (savedDialogue && typeof savedDialogue === 'object') {
+        try { this.restoreDialogueState(savedDialogue); } catch (err) { this._savedDialogueState = null; }
+        this._savedDialogueState = null;
+      } else {
+        const startId = initialDialogueId(this.dialogueLibrary);
+        if (startId) this.startDialogue(startId);
+      }
+    } else if (sandbox.mode === 'game' && sandbox.restoreDialogue) {
+      try { this.restoreDialogueState(sandbox.restoreDialogue); } catch (err) { /* restaurar diálogo opcional */ }
+      sandbox.restoreDialogue = null;
     }
     return true;
   }
@@ -2288,6 +2481,7 @@ export class BlankGame {
     sandbox.dialogueRuntime = null;
     sandbox.dialogueVars = null;
     sandbox.interactPrev = false;
+    sandbox.navPrev = { neg: false, pos: false };
     sandbox.input = { x: 0, y: 0, jump: false };
     sandbox.input2 = { x: 0, y: 0, jump: false };
     sandbox.paused = false;
@@ -2443,8 +2637,6 @@ export class BlankGame {
       if (move2 && typeof move2 === 'object') input2 = this._readPlayerMove(move2, 2);
       else if (!explicit) input2 = this._readPlayerMove(null, 2);
     }
-    // La acción de interactuar avanza las líneas del diálogo activo y, con el
-    // panel abierto, los jugadores quedan quietos hasta que termine.
     let interactDown = false;
     const inputDev = this.engine?.input;
     if (inputDev && typeof inputDev.isDown === 'function') {
@@ -2452,10 +2644,38 @@ export class BlankGame {
     }
     const interactPressed = interactDown && !sb.interactPrev;
     sb.interactPrev = interactDown;
+    const actionDown = (name) => {
+      if (!inputDev || typeof inputDev.isDown !== 'function') return false;
+      try { return !!inputDev.isDown(name); } catch (err) { return false; }
+    };
+    if (!sb.navPrev || typeof sb.navPrev !== 'object') sb.navPrev = { neg: false, pos: false };
+    const navNeg = actionDown('up') || actionDown('left');
+    const navPos = actionDown('down') || actionDown('right');
+    const navNegPressed = navNeg && !sb.navPrev.neg;
+    const navPosPressed = navPos && !sb.navPrev.pos;
+    sb.navPrev.neg = navNeg;
+    sb.navPrev.pos = navPos;
     const dialogue = this.testSandbox?.dialogueRuntime || null;
-    const dialogueActive = !!(dialogue && dialogue.active);
+    let dialogueActive = !!(dialogue && dialogue.active);
     if (dialogueActive) {
-      if (interactPressed && dialogue.current?.kind === 'line') dialogue.advance();
+      const dstate = this.getDialogueState();
+      if (dstate.kind === 'line' && interactPressed) {
+        dialogue.advance();
+      } else if (dstate.kind === 'choice') {
+        if (navNegPressed) this.moveDialogueCursor(-1);
+        if (navPosPressed) this.moveDialogueCursor(1);
+        if (interactPressed) this.confirmDialogue();
+      }
+    } else if (interactPressed && ctrl) {
+      // Interactuar cerca de un objeto con conversación asignada la abre.
+      const cpos = sb.positions?.get(ctrl.id) || { x: finite(ctrl.x, 0), y: finite(ctrl.y, 0) };
+      const target = this._dialogueTargetNear(cpos.x, cpos.y, 2);
+      if (target) {
+        this.startDialogue(target.dialogue);
+        dialogueActive = true;
+      }
+    }
+    if (dialogueActive) {
       input1.vx = 0;
       input1.vy = 0;
       input1.jumpDown = false;
@@ -2517,6 +2737,8 @@ export class BlankGame {
       scene: this.getScene(),
       coop: this.coopEnabled,
       actions2: this.getPlayer2Bindings(),
+      dialogues: this.getDialogues(),
+      dialogue: this.getDialogueSaveState(),
     };
   }
 
