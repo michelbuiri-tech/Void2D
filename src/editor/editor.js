@@ -396,6 +396,7 @@ export class Editor {
       const ok = this.game.world.setLayerTile(layer, tx, ty, null);
       this.onToast(ok ? `Casilla borrada de la capa ${layer === 'decor' ? 'decorado' : layer === 'roof' ? 'techo' : 'colisión'}.` : 'No se pudo borrar la casilla de la capa.');
       this.game._hudDirty = true;
+      this.game._worldChanged?.();
       this.onMapEdit?.({ tool: t.tool, layer, tx, ty });
       return;
     }
@@ -454,6 +455,7 @@ export class Editor {
       else this.onToast('No hay objeto que borrar en esa casilla.');
     }
     this.game._hudDirty = true;
+    this.game._worldChanged?.();
     this.onMapEdit?.({ tool: t.tool, tx, ty });
   }
 
@@ -720,6 +722,7 @@ export class Editor {
       if (layer === 'base') { this.onToast('Elige decorado, techo o colisión para limpiar esa capa.'); return; }
       const count = this.game.world.clearLayer?.(layer) || 0;
       this.game._hudDirty = true;
+      this.game._worldChanged?.();
       refreshLayerUi();
       this.onToast(`Capa ${layer === 'decor' ? 'decorado' : layer === 'roof' ? 'techo' : 'colisión'} limpia (${count} casillas).`);
       this.onMapRulesEdit?.('Capas del mapa', 'layers');

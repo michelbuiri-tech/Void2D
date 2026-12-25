@@ -114,7 +114,7 @@ export function installSteps(platform, standalone = false, embedded = false) {
 export function apkCertificateWarning(certificate, detail = '') {
   const kind = String(certificate || '').toLowerCase();
   if (!kind) return 'El APK de Android no indica su certificado de firma: descarga la última compilación de Actions y comprueba la firma.';
-  if (kind === 'debug') return 'El APK de Android usa un certificado de depuración: falta el certificado de publicación (configura los secretos ANDROID_KEYSTORE_* en Actions).';
+  if (kind === 'debug') return 'El APK de Android usa un certificado de depuración estable (se reutiliza para actualizar encima): para publicar con el certificado definitivo configura los secretos ANDROID_KEYSTORE_* en Actions.';
   if (kind === 'release') return '';
   return `Certificado del APK Android: ${detail || kind}.`;
 }

@@ -2,7 +2,7 @@
 // consola del editor con el comando "test".
 import { ECS } from '../core/ecs.js';
 import { generateChunkTiles, spawnTile, baseTileAt, TILE_COUNT, Tile } from '../core/worldgen.js';
-import { World } from '../core/chunks.js';
+import { World, normalizeWorldLayers, WORLD_LAYER_NAMES } from '../core/chunks.js';
 import { normalizeWangRules, wangFrameForGrid } from '../core/wang.js';
 import { findSmoothedPath } from '../core/pathfinding.js';
 import { Skeleton, createDefaultSkeleton } from '../animation/skeleton.js';
@@ -94,8 +94,8 @@ import {
 } from '../net/load-test.js';
 import { cleanPlayerName, playerNameKey, isPlayerBanned, removePlayerBan, nextOwnerId, makeRoster } from '../net/room-roster.js';
 import {
-  ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_AUTOSAVE_MS,
-  normalizeRoomWorld, roomWorldKey,
+  ROOM_WORLD_REMOVED_MAX, ROOM_WORLD_BUILDINGS_MAX, ROOM_WORLD_LAYER_MAX, ROOM_AUTOSAVE_MS,
+  normalizeRoomWorld, roomWorldKey, cleanRoomLayers, roomLayerCount,
 } from '../net/room-world.js';
 import {
   drawMinimapPlayers, minimapMarker, minimapPoint, minimapPlayerColor,
@@ -189,8 +189,17 @@ import {
   normalizeParticlePresets, particlePresetBurstOptions, parseHexColorRgba,
 } from '../core/particle-presets.js';
 import {
-  LAN_MAGIC, lanAddresses, lanUrls, createLanBeacon, parseLanBeacon,
+  LAN_MAGIC, LAN_SCAN_TIMEOUT_MS, lanAddresses, lanUrls, lanWsUrls, lanBroadcastAddresses,
+  ipv4BroadcastAddress, createLanBeacon, createLanProbe, parseLanBeacon, lanServerFromBeacon,
 } from '../net/lan.js';
+import {
+  PLANNER_LIMITS, normalizePlannerOrder, normalizePlannerCommands, parsePlannerPlan,
+  executePlannerOrder, createPlannerBridge,
+} from '../studio/planner-bridge.js';
+import {
+  FPS_MEASURE_SECONDS, summarizeFpsSamples, deviceInfoFromNavigator, normalizeFpsReport,
+  buildFpsReport, measureFpsSamples, formatFpsReport,
+} from '../core/fps-measure.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -11398,8 +11407,8 @@ export function runTests(engine = null, game = null) {
     ed.mapTool = { ...ed.mapTool, tool: 'delete', layer: 'roof' };
     ed._applyMapAt(7, 7);
     if (game.world.getLayerTile('roof', 7, 7) !== -1) return 'el editor no borró la casilla de la capa';
-    if (typeof Renderer.prototype.drawRoofTiles !== 'function' || typeof Renderer.prototype.drawLayerTiles !== 'function') {
-      return 'el render no dibuja las capas de techo/decorado';
+    if (typeof Renderer.prototype.drawRoofTiles !== 'function' || typeof Renderer.prototype.drawLayerTiles !== 'function' || typeof Renderer.prototype.drawPaintedTiles !== 'function') {
+      return 'el render no dibuja las capas de techo/decorado o los tiles pintados';
     }
     return true;
   });
@@ -11791,6 +11800,281 @@ export function runTests(engine = null, game = null) {
     if (!audio.decodePromises.has('snd_1') && !audio.buffers.has('snd_1')) return 'el sonido de la biblioteca no se decodificó';
     audio.setSoundLibrary([]);
     if (audio.buffers.has('snd_1') || audio.pendingSources.has('snd_1')) return 'quitar el recurso no descargó el sonido';
+    return true;
+  });
+
+  test('modo 2D vacío: dibuja capas pintadas, colisión, interpolación y mapa guardado en el proyecto', () => {
+    const fakeEngine = blankExportFakeEngine();
+    const { engine } = fakeEngine;
+    const atlas = engine.atlas;
+    const world = new World(1337);
+    const calls = [];
+    const systems = {};
+    engine.world = world;
+    engine.addSystem = (name, fn) => { systems[name] = fn; return engine; };
+    engine.renderer.drawPaintedTiles = () => calls.push('painted');
+    engine.renderer.drawLayerTiles = (w, layer) => calls.push(`layer:${layer}`);
+    engine.renderer.drawRoofTiles = () => calls.push('roof');
+    engine.renderer.drawECSSprites = (e, dt, alpha) => calls.push(`sprites:${alpha}`);
+    atlas.frames.hero = { id: 50 };
+    world.ensureChunk(0, 0);
+    world.setLayerTile('decor', 2, 3, 13);
+    world.setLayerTile('roof', 4, 5, 10);
+    world.setLayerTile('collision', 5, 3, 1);
+    world.setTile(2, 2, Tile.Wall);
+
+    const blank = new BlankGame({ saveKey: 'probon.test.blank.layers' });
+    blank.saveManager = { load: () => null, save: () => true, lastError: null };
+    blank.setup(engine);
+    blank.addSceneSprite('hero', { x: 4, y: 3 });
+    blank.frame(engine, 1 / 60, 1);
+    if (!calls.includes('painted') || !calls.includes('layer:decor') || !calls.includes('roof')) {
+      return `el juego 2D vacío no dibuja tiles o capas pintadas: ${calls.join(',')}`;
+    }
+    const iDecor = calls.indexOf('layer:decor');
+    const iSprites = calls.indexOf('sprites:1');
+    const iRoof = calls.indexOf('roof');
+    if (!(iDecor >= 0 && iSprites > iDecor && iRoof > iSprites)) return `orden de capas incorrecto: ${calls.join(',')}`;
+
+    // La capa de colisión pintada bloquea al personaje en los proyectos 2D vacíos.
+    if (!blank.startTest()) return 'no se inició la prueba del juego 2D vacío';
+    const ctrlId = blank.controlledSprite().id;
+    for (let i = 0; i < 90; i++) blank.stepTestSandbox(1 / 60, { x: 1, y: 0 });
+    const posAfter = blank.testPosition(ctrlId);
+    if (!posAfter || posAfter.x > 4.52) return `la capa de colisión pintada no bloqueó el paso: ${posAfter ? posAfter.x : 'sin posición'}`;
+    if (!(posAfter.x > 4.1)) return `la colisión pintada frenó el movimiento antes de tocar la casilla: ${posAfter.x}`;
+
+    // Interpolación con el alpha del motor en pantallas de 90/120 Hz.
+    if (!systems['interpolación'] || !systems.escena2d) return 'faltan los sistemas de interpolación/escena del juego 2D vacío';
+    engine.input.moveVector = () => ({ x: 0, y: 1 });
+    calls.length = 0;
+    systems['interpolación']();
+    systems.escena2d(engine, 1 / 60);
+    blank.frame(engine, 1 / 60, 0.5);
+    const spriteCall = calls.find((c) => c.startsWith('sprites:'));
+    if (spriteCall !== 'sprites:0.5') return `el juego 2D vacío no interpola con el alpha del motor: ${spriteCall || 'sin llamada'}`;
+    if (!blank._interpPrev || !blank._interpPrev.valid.length) return 'la interpolación no guardó posiciones previas en 2D vacío';
+    blank.stopTest();
+
+    // El .probon guarda el mapa (capas + tiles pintados) y lo recupera.
+    const studio = Object.assign(Object.create(Studio.prototype), {
+      projectName: 'Capas', projectId: 'p', _q: () => null,
+      editor: { uiLayoutText: '', hudTargets: new Set(), getMapPhysicsState: () => ({ version: 1, colliders: [], joints: [] }) },
+      game: blank, mods: null, history: { seed() {} },
+      graph: { getState: () => ({ nodes: [], edges: [] }) },
+      gallery: { toJSON: () => ({ version: 2, layers: [] }) },
+      shaderGraph: { getState: () => null },
+      aiBridge: { getState: () => null }, engineCode: { getCode: () => '' },
+      engine: { seed: 1337 }, ui: null, diagnostics: null, learnGame: '', resourceLibrary: null, extensionState: null,
+    });
+    const built = Studio.prototype.buildProject.call(studio);
+    if (!built.map || !built.map.layers || built.map.layers.decor.length !== 1 || built.map.layers.roof[0][2] !== 10) {
+      return 'el .probon no guarda las capas del mapa';
+    }
+    if (!Array.isArray(built.map.chunks) || !built.map.chunks.length) return 'el .probon no guarda los tiles pintados';
+    const world2 = new World(1337);
+    const blank2 = new BlankGame({ saveKey: 'probon.test.blank.layers2' });
+    blank2.saveManager = { load: () => null, save: () => true, lastError: null };
+    const fake2 = blankExportFakeEngine();
+    fake2.engine.world = world2;
+    blank2.setup(fake2.engine);
+    Studio.prototype._applyHistoryMap.call({
+      game: blank2, engine: fake2.engine,
+      editor: { applyMapPhysicsState() {}, refreshAutotilePanel() {}, refreshWangPanel() {} },
+    }, built.map);
+    if (world2.getLayerTile('decor', 2, 3) !== 13 || world2.getLayerTile('roof', 4, 5) !== 10 || world2.getLayerTile('collision', 5, 3) !== 1) {
+      return 'al aplicar el mapa del proyecto no se recuperaron las capas';
+    }
+    if (world2.getOverrideTile(2, 2) !== Tile.Wall) return 'al aplicar el mapa del proyecto no se recuperaron los tiles pintados';
+    return true;
+  });
+
+  test('salas multijugador: las capas pintadas se limpian, viajan y se aplican', () => {
+    if (ROOM_WORLD_LAYER_MAX <= 0) return 'falta el límite de casillas de las capas de sala';
+    const world = normalizeRoomWorld({
+      removedResources: ['1,1'],
+      buildings: [],
+      layers: {
+        decor: [[2, 3, 13], [2, 3, 12], [5, 6, 300], ['mal', 1, 2]],
+        roof: [[1, 1, 10], [3, 4, 10]],
+        collision: [[4, 4, 1], [4, 4, -1], [5, 5, 0]],
+      },
+    });
+    if (world.layers.decor.length !== 1 || world.layers.decor[0][0] !== 2 || world.layers.decor[0][2] !== 12) {
+      return `las capas de sala no se limpiaron: ${JSON.stringify(world.layers.decor)}`;
+    }
+    if (world.layers.roof.length !== 2 || world.layers.collision.length !== 2) return 'las capas de sala perdieron casillas';
+    if (world.layers.collision[0][2] !== -1 || world.layers.collision[1][2] !== 0) return 'las lápidas -1 y el desbloqueo 0 no se conservan';
+    if (roomLayerCount(world.layers) !== 5) return `roomLayerCount incorrecto: ${roomLayerCount(world.layers)}`;
+    const cleaned = cleanRoomLayers({ decor: [[2, 3, 13]] });
+    if (cleaned.decor.length !== 1 || cleaned.roof.length !== 0 || cleaned.collision.length !== 0) return 'cleanRoomLayers no devuelve las tres capas';
+
+    // SampleGame comparte y aplica las capas con el resto de la sala.
+    const gameWorld = new World(1337);
+    gameWorld.setLayerTile('decor', 9, 9, 5);
+    const g = Object.create(SampleGame.prototype);
+    g.world = gameWorld;
+    g.buildings = new Map();
+    g.removedResources = new Set();
+    g.occupancy = new Set();
+    g.ecs = null;
+    g._respawnChunkResources = () => {};
+    g._hudDirty = false;
+    g._applyingRoomWorld = false;
+    g.hooks = null;
+    const shared = SampleGame.prototype.getRoomWorld.call(g);
+    if (!shared.layers || shared.layers.decor.length !== 1 || shared.layers.decor[0][0] !== 9) return 'getRoomWorld no incluye las capas pintadas';
+    SampleGame.prototype.setRoomWorld.call(g, {
+      removedResources: [], buildings: [],
+      layers: { decor: [[2, 3, 13]], roof: [[4, 5, 10]], collision: [[6, 7, 1], [8, 8, 0]] },
+    }, { remote: true });
+    if (gameWorld.getLayerTile('decor', 9, 9) !== -1) return 'setRoomWorld no sustituyó el decorado local por el de la sala';
+    if (gameWorld.getLayerTile('decor', 2, 3) !== 13 || gameWorld.getLayerTile('roof', 4, 5) !== 10) return 'setRoomWorld no aplicó decorado o techo de la sala';
+    if (gameWorld.getLayerTile('collision', 6, 7) !== 1 || gameWorld.getLayerTile('collision', 8, 8) !== 0) return 'setRoomWorld no aplicó la colisión pintable de la sala';
+    SampleGame.prototype.setRoomWorld.call(g, { layers: { decor: [[2, 3, -1]], roof: [], collision: [] } }, { remote: true });
+    if (gameWorld.getLayerTile('decor', 2, 3) !== -1) return 'una lápida -1 de la sala no borró la casilla';
+    return true;
+  });
+
+  test('LAN: difusión por interfaz, URLs WebSocket y servidor descubierto listo para conectar', () => {
+    if (ipv4BroadcastAddress('192.168.1.30', '255.255.255.0') !== '192.168.1.255') return 'la difusión IPv4 con máscara decimal es incorrecta';
+    if (ipv4BroadcastAddress('192.168.1.30', 24) !== '192.168.1.255') return 'la difusión IPv4 con prefijo es incorrecta';
+    if (ipv4BroadcastAddress('10.0.0.5', '/16') !== '10.0.255.255') return 'la difusión IPv4 con /16 es incorrecta';
+    if (ipv4BroadcastAddress('no-ip', '255.255.255.0') !== '' || ipv4BroadcastAddress('192.168.1.30', '255.255.255.255') !== '') return 'una interfaz inválida debería dar cadena vacía';
+    const interfaces = {
+      lo: [{ family: 'IPv4', address: '127.0.0.1', internal: true, netmask: '255.0.0.0' }],
+      eth0: [{ family: 'IPv4', address: '192.168.1.30', internal: false, netmask: '255.255.255.0' }],
+      wifi: [{ family: 'IPv4', address: '10.0.0.5', internal: false, netmask: '255.255.0.0' }],
+    };
+    const broadcasts = lanBroadcastAddresses(interfaces);
+    if (broadcasts.length !== 2 || !broadcasts.includes('192.168.1.255') || !broadcasts.includes('10.0.255.255')) return `lanBroadcastAddresses incorrecto: ${broadcasts.join(',')}`;
+    const wsUrls = lanWsUrls(8080, interfaces);
+    if (!wsUrls.includes('ws://192.168.1.30:8080/ws') || !wsUrls.includes('ws://10.0.0.5:8080/ws')) return 'lanWsUrls no construye las URL WebSocket';
+    const probe = createLanProbe(8, { port: 41234, name: 'Void2D' });
+    const parsedProbe = parseLanBeacon(JSON.stringify(probe));
+    if (!parsedProbe || !parsedProbe.probe || parsedProbe.port !== 41234) return 'createLanProbe no genera una sonda válida';
+    const beacon = createLanBeacon(8080, { name: 'Sala Norte', protocol: 8, ts: 42, addresses: ['192.168.1.30'] });
+    const server = lanServerFromBeacon(parseLanBeacon(JSON.stringify(beacon)), '192.168.1.30');
+    if (!server || server.name !== 'Sala Norte' || server.port !== 8080) return 'lanServerFromBeacon no convirtió el aviso';
+    if (!server.urls.includes('http://192.168.1.30:8080') || !server.wsUrls.includes('ws://192.168.1.30:8080/ws')) {
+      return `el servidor descubierto no trae URLs para conectar: ${server.wsUrls.join(',')}`;
+    }
+    const fromInfo = lanServerFromBeacon(parseLanBeacon(JSON.stringify(createLanBeacon(9000, { addresses: ['10.0.0.9'] }))), '10.0.0.7');
+    if (!fromInfo || !fromInfo.addresses.includes('10.0.0.9') || !fromInfo.addresses.includes('10.0.0.7')) return 'lanServerFromBeacon no une la dirección de origen y las anunciadas';
+    if (!(LAN_SCAN_TIMEOUT_MS > 0 && LAN_SCAN_TIMEOUT_MS <= 3000)) return 'tiempo de búsqueda LAN fuera de rango';
+    return true;
+  });
+
+  test('planificador externo: órdenes 2D, JSON del plan y ejecución en el puente', () => {
+    if (!(PLANNER_LIMITS.orderMax > 0 && PLANNER_LIMITS.commandsMax > 0 && PLANNER_LIMITS.queueMax > 0)) return 'faltan límites del planificador';
+    const order = normalizePlannerOrder({
+      text: '  mueve el objeto NPC a 3, 4  ',
+      role: 'creador',
+      commands: [
+        { command: 'move_object', args: { object: 'NPC', x: 3, y: 4 } },
+        ...Array.from({ length: 20 }, () => ({ command: 'set_object', args: { object: 'NPC' } })),
+      ],
+    });
+    if (order.text !== 'mueve el objeto NPC a 3, 4' || order.role !== 'creador') return 'normalizePlannerOrder no limpió texto y rol';
+    if (order.commands.length !== PLANNER_LIMITS.commandsMax) return `normalizePlannerOrder no limitó los comandos: ${order.commands.length}`;
+    const plan = parsePlannerPlan(JSON.stringify({
+      reply: 'Listo', commands: [{ command: 'spawn_object', args: { frame: 'hero', x: 1, y: 2, name: 'NPC' } }],
+    }));
+    if (!plan || plan.reply !== 'Listo' || plan.commands.length !== 1) return 'parsePlannerPlan no leyó el plan JSON';
+    const fromText = normalizePlannerOrder(JSON.stringify({ reply: 'Voy', commands: [{ command: 'move_object', args: { object: 'NPC', x: 2, y: 3 } }] }));
+    if (fromText.commands.length !== 1 || fromText.commands[0].command !== 'move_object' || fromText.reply !== 'Voy') return 'normalizePlannerOrder no extrajo comandos del texto JSON';
+    if (normalizePlannerOrder({ commands: [{ command: '' }, null] }).commands.length !== 0) return 'normalizePlannerOrder aceptó comandos vacíos';
+    if (normalizePlannerCommands('no-es-lista').length !== 0) return 'normalizePlannerCommands aceptó algo que no es lista';
+
+    const executed = [];
+    const aiBridge = {
+      execute(role, commands) {
+        executed.push({ role, commands });
+        return commands.map((cmd) => ({ command: cmd.command, ok: cmd.args.object !== 'malo', message: 'ok' }));
+      },
+    };
+    const okOut = executePlannerOrder({ commands: [{ command: 'spawn_object', args: { frame: 'hero', x: 2, y: 2, name: 'NPC' } }] }, { aiBridge });
+    if (!okOut.ok || executed.length !== 1 || executed[0].role !== 'creador' || executed[0].commands[0].command !== 'spawn_object') {
+      return 'executePlannerOrder no pasó el comando 2D al puente de IA';
+    }
+    const badOut = executePlannerOrder({ commands: [{ command: 'move_object', args: { object: 'malo', x: 1, y: 1 } }] }, { aiBridge });
+    if (badOut.ok) return 'executePlannerOrder no marcó como fallida una orden con error';
+    let copilotText = '';
+    const copilot = { handle(text) { copilotText = text; return { reply: 'He movido el objeto.', actions: ['escena 2D → movido'] }; } };
+    const copilotOut = executePlannerOrder({ text: 'mueve el objeto NPC a 2, 3' }, { aiBridge, copilot });
+    if (!copilotOut.ok || copilotText !== 'mueve el objeto NPC a 2, 3' || copilotOut.results.length !== 1) return 'executePlannerOrder no delegó la orden en español al copiloto';
+    const emptyOut = executePlannerOrder({}, { aiBridge, copilot });
+    if (emptyOut.ok) return 'una orden vacía no debería ejecutarse';
+    return true;
+  });
+
+  test('FPS reales: resumen de muestras, informe por dispositivo y formato', () => {
+    const summary = summarizeFpsSamples([60, 50, 55, 58, 40, 'mal', 0]);
+    if (summary.count !== 5 || summary.fpsMin !== 40 || summary.fpsMax !== 60 || summary.fpsMedian !== 55 || summary.fps !== 52.6) {
+      return `el resumen de FPS es incorrecto: ${JSON.stringify(summary)}`;
+    }
+    if (summary.fpsP95 !== 60) return `el p95 de FPS es incorrecto: ${summary.fpsP95}`;
+    const empty = summarizeFpsSamples([]);
+    if (empty.count !== 0 || empty.fps !== null) return 'una lista vacía de FPS debería quedar sin medir';
+    const mobile = deviceInfoFromNavigator({ userAgent: 'Mozilla/5.0 (Linux; Android 14) Mobile', hardwareConcurrency: 4, deviceMemory: 2, maxTouchPoints: 5, platform: 'Linux armv8l' }, { devicePixelRatio: 2, screen: { width: 412, height: 915 } });
+    if (!mobile.mobile || !mobile.touch || mobile.cores !== 4 || mobile.memoryGB !== 2 || mobile.dpr !== 2 || mobile.screen !== '412×915') {
+      return `deviceInfoFromNavigator no describió el móvil: ${JSON.stringify(mobile)}`;
+    }
+    const desktop = deviceInfoFromNavigator({ userAgent: 'Mozilla/5.0 (X11; Linux x86_64)', maxTouchPoints: 0, hardwareConcurrency: 8 }, { devicePixelRatio: 1 });
+    if (desktop.mobile || desktop.touch) return 'un escritorio sin táctil no debería marcarse como móvil';
+    const engine = {
+      fps: 58.7,
+      renderer: { drawCalls: 12, quality: 'low' },
+      profiler: { report: () => ({ frameAvg: 15.2, frameP95: 18.4 }) },
+    };
+    const report = buildFpsReport([58, 60, 57, 59], { engine, seconds: 3, device: mobile, profile: 'low', profileLabel: 'Móvil básico' });
+    if (!report || report.fps !== 58.5 || report.drawCalls !== 12 || Math.abs(report.frameP95 - 18.4) > 1e-6) return `buildFpsReport incorrecto: ${JSON.stringify(report)}`;
+    const restored = normalizeFpsReport(JSON.parse(JSON.stringify(report)));
+    if (!restored || restored.profile !== 'low' || restored.profileLabel !== 'Móvil básico' || !restored.device || !restored.device.mobile) return 'normalizeFpsReport perdió el perfil o el dispositivo';
+    if (normalizeFpsReport(null) !== null || normalizeFpsReport({ fps: 'x' }) !== null) return 'normalizeFpsReport aceptó un informe inválido';
+    const text = formatFpsReport(report);
+    if (!text.includes('FPS 58.5') || !text.includes('mediana') || !text.includes('perfil Móvil básico') || !text.includes('Dispositivo:')) {
+      return `formatFpsReport incompleto: ${text}`;
+    }
+    if (!formatFpsReport(null).includes('Sin medición')) return 'formatFpsReport no explica que falta medir';
+    if (!(FPS_MEASURE_SECONDS > 0 && typeof measureFpsSamples === 'function')) return 'falta la medición de FPS';
+    return true;
+  });
+
+  test('exportar juego 2D: las capas y tiles pintados viajan y se aplican al motor exportado', () => {
+    const world = new World(1337);
+    world.ensureChunk(0, 0);
+    world.setTile(2, 2, Tile.Wall);
+    const project = webExportFixture();
+    project.map = {
+      chunks: world.serialize().chunks,
+      layers: { decor: [[2, 3, 13]], roof: [[4, 5, 10]], collision: [[6, 7, 1]] },
+    };
+    const built = buildWebGameExport(project, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set() });
+    if (!built.ok) return `el paquete con mapa salió con faltantes: ${JSON.stringify(built.missing)}`;
+    const gameJson = built.files.find((f) => f.path === 'game.json');
+    const data = JSON.parse(gameJson.data);
+    if (!data.world || !data.world.layers || data.world.layers.decor.length !== 1 || data.world.layers.decor[0][2] !== 13) {
+      return 'game.json no exportó las capas pintadas';
+    }
+    if (!Array.isArray(data.world.chunks) || !data.world.chunks.length) return 'game.json no exportó los tiles pintados';
+    if (!data.autotile || !data.wang) return 'game.json no exportó las reglas de autotiling y Wang';
+    const exported = normalizeExportedGameData(data);
+    if (!exported.world || exported.world.layers.roof[0][2] !== 10) return 'normalizeExportedGameData perdió el mapa exportado';
+    const targetWorld = new World(1337);
+    const calls = [];
+    const game = {
+      setActionBindings() {}, setPlayer2Bindings() {}, setDialogues() {}, setRuleGraph() {},
+      applyScene() {}, setCoopEnabled() {}, setSpriteAnimations() {}, setDialogues() {},
+      audio: null,
+    };
+    applyExportedProject(game, exported, { world: targetWorld });
+    targetWorld.ensureChunk(0, 0);
+    if (targetWorld.getLayerTile('decor', 2, 3) !== 13 || targetWorld.getLayerTile('roof', 4, 5) !== 10 || targetWorld.getLayerTile('collision', 6, 7) !== 1) {
+      return 'el juego exportado no aplicó las capas pintadas al motor';
+    }
+    if (targetWorld.getTile(2, 2) !== Tile.Wall) return 'el juego exportado no aplicó los tiles pintados';
+    void calls;
     return true;
   });
 

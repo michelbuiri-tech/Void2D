@@ -7,6 +7,9 @@ import { normalizeActionBindings, normalizePlayer2Bindings } from '../core/actio
 import { normalizeRuleGraphState } from '../core/visual-rules.js';
 import { normalizeDialogueLibrary } from '../core/dialogues.js';
 import { normalizeProjectExtensions, applyExtensionRuntime } from '../core/extensions.js';
+import { normalizeWorldLayers } from '../core/chunks.js';
+import { normalizeAutotileRules, defaultAutotileRules } from '../core/autotile.js';
+import { normalizeWangRules, defaultWangRules } from '../core/wang.js';
 import { ScriptRuntime } from '../scripting/probon-script.js';
 import { createDialoguePanel } from '../ui/dialogue-panel.js';
 import { AudioSystem } from '../audio/audio.js';
@@ -104,6 +107,13 @@ export function normalizeExportedGameData(raw) {
   let engineScript = '';
   if (src.scripts && typeof src.scripts === 'object' && typeof src.scripts.engine === 'string') engineScript = src.scripts.engine;
   else if (typeof src.engineCode === 'string') engineScript = src.engineCode;
+  // Mapa exportado: tiles pintados y capas de decorado, techo y colisión.
+  const rawWorld = src.world && typeof src.world === 'object' ? src.world : null;
+  const worldChunks = Array.isArray(rawWorld?.chunks)
+    ? rawWorld.chunks.filter((item) => Array.isArray(item) && item.length >= 3).slice(0, 512)
+    : [];
+  const worldLayers = normalizeWorldLayers(rawWorld?.layers);
+  const hasWorld = worldChunks.length > 0 || ['decor', 'roof', 'collision'].some((layer) => worldLayers[layer].length > 0);
   const sounds = [];
   for (const entry of Array.isArray(src.sounds) ? src.sounds : []) {
     if (!entry || typeof entry !== 'object') continue;
@@ -140,6 +150,9 @@ export function normalizeExportedGameData(raw) {
     sounds,
     scripts: { engine: engineScript },
     extensions: normalizeProjectExtensions(src.extensions),
+    autotile: normalizeAutotileRules(src.autotile || defaultAutotileRules()),
+    wang: normalizeWangRules(src.wang || defaultWangRules()),
+    world: hasWorld ? { chunks: worldChunks, layers: worldLayers } : null,
     persist: !!src.persist,
   };
 }
@@ -170,6 +183,15 @@ export function applyExportedProject(game, data, engine = null) {
   // Las extensiones incluidas en el paquete se cargan antes del grafo para
   // que sus nodos visuales se reconozcan al montar las reglas.
   applyExtensionRuntime({ extState: data.extensions, engine: engine || null, game });
+  const world = engine?.world || game?.world || null;
+  if (world) {
+    if (data.autotile) world.autotileRules = data.autotile;
+    if (data.wang) world.wangRules = data.wang;
+    if (data.world) {
+      try { world.load({ chunks: data.world.chunks, layers: data.world.layers }); }
+      catch (err) { /* mapa opcional: el juego sigue con el fondo plano */ }
+    }
+  }
   game.setActionBindings(data.actions);
   if (typeof game.setPlayer2Bindings === 'function') game.setPlayer2Bindings(data.actions2);
   if (typeof game.setDialogues === 'function') game.setDialogues(data.dialogues);

@@ -924,14 +924,23 @@ export class SampleGame {
     return this.mapPhysics;
   }
 
-  // Mundo de la sala: recursos retirados y edificaciones que se comparten con
-  // el servidor de la partida (él lo guarda en disco y lo reparte).
+  // Mundo de la sala: recursos retirados, edificaciones y capas pintadas del
+  // mapa (decorado, techo y colisión) que se comparten con el servidor.
   getRoomWorld() {
     const buildings = [];
     for (const rec of this.buildings.values()) {
       buildings.push({ kind: rec.kind, tx: rec.tx, ty: rec.ty, opened: rec.opened ? 1 : 0 });
     }
-    return { removedResources: [...this.removedResources], buildings };
+    const layers = { decor: [], roof: [], collision: [] };
+    for (const layer of ['decor', 'roof', 'collision']) {
+      const map = this.world?.layers?.[layer];
+      if (!map) continue;
+      for (const [key, value] of map) {
+        const [tx, ty] = key.split(',').map(Number);
+        layers[layer].push([tx, ty, value]);
+      }
+    }
+    return { removedResources: [...this.removedResources], buildings, layers };
   }
 
   // Avisa a los hooks cuando cambia el mundo de la sala (recursos retirados o
@@ -1005,6 +1014,18 @@ export class SampleGame {
             if (this.atlas && typeof this.atlas.frameId === 'function') {
               this.ecs.set(foundId, 'sprite', { frame: this.atlas.frameId(b.opened ? 'door1' : 'door0') });
             }
+          }
+        }
+      }
+      // Capas pintadas del mapa: la sala es la fuente de verdad; se sustituyen
+      // las locales por las suyas (incluye lápidas -1 que ya no están).
+      if (this.world) {
+        for (const layer of ['decor', 'roof', 'collision']) {
+          if (Array.isArray(state.layers?.[layer])) this.world.clearLayer?.(layer);
+          for (const entry of state.layers?.[layer] || []) {
+            if (!Array.isArray(entry) || entry.length < 3) continue;
+            if (entry[2] < 0) continue;
+            this.world.setLayerTile?.(layer, entry[0], entry[1], entry[2]);
           }
         }
       }

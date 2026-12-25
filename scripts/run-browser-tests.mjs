@@ -32,7 +32,7 @@ try {
   }
   console.log(`\n${report.length - failed.length - skipped.length}/${report.length} correctas en Chromium · ${skipped.length} omitidas · ${failed.length} fallos.`);
   if (skipped.length) console.log(`Aviso: ${skipped.length} prueba(s) se omitieron también en el navegador.`);
-  // Comprueba también el lobby público del servidor que arranca el workflow.
+  // Comprueba también el lobby público, la búsqueda LAN y el planificador del servidor.
   let lobbyOk = false;
   try {
     const res = await page.request.get(new URL('/api/lobby', baseUrl).href);
@@ -42,12 +42,90 @@ try {
   } catch (err) {
     console.log(`FALLO · /api/lobby del servidor: ${err.message || err}`);
   }
+  let lanOk = false;
+  try {
+    const res = await page.request.get(new URL('/api/lan/scan?timeout=200', baseUrl).href);
+    const data = await res.json();
+    lanOk = res.ok() && data && data.ok === true && Array.isArray(data.servers) && Array.isArray(data.targets) && data.targets.includes('255.255.255.255');
+    console.log(lanOk ? `OK · /api/lan/scan del servidor (${data.servers.length} servidor(es) en LAN)` : 'FALLO · /api/lan/scan del servidor');
+  } catch (err) {
+    console.log(`FALLO · /api/lan/scan del servidor: ${err.message || err}`);
+  }
+  // Medida automática de FPS en el navegador: usa el motor real de la app si
+  // ha arrancado (window.__void2d.measureFps) o, si no hay WebGL, mide los
+  // cuadros reales de requestAnimationFrame de la página.
+  let fpsOk = false;
+  try {
+    await page.waitForFunction(() => !!(window.__void2d && window.__void2d.ready), null, { timeout: 30000 }).catch(() => {});
+    const report = await page.evaluate(async () => {
+      if (window.__void2d && typeof window.__void2d.measureFps === 'function') {
+        try {
+          const measured = await window.__void2d.measureFps(2.5);
+          if (measured && measured.samples > 0 && measured.fps !== null) return { source: 'motor', ...measured };
+        } catch (err) { /* cae a la medida de requestAnimationFrame */ }
+      }
+      const frames = await new Promise((resolve) => {
+        const start = performance.now();
+        let count = 0;
+        const tick = (now) => {
+          count++;
+          if (now - start < 1500) requestAnimationFrame(tick);
+          else resolve({ count, elapsed: (now - start) / 1000 });
+        };
+        requestAnimationFrame(tick);
+      });
+      const fps = frames.elapsed > 0 ? Math.round((frames.count / frames.elapsed) * 10) / 10 : null;
+      return { source: 'rAF', fps, fpsMedian: fps, samples: frames.count, seconds: frames.elapsed, drawCalls: 0, profile: 'navegador' };
+    });
+    fpsOk = !!report && report.fps !== null && report.samples > 0 && report.fps >= 10;
+    const detail = report
+      ? `${report.fps} FPS (${report.source}) · ${report.samples} muestras${report.drawCalls ? ` · ${report.drawCalls} draw calls` : ''}${report.frameP95 != null ? ` · frame p95 ${Number(report.frameP95).toFixed(2)} ms` : ''}`
+      : 'sin informe';
+    console.log(fpsOk ? `OK · FPS medidos automáticamente en Chromium: ${detail}` : `FALLO · FPS medidos automáticamente en Chromium: ${detail}`);
+  } catch (err) {
+    console.log(`FALLO · FPS medidos automáticamente en Chromium: ${err.message || err}`);
+  }
+  // Planificador externo: una orden enviada por HTTP llega a la app abierta y
+  // su resultado vuelve al servidor (es el puente para Buffy y otras IA).
+  let plannerOk = false;
+  try {
+    const appReady = await page.evaluate(() => !!(window.__void2d && window.__void2d.ready)).catch(() => false);
+    const postRes = await page.request.post(new URL('/api/planner', baseUrl).href, { data: { text: 'hola' } });
+    const posted = await postRes.json();
+    if (posted && posted.ok === true && posted.id > 0) {
+      if (appReady) {
+        await page.waitForFunction((id) => !!(window.__void2d?.plannerBridge && window.__void2d.plannerBridge.lastId >= id), posted.id, { timeout: 9000 }).catch(() => {});
+      }
+      const statusRes = await page.request.get(new URL('/api/planner', baseUrl).href);
+      const status = await statusRes.json();
+      plannerOk = Array.isArray(status.results) && status.results.some((r) => r.id === posted.id);
+      if (plannerOk) {
+        console.log('OK · /api/planner: la orden externa la ejecutó la app y devolvió el resultado');
+      } else if (!appReady) {
+        // Sin WebGL en headless la app no arranca: se comprueba al menos la cola HTTP.
+        const pollRes = await page.request.get(new URL('/api/planner/poll?after=0', baseUrl).href);
+        const poll = await pollRes.json();
+        const resultRes = await page.request.post(new URL('/api/planner/result', baseUrl).href, { data: { id: posted.id, ok: true, reply: 'prueba' } });
+        const result = await resultRes.json();
+        const status2 = await (await page.request.get(new URL('/api/planner', baseUrl).href)).json();
+        plannerOk = pollRes.ok() && Array.isArray(poll.orders) && poll.orders.some((o) => o.id === posted.id)
+          && resultRes.ok() && result.ok === true && Array.isArray(status2.results) && status2.results.some((r) => r.id === posted.id);
+        console.log(plannerOk ? 'OK · /api/planner: cola y resultado por HTTP (la app no arrancó en headless)' : 'FALLO · /api/planner: la cola HTTP no funciona');
+      } else {
+        console.log('FALLO · /api/planner: la app no devolvió el resultado de la orden externa');
+      }
+    } else {
+      console.log('FALLO · /api/planner: no aceptó la orden externa');
+    }
+  } catch (err) {
+    console.log(`FALLO · /api/planner: ${err.message || err}`);
+  }
   if (pageErrors.length) {
     console.log(`\nErrores de la página (${pageErrors.length}):`);
     for (const err of pageErrors.slice(0, 20)) console.log(err);
   }
   await browser.close();
-  if (!report.length || failed.length || !lobbyOk) process.exit(1);
+  if (!report.length || failed.length || !lobbyOk || !lanOk || !fpsOk || !plannerOk) process.exit(1);
 } catch (err) {
   console.error(`No se pudieron ejecutar las pruebas del navegador: ${err && err.stack ? err.stack : err}`);
   try { await browser.close(); } catch (e) { /* ignorar */ }

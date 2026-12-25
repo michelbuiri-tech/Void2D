@@ -216,6 +216,7 @@ export class BlankGame {
     this._entities = new Map();
     this._entityBySprite = new Map();
     this._testPos = new Map();
+    this._interpPrev = null;
     this._bgRgb = linearColor(this.scene.background);
   }
 
@@ -234,6 +235,8 @@ export class BlankGame {
     this.atlas = engine.atlas;
     this.stream = engine.stream;
     if (engine.renderer && typeof engine.renderer.setOccluderCheck === 'function') engine.renderer.setOccluderCheck(null);
+    // El primer sistema guarda las posiciones previas para interpolar el dibujo.
+    engine.addSystem('interpolación', () => this._snapshotTransforms());
     engine.addSystem('escena2d', (e, dt) => this._fixedStep(dt));
     const saved = this.saveManager.load();
     this.hadSave = !!saved;
@@ -1049,7 +1052,33 @@ export class BlankGame {
     this.stepTestSandbox(dt);
   }
 
-  frame(engine, dt) {
+  // Guarda las posiciones del ECS al principio de cada paso fijo: el render
+  // interpola entre esta foto y el estado actual con el alpha del motor, igual
+  // que el juego de ejemplo, para que a 90/120 Hz no se dibuje a saltos.
+  _snapshotTransforms() {
+    if (!this.testing) return;
+    const t = this.ecs?.component?.('transform');
+    if (!t || !t.x) return;
+    const size = t.x.length;
+    let prev = this._interpPrev;
+    if (!prev || prev.x.length < size) {
+      const cap = Math.max(size, t.x.length);
+      prev = this._interpPrev = {
+        x: new Float64Array(cap),
+        y: new Float64Array(cap),
+        valid: new Uint8Array(cap),
+      };
+    }
+    prev.valid.fill(0, 0, size);
+    const alive = this.ecs.alive;
+    for (let i = 0; i < size; i++) {
+      prev.x[i] = t.x[i];
+      prev.y[i] = t.y[i];
+      if (alive ? alive[i] : t.x[i] !== 0 || t.y[i] !== 0) prev.valid[i] = 1;
+    }
+  }
+
+  frame(engine, dt, alpha) {
     if (!this.ready) return;
     this._syncEntities();
     const cam = engine.camera;
@@ -1067,6 +1096,9 @@ export class BlankGame {
     }
     cam.shakeX = 0;
     cam.shakeY = 0;
+    const mix = this.testing && this._interpPrev && Number.isFinite(Number(alpha))
+      ? Math.max(0, Math.min(1, Number(alpha)))
+      : 1;
     const env = { ambient: [1, 1, 1], sunColor: [0, 0, 0], sunDir: [0, 0], bloom: 0, clouds: 0 };
     // Los sprites de la escena 2D son texturas sRGB sin luces: el render las
     // pasa a lineal para mostrar su color real (el fondo ya va lineal).
@@ -1076,7 +1108,17 @@ export class BlankGame {
     if (layers.length && typeof engine.renderer.drawParallaxLayers === 'function') {
       engine.renderer.drawParallaxLayers(layers);
     }
-    engine.renderer.drawECSSprites(this.ecs, dt);
+    // Tiles y capas pintadas en el editor Mapa: fondo pintado, decorado bajo
+    // los sprites y techo por encima de ellos.
+    const world = this.world;
+    if (world) {
+      if (typeof engine.renderer.drawPaintedTiles === 'function') engine.renderer.drawPaintedTiles(world, engine.simTime);
+      if (typeof engine.renderer.drawLayerTiles === 'function') engine.renderer.drawLayerTiles(world, 'decor', engine.simTime);
+    }
+    engine.renderer.drawECSSprites(this.ecs, dt, mix, mix < 1 ? this._interpPrev : null);
+    if (world && typeof engine.renderer.drawRoofTiles === 'function') {
+      engine.renderer.drawRoofTiles(world, engine.simTime);
+    }
     if (this.coopEnabled) {
       const labels = this._playerLabels();
       if (labels.length && typeof engine.renderer.drawBlankPlayerLabels === 'function') {
@@ -1255,6 +1297,7 @@ export class BlankGame {
     this.testing = false;
     this.testReturnSceneId = '';
     this._testPos = new Map();
+    this._interpPrev = null;
     this._applyBackground();
     this._resetCamera();
     this._syncEntities();
@@ -2493,6 +2536,7 @@ export class BlankGame {
     this.testing = true;
     this.testReturnSceneId = this.scene.activeSceneId;
     this._testPos = sandbox.positions;
+    this._interpPrev = null;
     sandbox.paused = false;
     this._applyBackground();
     this._resetCamera();
@@ -2523,6 +2567,7 @@ export class BlankGame {
     this.testing = false;
     this.testReturnSceneId = '';
     this._testPos = new Map();
+    this._interpPrev = null;
     if (sandbox.positions && typeof sandbox.positions.clear === 'function') sandbox.positions.clear();
     if (sandbox.bodies && typeof sandbox.bodies.clear === 'function') sandbox.bodies.clear();
     if (Array.isArray(sandbox.events)) sandbox.events.length = 0;
@@ -2610,6 +2655,63 @@ export class BlankGame {
     };
   }
 
+  // Colisión con el mapa pintado: solo bloquean las casillas con capa de
+  // colisión o tile base editado (el terreno procedural no pintado queda
+  // invisible en los proyectos 2D vacíos y no debe chocar).
+  _tileSolidAt(tx, ty) {
+    const world = this.world;
+    if (!world) return false;
+    if (typeof world.paintedSolidAt === 'function') return world.paintedSolidAt(tx, ty);
+    return false;
+  }
+
+  _tileBlocked(x, y, halfW, halfH) {
+    const minTx = Math.floor(x - halfW + 1e-4);
+    const maxTx = Math.floor(x + halfW - 1e-4);
+    const minTy = Math.floor(y - halfH + 1e-4);
+    const maxTy = Math.floor(y + halfH - 1e-4);
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        if (this._tileSolidAt(tx, ty)) return true;
+      }
+    }
+    return false;
+  }
+
+  // Avanza por el eje X sin entrar en tiles sólidos (paso máximo de 0.2 tile
+  // para no atravesar paredes a velocidades altas).
+  _resolveTileX(fromX, y, toX, halfW, halfH) {
+    if (!(Number.isFinite(fromX) && Number.isFinite(toX)) || fromX === toX) return fromX;
+    const dx = toX - fromX;
+    const steps = Math.max(1, Math.ceil(Math.abs(dx) / 0.2));
+    const step = dx / steps;
+    let cur = fromX;
+    for (let i = 0; i < steps; i++) {
+      const next = cur + step;
+      if (this._tileBlocked(next, y, halfW, halfH)) break;
+      cur = next;
+    }
+    return cur;
+  }
+
+  _resolveTileY(x, fromY, toY, halfW, halfH) {
+    if (!(Number.isFinite(fromY) && Number.isFinite(toY)) || fromY === toY) {
+      return { y: fromY, hitDown: false, hitUp: false };
+    }
+    const dy = toY - fromY;
+    const steps = Math.max(1, Math.ceil(Math.abs(dy) / 0.2));
+    const step = dy / steps;
+    let cur = fromY;
+    for (let i = 0; i < steps; i++) {
+      const next = cur + step;
+      if (this._tileBlocked(x, next, halfW, halfH)) {
+        return { y: cur, hitDown: dy > 0, hitUp: dy < 0 };
+      }
+      cur = next;
+    }
+    return { y: cur, hitDown: false, hitUp: false };
+  }
+
   _stepSandboxBody(sb, active, sprite, input, prevKey, step) {
     const obj = findObjectById(active, sprite.id);
     const character = normalizeCharacter(obj?.character, DEFAULT_CHARACTER);
@@ -2631,7 +2733,12 @@ export class BlankGame {
     if (character.mode === 'platformer') {
       if (input.vx !== 0) {
         const dx = input.vx * character.speed * step;
-        nx = collider.enabled ? resolveAxisX(pos.x, pos.y, dx, halfW, halfH, solids) : pos.x + dx;
+        if (collider.enabled) {
+          const limited = this._resolveTileX(pos.x, pos.y, pos.x + dx, halfW, halfH);
+          nx = resolveAxisX(pos.x, pos.y, limited - pos.x, halfW, halfH, solids);
+        } else {
+          nx = pos.x + dx;
+        }
       }
       if (wantJump && body.grounded) {
         body.vy = -Math.max(0, character.jump);
@@ -2640,10 +2747,11 @@ export class BlankGame {
       body.vy = Math.min(60, body.vy + Math.max(0, character.gravity) * step);
       const dy = body.vy * step;
       if (collider.enabled) {
-        const vertical = resolveAxisY(nx, pos.y, dy, halfW, halfH, solids);
+        const limited = this._resolveTileY(nx, pos.y, pos.y + dy, halfW, halfH);
+        const vertical = resolveAxisY(nx, pos.y, limited.y - pos.y, halfW, halfH, solids);
         ny = vertical.y;
-        if (vertical.hitDown) { body.vy = 0; body.grounded = true; }
-        else if (vertical.hitUp) { body.vy = 0; body.grounded = false; }
+        if (vertical.hitDown || limited.hitDown) { body.vy = 0; body.grounded = true; }
+        else if (vertical.hitUp || limited.hitUp) { body.vy = 0; body.grounded = false; }
         else body.grounded = body.vy >= 0 ? standingOnSolid(nx, ny, halfW, halfH, solids) : false;
       } else {
         ny = pos.y + dy;
@@ -2657,8 +2765,14 @@ export class BlankGame {
       dx *= character.speed * step;
       dy *= character.speed * step;
       if (collider.enabled) {
-        if (dx !== 0) nx = resolveAxisX(pos.x, pos.y, dx, halfW, halfH, solids);
-        if (dy !== 0) ny = resolveAxisY(nx, pos.y, dy, halfW, halfH, solids).y;
+        if (dx !== 0) {
+          const limited = this._resolveTileX(pos.x, pos.y, pos.x + dx, halfW, halfH);
+          nx = resolveAxisX(pos.x, pos.y, limited - pos.x, halfW, halfH, solids);
+        }
+        if (dy !== 0) {
+          const limited = this._resolveTileY(nx, pos.y, pos.y + dy, halfW, halfH);
+          ny = resolveAxisY(nx, pos.y, limited.y - pos.y, halfW, halfH, solids).y;
+        }
       } else {
         nx = pos.x + dx;
         ny = pos.y + dy;

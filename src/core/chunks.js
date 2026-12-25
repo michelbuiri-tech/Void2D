@@ -6,6 +6,41 @@ import { defaultWangRules, normalizeWangRules } from './wang.js';
 const keyOf = (cx, cy) => `${cx},${cy}`;
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
+export const WORLD_LAYER_NAMES = Object.freeze(['decor', 'roof', 'collision']);
+export const WORLD_LAYER_MAX = 16384;
+
+function layerEntryLimit(options) {
+  const n = Math.trunc(Number(options?.maxEntries));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 65536) : WORLD_LAYER_MAX;
+}
+
+// Limpia y ordena las capas pintables (decorado, techo y colisión). Se usa en
+// el guardado del mundo, las salas multijugador y la exportación. Con
+// `minValue: -1` se aceptan lápidas (-1 = casilla borrada para las salas).
+export function normalizeWorldLayers(raw, options = {}) {
+  const minValue = options && options.minValue === -1 ? -1 : 0;
+  const maxEntries = layerEntryLimit(options);
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const out = {};
+  for (const layer of WORLD_LAYER_NAMES) {
+    const byTile = new Map();
+    const list = Array.isArray(src[layer]) ? src[layer].slice(0, maxEntries * 4) : [];
+    for (const entry of list) {
+      if (!Array.isArray(entry) || entry.length < 3) continue;
+      const tx = Math.trunc(Number(entry[0]));
+      const ty = Math.trunc(Number(entry[1]));
+      const value = Math.trunc(Number(entry[2]));
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || Math.abs(tx) > 99999 || Math.abs(ty) > 99999) continue;
+      if (!Number.isFinite(value) || value < minValue || value > 255) continue;
+      const key = `${tx},${ty}`;
+      if (byTile.size >= maxEntries && !byTile.has(key)) continue;
+      byTile.set(key, [tx, ty, value]);
+    }
+    out[layer] = [...byTile.values()].sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
+  }
+  return out;
+}
+
 export class World {
   constructor(seed = 1337) {
     this.seed = seed | 0;
@@ -68,6 +103,42 @@ export class World {
     return out;
   }
 
+  // Sustituye las capas por las de un mapa guardado o recibido.
+  loadLayers(raw) {
+    const normalized = normalizeWorldLayers(raw);
+    this.layers = { decor: new Map(), roof: new Map(), collision: new Map() };
+    for (const layer of WORLD_LAYER_NAMES) {
+      for (const entry of normalized[layer]) {
+        this.layers[layer].set(this.layerKey(entry[0], entry[1]), entry[2]);
+      }
+    }
+    return this.layers;
+  }
+
+  // Tile de un override en casilla absoluta (-1 si esa casilla no se editó).
+  getOverrideTile(tx, ty) {
+    const cx = Math.floor(tx / CHUNK_SIZE);
+    const cy = Math.floor(ty / CHUNK_SIZE);
+    const ov = this.overrides.get(keyOf(cx, cy));
+    if (!ov) return -1;
+    const idx = (ty - cy * CHUNK_SIZE) * CHUNK_SIZE + (tx - cx * CHUNK_SIZE);
+    return ov.has(idx) ? ov.get(idx) : -1;
+  }
+
+  hasPaintedTiles() {
+    return this.overrides.size > 0;
+  }
+
+  // Sólido considerando solo lo pintado en el mapa (capa de colisión o tile
+  // base editado): así los proyectos 2D vacíos no chocan con el terreno
+  // procedural invisible que no se ha pintado.
+  paintedSolidAt(tx, ty) {
+    const hasCollision = !!(this.layers && this.layers.collision && this.layers.collision.has(this.layerKey(tx, ty)));
+    const hasBase = this.getOverrideTile(tx, ty) >= 0;
+    if (!hasCollision && !hasBase) return false;
+    return isSolidTile(this.tileForPhysics(tx, ty));
+  }
+
   key(cx, cy) {
     return keyOf(cx, cy);
   }
@@ -128,7 +199,11 @@ export class World {
 
   tileForPhysics(tx, ty) {
     const loaded = this.getTile(tx, ty);
-    const base = loaded >= 0 ? loaded : baseTileAt(this.seed, tx, ty);
+    let base = loaded;
+    if (base < 0) {
+      const override = this.getOverrideTile(tx, ty);
+      base = override >= 0 ? override : baseTileAt(this.seed, tx, ty);
+    }
     const collision = this.layers?.collision?.get(this.layerKey(tx, ty));
     if (collision === 1) return Tile.Wall;
     if (collision === 0) return isSolidTile(base) ? Tile.Path : base;

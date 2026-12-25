@@ -2,7 +2,8 @@
 # Compila la APK de Probon con las herramientas del SDK de Android (aapt2, javac,
 # d8, zipalign y apksigner), sin Gradle. Empaqueta la app web en assets/www y la
 # firma con el keystore de publicación si están los secretos ANDROID_KEYSTORE_*
-# o, si faltan, con un certificado de depuración (el panel Ajustes → App avisa).
+# o, si faltan, con un certificado de depuración estable (ANDROID_KEYSTORE_FILE,
+# reutilizado entre compilaciones para actualizar encima) o uno nuevo.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -57,6 +58,14 @@ if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
     exit 1
   fi
   CERT_KIND="release"
+elif [ -n "${ANDROID_KEYSTORE_FILE:-}" ] && [ -f "${ANDROID_KEYSTORE_FILE}" ]; then
+  # Keystore de depuración estable: el mismo entre compilaciones para que la
+  # APK se actualice encima sin desinstalar mientras no haya secretos de publicación.
+  KS="$ANDROID_KEYSTORE_FILE"
+  KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-android}"
+  KEY_ALIAS="${ANDROID_KEY_ALIAS:-androiddebugkey}"
+  KEY_PASS="${ANDROID_KEY_PASSWORD:-$KS_PASS}"
+  CERT_KIND="debug"
 else
   keytool -genkeypair -keystore "$OUT/debug.keystore" -storepass android -alias androiddebugkey \
     -keypass android -dname "CN=Android Debug,O=Android,C=US" -keyalg RSA -keysize 2048 -validity 10000 \

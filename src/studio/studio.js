@@ -2010,6 +2010,7 @@ export class Studio {
     return {
       seed: this.engine.seed | 0,
       chunks: serialized.chunks || [],
+      layers: serialized.layers || null,
       autotile: serialized.autotile || null,
       wang: serialized.wang || null,
       physics: this.editor?.getMapPhysicsState?.() || null,
@@ -2075,6 +2076,7 @@ export class Studio {
     }
     world.autotileRules = normalizeAutotileRules(map.autotile);
     world.wangRules = map.wang ? normalizeWangRules(map.wang) : defaultWangRules();
+    if (typeof world.loadLayers === 'function') world.loadLayers(map.layers || null);
     // Regenera los chunks cargados con la semilla y los deltas restaurados.
     for (const chunk of world.chunks.values()) {
       const tiles = generateChunkTiles(world.seed, chunk.cx, chunk.cy);
@@ -2085,17 +2087,17 @@ export class Studio {
     }
     // Edificios y recursos retirados: se sincronizan con el estado restaurado.
     let resourcesDirty = seedChanged;
-    const buildings = Array.isArray(map.buildings) ? map.buildings : null;
+    const buildings = Array.isArray(map.buildings) && g.buildings ? map.buildings : null;
     if (buildings) {
       const wanted = new Set(buildings.map((b) => `${b.kind}@${b.tx | 0},${b.ty | 0}`));
       for (const [id, rec] of [...g.buildings]) {
         if (!wanted.has(`${rec.kind}@${rec.tx},${rec.ty}`)) {
-          g._removeBuilding(id);
+          g._removeBuilding?.(id);
           resourcesDirty = true;
         }
       }
     }
-    if (Array.isArray(map.removedResources)) {
+    if (Array.isArray(map.removedResources) && g.removedResources) {
       const next = new Set(map.removedResources.map(String));
       let changed = next.size !== g.removedResources.size;
       if (!changed) for (const k of next) if (!g.removedResources.has(k)) { changed = true; break; }
@@ -2104,20 +2106,22 @@ export class Studio {
         resourcesDirty = true;
       }
     }
-    if (resourcesDirty) {
-      const r = g.ecs.component('resource');
-      for (const set of [...g.chunkResources.values()]) {
-        for (const id of set) {
-          if (!g.ecs.alive[id]) continue;
-          const tx = r.tx[id], ty = r.ty[id];
-          g.occupancy.delete(`${tx},${ty}`);
-          g.claimedResources?.delete?.(id);
-          g.ecs.destroy(id);
+    if (resourcesDirty && g.ecs) {
+      const r = g.ecs.component?.('resource');
+      if (r) {
+        for (const set of [...(g.chunkResources?.values?.() || [])]) {
+          for (const id of set) {
+            if (!g.ecs.alive[id]) continue;
+            const tx = r.tx[id], ty = r.ty[id];
+            g.occupancy?.delete?.(`${tx},${ty}`);
+            g.claimedResources?.delete?.(id);
+            g.ecs.destroy(id);
+          }
         }
+        g.chunkResources?.clear?.();
       }
-      g.chunkResources.clear();
     }
-    if (buildings) {
+    if (buildings && typeof g._createBuilding === 'function') {
       const have = new Set([...g.buildings.values()].map((rec) => `${rec.kind}@${rec.tx},${rec.ty}`));
       for (const b of buildings) {
         const key = `${b.kind}@${b.tx | 0},${b.ty | 0}`;
@@ -2126,7 +2130,7 @@ export class Studio {
         have.add(key);
       }
     }
-    if (resourcesDirty) {
+    if (resourcesDirty && typeof g._spawnResourcesForChunk === 'function') {
       for (const chunk of world.chunks.values()) g._spawnResourcesForChunk(chunk);
     }
     if (map.physics) this.editor?.applyMapPhysicsState?.(map.physics);
@@ -4533,6 +4537,12 @@ export class Studio {
       learnGame: this.learnGame || '',
       extensions,
     };
+    // Mapa del proyecto (tiles editados, capas decorado/techo/colisión y
+    // física ya incluida en map physics): se guarda con el .probon y se
+    // recupera al abrirlo, también en los proyectos 2D vacíos.
+    if (this.game?.world && typeof this.game.world.serialize === 'function' && typeof this._captureHistoryMap === 'function') {
+      try { project.map = this._captureHistoryMap(); } catch (err) { /* mapa opcional */ }
+    }
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
       project.dialogues = typeof this.game.getDialogues === 'function' ? this.game.getDialogues() : emptyDialogueLibrary();
@@ -5422,6 +5432,10 @@ export class Studio {
       }
       if (project.mapPhysics && this.editor?.applyMapPhysicsState) {
         this.editor.applyMapPhysicsState(project.mapPhysics);
+      }
+      if (project.map && this.game?.world) {
+        try { this._applyHistoryMap(project.map); }
+        catch (err) { this.log(`No se pudo aplicar el mapa del proyecto: ${err.message}`, 'err'); }
       }
       if (project.particlePresets && typeof this.game?.setParticlePresets === 'function') {
         try { this.game.setParticlePresets(project.particlePresets); }

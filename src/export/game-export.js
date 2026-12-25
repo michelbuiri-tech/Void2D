@@ -19,6 +19,7 @@ import { normalizeAutotileRules, defaultAutotileRules } from '../core/autotile.j
 import { normalizeWangRules, defaultWangRules } from '../core/wang.js';
 import { normalizeDialogueLibrary, validateDialogueLibrary } from '../core/dialogues.js';
 import { normalizeMapPhysics } from '../core/map-defs.js';
+import { normalizeWorldLayers } from '../core/chunks.js';
 import { createData } from '../game/data.js';
 import { createAtlas } from '../render/atlas.js';
 import { createZip } from './zip.js';
@@ -640,6 +641,12 @@ function collectBlankExport(project, options = {}) {
     warnings.push({ code: 'dialogo-sin-inicio', message: 'Hay diálogos pero ninguno está marcado como «Iniciar al jugar»; no se abrirán solos en el juego.' });
   }
 
+  const projectMap = project && project.map && typeof project.map === 'object' ? project.map : null;
+  const mapChunks = Array.isArray(projectMap?.chunks)
+    ? cloneJson(projectMap.chunks.filter((item) => Array.isArray(item) && item.length >= 3)) || []
+    : [];
+  const mapLayers = normalizeWorldLayers(projectMap?.layers);
+  const hasMapWorld = mapChunks.length > 0 || ['decor', 'roof', 'collision'].some((layer) => mapLayers[layer].length > 0);
   const data = {
     format: WEB_GAME_FORMAT,
     version: WEB_GAME_VERSION,
@@ -650,7 +657,10 @@ function collectBlankExport(project, options = {}) {
     rules: exportedRules,
     actions,
     images: imageEntries,
+    autotile: normalizeAutotileRules(project?.autotile || defaultAutotileRules()),
+    wang: normalizeWangRules(project?.wang || defaultWangRules()),
   };
+  if (hasMapWorld) data.world = { chunks: mapChunks, layers: mapLayers };
   if (coop) {
     data.coop = true;
     data.actions2 = actions2;

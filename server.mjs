@@ -16,12 +16,19 @@ import {
   cleanRoomName, cleanRoomPassword, cleanMaxPlayers, cleanVoiceData,
 } from './src/net/protocol.js';
 import { buildMapSim, readJointStates, jointsInInterest } from './src/net/map-sync.js';
-import { normalizeRoomWorld, roomWorldKey, ROOM_AUTOSAVE_MS } from './src/net/room-world.js';
+import {
+  normalizeRoomWorld, roomWorldKey, roomLayerCount, ROOM_AUTOSAVE_MS, ROOM_WORLD_LAYER_MAX,
+} from './src/net/room-world.js';
 import { cleanPlayerName, isPlayerBanned, nextOwnerId, makeRoster, removePlayerBan } from './src/net/room-roster.js';
 import { normalizeLoadTestRequest, loadTestResultLine } from './src/net/load-test.js';
 import {
-  LAN_DEFAULT_PORT, LAN_BEACON_INTERVAL_MS, lanAddresses, lanUrls, createLanBeacon, parseLanBeacon,
+  LAN_DEFAULT_PORT, LAN_BEACON_INTERVAL_MS, LAN_SCAN_TIMEOUT_MS,
+  lanAddresses, lanUrls, lanBroadcastAddresses, createLanBeacon, createLanProbe,
+  parseLanBeacon, lanServerFromBeacon,
 } from './src/net/lan.js';
+import {
+  normalizePlannerOrder, PLANNER_LIMITS,
+} from './src/studio/planner-bridge.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT) || 8080;
@@ -189,11 +196,38 @@ function roomSaveFile(key) {
   return path.join(ROOM_SAVE_DIR, `sala-${hash}.json`);
 }
 
+const ROOM_WORLD_LAYERS = ['decor', 'roof', 'collision'];
+
 function roomWorldPayload(room) {
+  const layers = { decor: [], roof: [], collision: [] };
+  for (const layer of ROOM_WORLD_LAYERS) {
+    const map = room.layers && room.layers[layer];
+    if (!map) continue;
+    for (const [key, value] of map) {
+      const [tx, ty] = key.split(',').map(Number);
+      layers[layer].push([tx, ty, value]);
+    }
+  }
   return normalizeRoomWorld({
     removedResources: [...room.removedResources],
     buildings: [...room.buildings.values()],
+    layers,
   });
+}
+
+function roomLayersFromWorld(world) {
+  const layers = { decor: new Map(), roof: new Map(), collision: new Map() };
+  for (const layer of ROOM_WORLD_LAYERS) {
+    for (const entry of world?.layers?.[layer] || []) {
+      if (!Array.isArray(entry) || entry.length < 3) continue;
+      layers[layer].set(`${entry[0]},${entry[1]}`, entry[2]);
+    }
+  }
+  return layers;
+}
+
+function roomWorldHasContent(world) {
+  return !!world && (world.removedResources.length > 0 || world.buildings.length > 0 || roomLayerCount(world.layers) > 0);
 }
 
 function normalizeSavedRoom(rec, name, passwordHash) {
@@ -220,6 +254,7 @@ function normalizeSavedRoom(rec, name, passwordHash) {
     weather: { kind: weatherKind, timer: Number.isFinite(weatherTimer) ? Math.max(1, Math.min(140, weatherTimer)) : 50 },
     removedResources: world.removedResources,
     buildings: world.buildings,
+    layers: world.layers,
     mapPhysics: physics,
     joints,
   };
@@ -262,6 +297,17 @@ function applyWorld(room, raw, { broadcast = true } = {}) {
   const incoming = normalizeRoomWorld(raw);
   for (const key of incoming.removedResources) room.removedResources.add(key);
   for (const b of incoming.buildings) room.buildings.set(`${b.tx},${b.ty}`, b);
+  if (!room.layers) room.layers = { decor: new Map(), roof: new Map(), collision: new Map() };
+  for (const layer of ROOM_WORLD_LAYERS) {
+    if (!room.layers[layer]) room.layers[layer] = new Map();
+    const map = room.layers[layer];
+    for (const entry of incoming.layers[layer] || []) {
+      const tx = entry[0], ty = entry[1], value = entry[2];
+      if (!Number.isFinite(tx) || !Number.isFinite(ty) || !Number.isFinite(value)) continue;
+      if (map.size >= ROOM_WORLD_LAYER_MAX && !map.has(`${tx},${ty}`)) continue;
+      map.set(`${tx},${ty}`, value);
+    }
+  }
   const payload = roomWorldPayload(room);
   const json = JSON.stringify(payload);
   if (json === room.worldJson) return false;
@@ -288,6 +334,7 @@ function saveRoomWorld(room) {
     weather: { kind: room.weather, timer: Math.round(room.weatherTimer * 1000) / 1000 },
     removedResources: world.removedResources,
     buildings: world.buildings,
+    layers: world.layers,
     mapPhysics: room.activePhysics,
     joints: readJointStates(room.mapSim),
   };
@@ -307,7 +354,7 @@ function saveRoomWorld(room) {
     if (!c.player) continue;
     sendJson(c, { t: 'roomSaved', v: PROTOCOL, savedAt: room.worldSavedAt });
   }
-  console.log(`[probon] sala ${room.id} «${room.name}»: mundo guardado en disco (${world.removedResources.length} recursos retirados, ${world.buildings.length} edificaciones)`);
+  console.log(`[probon] sala ${room.id} «${room.name}»: mundo guardado en disco (${world.removedResources.length} recursos retirados, ${world.buildings.length} edificaciones, ${roomLayerCount(world.layers)} casillas pintadas)`);
   return true;
 }
 
@@ -356,6 +403,7 @@ function createRoomState(name, maxPlayers, password) {
     weatherTimer: stored ? stored.weather.timer : 50,
     removedResources: new Set(world.removedResources),
     buildings: new Map(world.buildings.map((b) => [`${b.tx},${b.ty}`, b])),
+    layers: roomLayersFromWorld(world),
     worldJson: JSON.stringify(world),
     worldSavedAt: stored ? stored.savedAt : 0,
     activePhysics: physics,
@@ -419,8 +467,29 @@ function lobbyPayload() {
   };
 }
 
+// Objetivos de difusión UDP: la difusión limitada y la de cada interfaz (los
+// routers suelen descartar 255.255.255.255 en redes con subredes).
+function lanDiscoveryBroadcasts() {
+  const out = ['255.255.255.255'];
+  for (const address of lanBroadcastAddresses(os.networkInterfaces())) {
+    if (!out.includes(address)) out.push(address);
+  }
+  return out;
+}
+
+function lanBeaconBuffer(options = {}) {
+  return Buffer.from(JSON.stringify(createLanBeacon(PORT, {
+    name: 'Void2D',
+    protocol: PROTOCOL,
+    ts: Date.now(),
+    addresses: lanAddresses(os.networkInterfaces()),
+    probe: options.probe === true,
+  })));
+}
+
 // Anuncio UDP en la red local: responde a sondas y difunde el servidor cada
-// pocos segundos para que otros equipos lo encuentren sin escribir su IP.
+// pocos segundos (a la difusión limitada y a la de cada interfaz) para que
+// otros equipos lo encuentren sin escribir su IP.
 let lanSocket = null;
 function startLanDiscovery() {
   if (process.env.LAN_DISCOVERY === '0') return;
@@ -431,19 +500,16 @@ function startLanDiscovery() {
     socket.on('message', (buffer, rinfo) => {
       const probe = parseLanBeacon(buffer.toString('utf8'));
       if (!probe || probe.probe !== true) return;
-      const reply = Buffer.from(JSON.stringify(createLanBeacon(PORT, {
-        name: 'Void2D', protocol: PROTOCOL, ts: Date.now(), addresses: lanAddresses(os.networkInterfaces()),
-      })));
-      try { socket.send(reply, rinfo.port, rinfo.address); } catch (err) { /* sonda sin respuesta */ }
+      try { socket.send(lanBeaconBuffer(), rinfo.port, rinfo.address, () => {}); } catch (err) { /* sonda sin respuesta */ }
     });
     socket.bind(discoveryPort, () => {
       try { socket.setBroadcast(true); } catch (err) { /* sin broadcast */ }
       const announce = () => {
         if (socket.closed) return;
-        const payload = Buffer.from(JSON.stringify(createLanBeacon(PORT, {
-          name: 'Void2D', protocol: PROTOCOL, ts: Date.now(), addresses: lanAddresses(os.networkInterfaces()),
-        })));
-        try { socket.send(payload, discoveryPort, '255.255.255.255', () => {}); } catch (err) { /* red sin broadcast */ }
+        const payload = lanBeaconBuffer();
+        for (const target of lanDiscoveryBroadcasts()) {
+          try { socket.send(payload, discoveryPort, target, () => {}); } catch (err) { /* red sin broadcast */ }
+        }
       };
       const timer = setInterval(announce, LAN_BEACON_INTERVAL_MS);
       if (timer.unref) timer.unref();
@@ -453,6 +519,49 @@ function startLanDiscovery() {
   } catch (err) {
     lanSocket = null;
   }
+}
+
+// Envía sondas UDP a la red local y recoge las respuestas de otros servidores
+// Void2D. El navegador no puede escuchar UDP, así que esta búsqueda la hace el
+// servidor que sirve la app y entrega los servidores encontrados por HTTP.
+function scanLanServers(timeoutMs = LAN_SCAN_TIMEOUT_MS) {
+  return new Promise((resolve) => {
+    const discoveryPort = Number(process.env.LAN_PORT) || LAN_DEFAULT_PORT;
+    const targets = lanDiscoveryBroadcasts();
+    const timeout = Math.max(150, Math.min(3000, Number(timeoutMs) || LAN_SCAN_TIMEOUT_MS));
+    const probe = Buffer.from(JSON.stringify(createLanProbe(PROTOCOL, {
+      name: 'Void2D', port: discoveryPort, addresses: lanAddresses(os.networkInterfaces()),
+    })));
+    let socket;
+    try { socket = dgram.createSocket({ type: 'udp4', reuseAddr: true }); }
+    catch (err) { resolve({ servers: [], targets, discoveryPort, timeoutMs: timeout }); return; }
+    const found = new Map();
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try { socket.close(); } catch (err) { /* ya cerrado */ }
+      const servers = [...found.values()].sort((a, b) => String(a.name).localeCompare(String(b.name)) || (a.port - b.port) || String(a.address).localeCompare(String(b.address)));
+      resolve({ servers, targets, discoveryPort, timeoutMs: timeout });
+    };
+    socket.on('error', finish);
+    socket.on('message', (buffer, rinfo) => {
+      const beacon = parseLanBeacon(buffer.toString('utf8'));
+      if (!beacon || beacon.probe === true) return;
+      const server = lanServerFromBeacon(beacon, rinfo.address);
+      if (!server) return;
+      const key = `${server.port}:${server.addresses.join(',')}`;
+      if (!found.has(key)) found.set(key, { ...server, seenAt: Date.now() });
+    });
+    socket.bind(0, () => {
+      try { socket.setBroadcast(true); } catch (err) { /* sin broadcast */ }
+      for (const target of targets) {
+        try { socket.send(probe, discoveryPort, target, () => {}); } catch (err) { /* objetivo sin salida */ }
+      }
+      const timer = setTimeout(finish, timeout);
+      if (timer.unref) timer.unref();
+    });
+  });
 }
 
 function broadcastRoomList() {
@@ -753,7 +862,7 @@ function handleMessage(client, text) {
       const incoming = normalizeMapPhysics(msg.mapPhysics);
       if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: false });
       const incomingWorld = normalizeRoomWorld(msg.world);
-      if (incomingWorld.removedResources.length || incomingWorld.buildings.length) applyWorld(room, msg.world, { broadcast: false });
+      if (roomWorldHasContent(incomingWorld)) applyWorld(room, msg.world, { broadcast: false });
     }
     joinRoom(client, room, msg.name, msg.session);
     broadcastRoomList();
@@ -880,11 +989,12 @@ function handleMessage(client, text) {
       const incoming = normalizeMapPhysics(msg.mapPhysics);
       if (incoming.colliders.length || incoming.joints.length) applyPhysics(room, incoming, { broadcast: true });
     }
-    // El mundo de la sala (recursos retirados y edificaciones) también se
-    // siembra con el primer cliente que entra si aún no tiene ninguno.
-    if (!room.removedResources.size && !room.buildings.size) {
+    // El mundo de la sala (recursos retirados, edificaciones y capas pintadas)
+    // también se siembra con el primer cliente que entra si aún no tiene nada.
+    const roomHasLayers = ROOM_WORLD_LAYERS.some((layer) => (room.layers?.[layer]?.size || 0) > 0);
+    if (!room.removedResources.size && !room.buildings.size && !roomHasLayers) {
       const incomingWorld = normalizeRoomWorld(msg.world);
-      if (incomingWorld.removedResources.length || incomingWorld.buildings.length) applyWorld(room, msg.world, { broadcast: true });
+      if (roomWorldHasContent(incomingWorld)) applyWorld(room, msg.world, { broadcast: true });
     }
     joinRoom(client, room, msg.name, msg.session);
     broadcastRoomList();
@@ -1142,6 +1252,7 @@ function sendApi(res, status, obj, extraHeaders = null) {
 const RATE_LIMITS = {
   ai: { windowMs: 60_000, max: 20, globalMax: 120 },
   loadtest: { windowMs: 60_000, max: 4, globalMax: 12 },
+  planner: { windowMs: 60_000, max: 60, globalMax: 240 },
 };
 
 function rateLimitClientKey(req) {
@@ -1246,16 +1357,23 @@ function cleanMessages(list) {
   return out;
 }
 
-// El puente /api/ai solo atiende al mismo origen que sirve la app (o a
-// clientes sin Origin, como scripts): una web ajena no puede gastar la clave.
+// El puente /api/ai y el planificador solo atienden al mismo origen que sirve
+// la app (o a clientes sin Origin, como scripts o una IA desde el chat): una
+// web ajena no puede gastar la clave ni mandar órdenes. Detrás de un proxy el
+// Host puede no coincidir con el Origin, así que también se acepta la cabecera
+// que el navegador marca como same-origin (no falseable desde JavaScript).
 function apiOriginAllowed(req) {
   const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
   if (site === 'cross-site') return false;
+  if (site === 'same-origin') return true;
   const origin = req.headers.origin;
   if (!origin) return true;
   try {
-    const host = String(req.headers.host || '').toLowerCase();
-    return !!host && new URL(origin).host.toLowerCase() === host;
+    const originHost = new URL(origin).host.toLowerCase();
+    const candidates = [req.headers.host, req.headers['x-forwarded-host']]
+      .filter(Boolean)
+      .map((value) => String(value).split(',')[0].trim().toLowerCase());
+    return candidates.some((host) => host === originHost);
   } catch (err) {
     return false;
   }
@@ -1347,6 +1465,104 @@ async function handleAiApi(req, res, pathname, url) {
   } finally {
     clearTimeout(timeout);
   }
+}
+
+// Planificador externo: una IA de chat (Buffy, FreeMilk, FreeBuff u otra)
+// puede enviar órdenes en español o comandos 2D al motor de la app abierta.
+// El servidor guarda la cola y los resultados; la app consulta las órdenes y
+// las ejecuta en el puente de IA, y devuelve el resultado a esta cola.
+const plannerOrders = [];
+const plannerResults = [];
+let plannerNextId = 1;
+const plannerResultSummary = (raw) => {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const id = Math.trunc(Number(src.id) || 0);
+  const reply = String(src.reply ?? '').slice(0, 800);
+  const results = [];
+  for (const item of Array.isArray(src.results) ? src.results.slice(0, 24) : []) {
+    if (!item || typeof item !== 'object') continue;
+    results.push({
+      command: String(item.command ?? '').slice(0, 60),
+      ok: item.ok !== false,
+      message: String(item.message ?? '').slice(0, 400),
+    });
+  }
+  return { id, ts: Date.now(), ok: src.ok !== false, reply, results };
+};
+
+function plannerEnqueue(raw) {
+  const order = normalizePlannerOrder(raw);
+  if (!order.text && !order.commands.length) return null;
+  const entry = { id: plannerNextId++, ts: Date.now(), ...order };
+  plannerOrders.push(entry);
+  while (plannerOrders.length > PLANNER_LIMITS.queueMax) plannerOrders.shift();
+  return entry;
+}
+
+function plannerStatusPayload() {
+  return {
+    ok: true,
+    pending: plannerOrders.length,
+    nextId: plannerNextId,
+    limits: PLANNER_LIMITS,
+    orders: plannerOrders.slice(-20),
+    results: plannerResults.slice(-20),
+  };
+}
+
+async function handlePlannerApi(req, res, pathname, url) {
+  if (!apiOriginAllowed(req)) {
+    sendApi(res, 403, { ok: false, error: 'Origen no permitido para el planificador.' });
+    return;
+  }
+  if (pathname === '/api/planner/poll') {
+    if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/poll.' }); return; }
+    const afterRaw = url.searchParams.get('after') ?? url.searchParams.get('since') ?? '0';
+    const after = Math.trunc(Number(afterRaw) || 0);
+    const limitRaw = Math.trunc(Number(url.searchParams.get('limit')) || PLANNER_LIMITS.queueMax);
+    const limit = Math.max(1, Math.min(PLANNER_LIMITS.queueMax, Number.isFinite(limitRaw) ? limitRaw : PLANNER_LIMITS.queueMax));
+    const orders = plannerOrders.filter((order) => order.id > after).slice(0, limit);
+    sendApi(res, 200, { ok: true, orders, nextId: plannerNextId });
+    return;
+  }
+  if (pathname === '/api/planner/result') {
+    if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa POST en /api/planner/result.' }); return; }
+    let body;
+    try { body = await readJsonBody(req, 65536); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+    const result = plannerResultSummary(body);
+    if (!(result.id > 0)) { sendApi(res, 400, { ok: false, error: 'Falta el id de la orden.' }); return; }
+    plannerResults.push(result);
+    while (plannerResults.length > PLANNER_LIMITS.resultMax) plannerResults.shift();
+    sendApi(res, 200, { ok: true, result });
+    return;
+  }
+  if (pathname === '/api/planner/send' && req.method === 'GET') {
+    const limit = checkRateLimit('planner', req);
+    if (!limit.ok) { rateLimited(res, limit, 'Demasiadas órdenes al planificador. Espera un momento.'); return; }
+    let commands;
+    const rawCommands = url.searchParams.get('commands');
+    if (rawCommands) {
+      try { commands = JSON.parse(rawCommands); } catch (err) { commands = null; }
+      if (commands === null) { sendApi(res, 400, { ok: false, error: 'commands debe ser JSON válido.' }); return; }
+    }
+    const entry = plannerEnqueue({ text: url.searchParams.get('text') || url.searchParams.get('order') || '', role: url.searchParams.get('role') || '', commands });
+    if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta text (orden) o commands (lista de comandos).' }); return; }
+    sendApi(res, 200, { ok: true, id: entry.id, order: entry });
+    return;
+  }
+  if (pathname === '/api/planner') {
+    if (req.method === 'GET') { sendApi(res, 200, plannerStatusPayload()); return; }
+    if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa GET, POST o /api/planner/send en /api/planner.' }); return; }
+    const limit = checkRateLimit('planner', req);
+    if (!limit.ok) { rateLimited(res, limit, 'Demasiadas órdenes al planificador. Espera un momento.'); return; }
+    let body;
+    try { body = await readJsonBody(req); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
+    const entry = plannerEnqueue(body);
+    if (!entry) { sendApi(res, 400, { ok: false, error: 'Falta un texto de orden o una lista de comandos.' }); return; }
+    sendApi(res, 200, { ok: true, id: entry.id, order: entry });
+    return;
+  }
+  sendApi(res, 404, { ok: false, error: 'Ruta del planificador desconocida.' });
 }
 
 // Prueba de carga: simula salas a 60 Hz en un hilo de trabajo aparte para no
@@ -1527,6 +1743,28 @@ const server = http.createServer((req, res) => {
   if (pathname === '/api/ai') {
     handleAiApi(req, res, pathname, parsedUrl).catch((err) => {
       try { sendApi(res, 500, { ok: false, error: err?.message || 'Error interno del puente IA.' }); } catch (e) { /* ignorar */ }
+    });
+    return;
+  }
+  if (pathname === '/api/planner' || pathname.startsWith('/api/planner/')) {
+    handlePlannerApi(req, res, pathname, parsedUrl).catch((err) => {
+      try { sendApi(res, 500, { ok: false, error: err?.message || 'Error interno del planificador.' }); } catch (e) { /* ignorar */ }
+    });
+    return;
+  }
+  if (pathname === '/api/lan/scan') {
+    if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/lan/scan.' }); return; }
+    scanLanServers(Number(parsedUrl.searchParams.get('timeout')) || LAN_SCAN_TIMEOUT_MS).then((result) => {
+      sendApi(res, 200, {
+        ok: true,
+        servers: result.servers,
+        targets: result.targets,
+        discoveryPort: result.discoveryPort,
+        timeoutMs: result.timeoutMs,
+        own: lobbyPayload().lan,
+      });
+    }).catch((err) => {
+      sendApi(res, 500, { ok: false, error: err?.message || 'No se pudo buscar en la LAN.', servers: [] });
     });
     return;
   }

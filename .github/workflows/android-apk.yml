@@ -45,6 +45,28 @@ jobs:
           if [ -z "$SDKMGR" ]; then echo "No se encontró sdkmanager en $ANDROID_HOME" >&2; exit 1; fi
           yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
           "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+      - name: Preparar keystore de depuración estable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$RELEASE_KEYSTORE" ]; then
+            echo "Se usarán los secretos ANDROID_KEYSTORE_* para firmar como publicación."
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/keystore"
+          KS="$RUNNER_TEMP/keystore/void2d-debug.keystore"
+          if gh release view android-latest >/dev/null 2>&1; then
+            gh release download android-latest --pattern void2d-debug.keystore --dir "$RUNNER_TEMP/keystore" --clobber >/dev/null 2>&1 || true
+          fi
+          if [ ! -f "$KS" ]; then
+            keytool -genkeypair -keystore "$KS" -storepass android -alias androiddebugkey \
+              -keypass android -dname "CN=Void2D Debug,O=Void2D,C=US" -keyalg RSA -keysize 2048 -validity 10000 \
+              >/dev/null 2>&1
+            touch "$RUNNER_TEMP/keystore/.new"
+          fi
+          echo "ANDROID_KEYSTORE_FILE=$KS" >> "$GITHUB_ENV"
       - name: Construir APK
         env:
           VERSION_CODE: ${{ github.run_number }}
@@ -77,6 +99,9 @@ jobs:
             gh release create android-latest --title "Void2D · APK Android" --notes "$BODY" --prerelease
           fi
           gh release upload android-latest android/build/dist/probon-android.apk android/build/dist/probon-android.json --clobber
+          if [ -n "${ANDROID_KEYSTORE_FILE:-}" ] && [ -f "$ANDROID_KEYSTORE_FILE" ] && [ -f "$RUNNER_TEMP/keystore/.new" ]; then
+            gh release upload android-latest "$ANDROID_KEYSTORE_FILE" --clobber
+          fi
           # Copia la APK y su informe a downloads/ para que la app las sirva desde su propio origen.
           # FreeMilk solo publica extensiones web: la APK se guarda en base64 dentro de un JSON
           # y el servidor la entrega en /downloads/probon-android.apk como archivo .apk.

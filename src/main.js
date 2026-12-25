@@ -27,7 +27,13 @@ import {
   loadLearnGuideState, saveLearnGuideState,
 } from './game/learn-games.js';
 import { ErrorLocator } from './core/diagnostics.js';
-import { Optimizer } from './core/optimizer.js';
+import { Optimizer, detectMobileProfile, MOBILE_PROFILES } from './core/optimizer.js';
+import {
+  FPS_MEASURE_SECONDS, measureFpsSamples, formatFpsReport, normalizeFpsReport, deviceInfoFromNavigator,
+} from './core/fps-measure.js';
+import {
+  createPlannerBridge, executePlannerOrder, normalizePlannerOrder, PLANNER_LIMITS,
+} from './studio/planner-bridge.js';
 import {
   SessionStatsStore, emptySessionStats, sessionStatsFromGame, hasStatsValues,
 } from './core/session-stats.js';
@@ -113,6 +119,10 @@ let settings = {
 
 const SETTINGS_KEY = 'probon.settings.v1';
 const CUSTOM_MOD_KEY = 'probon.mod.custom';
+const FPS_REPORT_KEY = 'probon.fps.device.report.v1';
+let plannerBridge = null;
+let mobileProfileApplied = '';
+let lastFpsReport = null;
 
 function frameWait() {
   return new Promise((resolve) => requestAnimationFrame(() => resolve()));
@@ -1537,6 +1547,92 @@ function openSettings() {
   buildSettings();
 }
 
+function deviceInfoSafe() {
+  try { return deviceInfoFromNavigator(navigator, window); }
+  catch (err) { return { platform: '', userAgent: '', touch: false, mobile: false, cores: 0, memoryGB: 0, dpr: 1, screen: '' }; }
+}
+
+function loadLastFpsReport() {
+  try {
+    const storage = getAppStorage();
+    const raw = storage ? storage.getItem(FPS_REPORT_KEY) : null;
+    return raw ? normalizeFpsReport(JSON.parse(raw)) : null;
+  } catch (err) { return null; }
+}
+
+function saveLastFpsReport(report) {
+  try {
+    const storage = getAppStorage();
+    if (storage && report) storage.setItem(FPS_REPORT_KEY, JSON.stringify(report));
+  } catch (err) { /* sin almacenamiento: el informe queda en memoria */ }
+}
+
+function renderFpsReport() {
+  const box = $('setFpsReport');
+  if (!box) return;
+  if (!lastFpsReport) {
+    box.textContent = 'Sin medición todavía: pulsa «Medir FPS» para obtener la medida real de este dispositivo con su perfil móvil.';
+    return;
+  }
+  box.textContent = formatFpsReport(lastFpsReport);
+}
+
+// Mide los FPS reales del motor con el perfil móvil aplicado y guarda el
+// informe del dispositivo (también accesible desde la consola y window.__void2d).
+async function measureFpsNow(seconds = FPS_MEASURE_SECONDS) {
+  if (!engine) return null;
+  const span = Math.max(0.5, Math.min(30, Number(seconds) || FPS_MEASURE_SECONDS));
+  const status = $('setFpsStatus');
+  if (status) status.textContent = `Midiendo FPS durante ${span} s…`;
+  const device = deviceInfoSafe();
+  const profileName = detectMobileProfile(device);
+  const report = await measureFpsSamples(engine, {
+    seconds: span,
+    device,
+    profile: profileName,
+    profileLabel: MOBILE_PROFILES[profileName]?.label || profileName,
+  });
+  lastFpsReport = report;
+  saveLastFpsReport(report);
+  renderFpsReport();
+  if (status) status.textContent = report && report.fps !== null
+    ? `Medido: ${report.fps} FPS medios (${report.samples} muestras en ${report.seconds} s).`
+    : 'Sin muestras de FPS: el motor aún no está dibujando.';
+  return report;
+}
+
+// Ejecuta una orden llegada del planificador externo (Buffy u otra IA): usa el
+// puente de IA para comandos 2D o el copiloto local para órdenes en español.
+async function handlePlannerOrder(order) {
+  if (!studio) return { ok: false, reply: 'El Studio aún no está listo.', results: [] };
+  const normalized = normalizePlannerOrder(order);
+  if (!normalized.text && !normalized.commands.length) return { ok: false, reply: 'Orden vacía.', results: [] };
+  const outcome = executePlannerOrder(normalized, { aiBridge: studio.aiBridge, copilot: studio.ai });
+  const reply = String(outcome?.reply || '');
+  if (reply) toast(`Planificador: ${reply.slice(0, 140)}`);
+  try {
+    studio.log?.(`Planificador externo: ${normalized.text || JSON.stringify(normalized.commands)} → ${outcome.ok ? 'ok' : 'error'}`, outcome.ok ? 'ok' : 'err');
+  } catch (err) { /* la consola no debe romper la orden */ }
+  return outcome;
+}
+
+// Encola una orden en /api/planner (para enviarla desde la propia app).
+async function submitPlannerOrder(order) {
+  const body = normalizePlannerOrder(order);
+  if (!body.text && !body.commands.length) return { ok: false, error: 'Falta texto o comandos.' };
+  try {
+    const res = await fetch('/api/planner', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => null);
+    return data && typeof data === 'object' ? data : { ok: res.ok };
+  } catch (err) {
+    return { ok: false, error: String(err?.message || err) };
+  }
+}
+
 function buildSettings() {
   const body = $('settingsBody');
   if (!body) return;
@@ -1566,14 +1662,21 @@ function buildSettings() {
       <div class="field-row"><label>Rastro de jugadores remotos</label><input type="checkbox" id="setTrails" ${settings.trails ? 'checked' : ''}></div>
       <p class="muted">Dibuja detrás de cada jugador remoto un rastro de puntos con sus últimas posiciones, también en el minimapa.</p>
     </section>
-    <section class="editor-section">
+    <section class="editor-section" id="settingsPerformance">
       <h3>Rendimiento</h3>
       <div class="field-row"><label>Calidad</label><select id="setQuality">
         <option value="high"${settings.quality === 'high' ? ' selected' : ''}>Alta · HDR + bloom + luces</option>
         <option value="medium"${settings.quality === 'medium' ? ' selected' : ''}>Media · HDR sin bloom</option>
         <option value="low"${settings.quality === 'low' ? ' selected' : ''}>Baja · sin post-procesado</option>
       </select></div>
-      <p class="muted">El editor y el perfilador muestran el coste real por sistema.</p>
+      <div class="field-row"><label>Perfil móvil</label><span class="muted" id="setMobileProfile">…</span></div>
+      <p class="muted">El perfil se elige por memoria y núcleos del dispositivo y ajusta calidad, luces, chunks y partículas. El editor y el perfilador muestran el coste real por sistema.</p>
+      <div class="tool-row">
+        <button type="button" class="btn accent small" id="setMeasureFps" data-focusable>Medir FPS (${FPS_MEASURE_SECONDS} s)</button>
+        <button type="button" class="btn ghost small" id="setApplyProfile" data-focusable>Aplicar perfil recomendado</button>
+        <span class="muted" id="setFpsStatus">Sin medir.</span>
+      </div>
+      <div id="setFpsReport" class="log-list" style="max-height:140px;white-space:pre-wrap"></div>
     </section>
     <section class="editor-section">
       <h3>Controles</h3>
@@ -1592,6 +1695,32 @@ function buildSettings() {
   bindChange('setColorblind', 'change', (e) => { settings.colorblind = e.target.value; applySettings(); saveSettings(); });
   bindChange('setTrails', 'change', (e) => { settings.trails = e.target.checked; saveSettings(); updatePlayerTrails(true); });
   bindChange('setQuality', 'change', (e) => { settings.quality = e.target.value; engine.renderer.setQuality(settings.quality); saveSettings(); });
+  const deviceForProfile = deviceInfoSafe();
+  const recommendedProfile = detectMobileProfile(deviceForProfile);
+  const prof = MOBILE_PROFILES[recommendedProfile] || MOBILE_PROFILES.high;
+  const profileEl = $('setMobileProfile');
+  if (profileEl) {
+    const applied = mobileProfileApplied && MOBILE_PROFILES[mobileProfileApplied] ? ` · aplicado: ${MOBILE_PROFILES[mobileProfileApplied].label}` : '';
+    profileEl.textContent = `${prof.label} · calidad ${prof.quality} · luces ${prof.lightBudget} · chunks radio ${prof.chunkRadius}${applied}`;
+  }
+  $('setApplyProfile')?.addEventListener('click', () => {
+    if (!engine || !game) return;
+    const res = optimizer.applyMobileProfile(engine, game, deviceInfoSafe());
+    mobileProfileApplied = res?.profile || recommendedProfile;
+    if ($('setFpsStatus')) $('setFpsStatus').textContent = 'Perfil aplicado; pulsa «Medir FPS» para comprobar el rendimiento real.';
+    toast(res ? `Perfil aplicado: ${res.action}.` : 'No se pudo aplicar el perfil.');
+    buildSettings();
+  });
+  const measureFpsBtn = $('setMeasureFps');
+  measureFpsBtn?.addEventListener('click', async () => {
+    if (measureFpsBtn.disabled) return;
+    measureFpsBtn.disabled = true;
+    try { await measureFpsNow(FPS_MEASURE_SECONDS); }
+    catch (err) { if ($('setFpsStatus')) $('setFpsStatus').textContent = `No se pudo medir: ${err?.message || err}`; }
+    measureFpsBtn.disabled = false;
+  });
+  if (!lastFpsReport) lastFpsReport = loadLastFpsReport();
+  renderFpsReport();
   renderBindings();
   if (appInstallPanel) { appInstallPanel.dispose(); appInstallPanel = null; }
   appInstallPanel = mountAppInstallControls($('settingsApp'), {
@@ -1707,51 +1836,104 @@ function renderRoomList() {
   }
 }
 
-// Consulta el lobby público del servidor y las direcciones de la LAN.
+// Consulta el lobby público del servidor y busca otros servidores Void2D en
+// la LAN: el servidor que sirve la app envía sondas UDP y devuelve los
+// encontrados con sus direcciones y URLs WebSocket para conectar en un clic.
 async function scanLanLobby() {
   const status = $('netLanStatus');
   const box = $('netLobbyRooms');
-  if (status) status.textContent = 'Buscando…';
+  if (status) status.textContent = 'Buscando en la LAN…';
+  if (box) box.textContent = 'Buscando servidores y salas…';
+  let servers = [];
+  let data = null;
+  let scanError = '';
+  try {
+    const scanRes = await fetch('/api/lan/scan?timeout=900', { cache: 'no-store' });
+    if (scanRes.ok) {
+      const scan = await scanRes.json();
+      if (Array.isArray(scan?.servers)) servers = scan.servers;
+    }
+  } catch (err) { scanError = err?.message || String(err); }
   try {
     const res = await fetch('/api/lobby', { cache: 'no-store' });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const rooms = Array.isArray(data.rooms) ? data.rooms : [];
-    const urls = Array.isArray(data.lan?.urls) ? data.lan.urls : [];
-    if (status) status.textContent = `Servidor ${data.name || 'Void2D'} · ${rooms.length} sala(s)${urls.length ? ` · LAN: ${urls.join(' · ')}` : ''}`;
-    if (!box) return;
-    box.innerHTML = '';
-    if (!rooms.length) {
-      box.textContent = 'No hay salas abiertas en este servidor.';
-      return;
+    if (res.ok) data = await res.json();
+  } catch (err) { if (!data) scanError = err?.message || String(err); }
+  const rooms = Array.isArray(data?.rooms) ? data.rooms : [];
+  const urls = Array.isArray(data?.lan?.urls) ? data.lan.urls : [];
+  if (status) {
+    status.textContent = data
+      ? `Servidor ${data.name || 'Void2D'} · ${rooms.length} sala(s) · ${servers.length} servidor(es) en LAN${urls.length ? ` · local: ${urls.join(' · ')}` : ''}`
+      : `Sin servidor local${scanError ? `: ${scanError}` : ''} · ${servers.length} servidor(es) en LAN`;
+  }
+  if (!box) return;
+  box.innerHTML = '';
+  const addRow = (nameText, metaText, onClick, extraClass = '') => {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = `net-room-row${extraClass ? ` ${extraClass}` : ''}`;
+    row.dataset.focusable = '';
+    const name = document.createElement('span');
+    name.className = 'net-room-name';
+    name.textContent = nameText;
+    const meta = document.createElement('span');
+    meta.className = 'net-room-meta';
+    meta.textContent = metaText;
+    row.append(name, meta);
+    row.addEventListener('click', () => { onClick?.(); audio.ui('click'); });
+    box.appendChild(row);
+    return row;
+  };
+  const connectTo = (wsUrl, label) => {
+    if (!wsUrl) return;
+    const urlInput = $('netUrl');
+    if (urlInput) urlInput.value = wsUrl;
+    if (!net) ensureNet();
+    if (!net) return;
+    const nameInput = $('netName');
+    net.name = nameInput?.value.trim() || net.name || 'Explorador';
+    net.connect(wsUrl);
+    toast(`Conectando a ${label || wsUrl}…`);
+  };
+  if (servers.length) {
+    const title = document.createElement('div');
+    title.className = 'muted';
+    title.textContent = `Servidores Void2D en la LAN (${servers.length}) · pulsa para conectar`;
+    box.appendChild(title);
+    for (const server of servers) {
+      const wsList = Array.isArray(server.wsUrls) ? server.wsUrls : [];
+      const first = wsList[0] || (Array.isArray(server.urls) ? server.urls[0] : '');
+      const metaParts = [];
+      if (Array.isArray(server.urls) && server.urls.length) metaParts.push(server.urls.join(' · '));
+      if (server.protocol) metaParts.push(`protocolo ${server.protocol}`);
+      addRow(server.name || 'Void2D', metaParts.join(' · ') || 'servidor LAN', () => connectTo(first, server.name), 'lan-server');
     }
-    for (const room of rooms) {
-      const row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'net-room-row';
-      row.dataset.focusable = '';
-      const name = document.createElement('span');
-      name.className = 'net-room-name';
-      name.textContent = room.name;
-      const meta = document.createElement('span');
-      meta.className = 'net-room-meta';
-      const names = Array.isArray(room.playerNames) && room.playerNames.length ? ` · ${room.playerNames.join(', ')}` : '';
-      meta.textContent = `${room.players}/${room.maxPlayers}${room.locked ? ' · con contraseña' : ''}${room.owner ? ` · creador ${room.owner}` : ''}${names}`;
-      row.append(name, meta);
-      row.addEventListener('click', () => {
-        if (net && Array.isArray(net.rooms) && net.rooms.some((r) => r.id === room.id)) {
-          netSelectedRoom = room.id;
-          renderRoomList();
-        }
-        const nameInput = $('netRoomName');
-        if (nameInput && !nameInput.value) nameInput.value = room.name;
-        audio.ui('click');
-      });
-      box.appendChild(row);
-    }
-  } catch (err) {
-    if (status) status.textContent = `No se pudo consultar la LAN: ${err?.message || err}`;
-    if (box) box.textContent = 'Sin respuesta del lobby.';
+  } else {
+    const none = document.createElement('div');
+    none.className = 'muted';
+    none.textContent = 'No se encontraron otros servidores Void2D en la LAN (se enviaron sondas UDP a la difusión local).';
+    box.appendChild(none);
+  }
+  const roomsTitle = document.createElement('div');
+  roomsTitle.className = 'muted';
+  roomsTitle.textContent = data ? `Salas abiertas en este servidor (${rooms.length})` : 'Salas del servidor local: sin respuesta';
+  box.appendChild(roomsTitle);
+  if (!rooms.length) {
+    const empty = document.createElement('div');
+    empty.textContent = data ? 'No hay salas abiertas en este servidor.' : 'No se pudo consultar /api/lobby.';
+    box.appendChild(empty);
+    return;
+  }
+  for (const room of rooms) {
+    const names = Array.isArray(room.playerNames) && room.playerNames.length ? ` · ${room.playerNames.join(', ')}` : '';
+    const meta = `${room.players}/${room.maxPlayers}${room.locked ? ' · con contraseña' : ''}${room.owner ? ` · creador ${room.owner}` : ''}${names}`;
+    addRow(room.name, meta, () => {
+      if (net && Array.isArray(net.rooms) && net.rooms.some((r) => r.id === room.id)) {
+        netSelectedRoom = room.id;
+        renderRoomList();
+      }
+      const nameInput = $('netRoomName');
+      if (nameInput && !nameInput.value) nameInput.value = room.name;
+    });
   }
 }
 
@@ -2726,6 +2908,13 @@ async function boot() {
   }
   engine.input.setBindings(settings.bindings);
   engine.renderer.setQuality(settings.quality);
+  // Perfil móvil automático al arrancar: elige calidad, luces, chunks y
+  // partículas según la memoria y los núcleos del dispositivo.
+  const bootDevice = deviceInfoSafe();
+  if (bootDevice.mobile) {
+    const profileRes = optimizer.applyMobileProfile(engine, game, bootDevice);
+    mobileProfileApplied = profileRes?.profile || detectMobileProfile(bootDevice);
+  }
   if (mods) engine.addSystem('mods', (e, dt) => { mods.emit('tick', { dt, engine: e, game }); });
 
   editor = new Editor({
@@ -2847,6 +3036,37 @@ async function boot() {
     onOpenExport: () => { learnGuide?.close(); openGuideExport(); },
     onCheck: () => { refreshLearnGuide(); },
   });
+  // Planificador externo: la app consulta /api/planner y ejecuta las órdenes
+  // que envían Buffy u otras IA de chat; el resultado vuelve al servidor.
+  plannerBridge = createPlannerBridge({
+    onOrder: async (order) => handlePlannerOrder(order),
+    onResult: (result) => {
+      try {
+        studio?.log?.(`Planificador externo → ${result.ok ? 'ok' : 'error'}${result.reply ? `: ${result.reply.slice(0, 120)}` : ''}`, result.ok ? 'ok' : 'err');
+      } catch (err) { /* ignorar */ }
+    },
+  });
+  plannerBridge.start();
+  // Acceso directo para la consola, Buffy en el navegador y las pruebas de
+  // rendimiento (medir FPS reales y lanzar órdenes 2D sin tocar la interfaz).
+  window.__void2d = {
+    get engine() { return engine; },
+    get game() { return game; },
+    get studio() { return studio; },
+    get editor() { return editor; },
+    get net() { return net; },
+    get ready() { return gameReady; },
+    get plannerBridge() { return plannerBridge; },
+    get lastFpsReport() { return lastFpsReport; },
+    measureFps: (seconds = FPS_MEASURE_SECONDS) => measureFpsNow(seconds),
+    planner: {
+      limits: PLANNER_LIMITS,
+      handle: (order) => handlePlannerOrder(order),
+      submit: (order) => submitPlannerOrder(order),
+      status: () => fetch('/api/planner').then((res) => res.json()).catch(() => null),
+    },
+    profile: () => ({ recommended: detectMobileProfile(deviceInfoSafe()), applied: mobileProfileApplied }),
+  };
   engine.addFrameListener((e, dt) => {
     editor.frame(dt);
     studio.frame(dt);

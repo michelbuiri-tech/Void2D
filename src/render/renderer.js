@@ -929,6 +929,62 @@ export class Renderer {
     if (world.layers) this.drawLayerTiles(world, 'decor', time);
   }
 
+  // Dibuja solo las casillas del terreno base pintadas en el editor: los
+  // proyectos 2D vacíos conservan su fondo plano y muestran lo que se pinta.
+  drawPaintedTiles(world, time = 0) {
+    if (!world || typeof world.getOverrideTile !== 'function' || typeof world.getTile !== 'function') return;
+    const cam = this.camera;
+    const pxPerTile = TILE_PX * cam.zoom;
+    const halfW = this.cssWidth / 2 / pxPerTile + 2;
+    const halfH = this.cssHeight / 2 / pxPerTile + 2;
+    const minTx = Math.floor(cam.x - halfW);
+    const maxTx = Math.ceil(cam.x + halfW);
+    const minTy = Math.floor(cam.y - halfH);
+    const maxTy = Math.ceil(cam.y + halfH);
+    const zoom = cam.zoom;
+    const gx0 = minTx - 1, gy0 = minTy - 1;
+    const cols = (maxTx - minTx) + 3;
+    const rows = (maxTy - minTy) + 3;
+    const need = cols * rows;
+    if (!this.tileGrid || this.tileGrid.length < need) this.tileGrid = new Int16Array(Math.max(need, 1024));
+    const grid = this.tileGrid;
+    for (let gy = 0; gy < rows; gy++) {
+      const ty = gy0 + gy;
+      for (let gx = 0; gx < cols; gx++) {
+        const tx = gx0 + gx;
+        const tile = world.getTile(tx, ty);
+        const override = world.getOverrideTile(tx, ty);
+        grid[gy * cols + gx] = override >= 0 ? override : (tile < 0 ? 0 : tile);
+      }
+    }
+    const rules = world.autotileRules;
+    const wang = world.wangRules;
+    let wangReady = false;
+    if (wang && wang.enabled && this.atlas && typeof this.atlas.ensureWangFrames === 'function') {
+      const ensured = this.atlas.ensureWangFrames(wang.baseTile, wang.edgeTile);
+      wangReady = !!(ensured && ensured.ok);
+      if (ensured && ensured.added) this.refreshAtlas();
+    }
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      const gy = ty - gy0;
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        const tile = world.getOverrideTile(tx, ty);
+        if (tile < 0) continue;
+        const gx = tx - gx0;
+        let frameName = null;
+        if (wangReady) {
+          const wf = wangFrameForGrid(wang, tile, grid, cols, gx, gy);
+          if (wf && this.atlas.frames[wf]) frameName = wf;
+        }
+        if (!frameName && rules) frameName = autotileFrameForGrid(rules, tile, grid, cols, gx, gy);
+        if (!frameName || !this.atlas.frames[frameName]) frameName = this.atlas.frameForTile(tile, tx, ty, time);
+        const frame = this.atlas.frame(frameName);
+        this._quad(frame, tx, ty, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 0, frame.h * zoom, 0);
+        this.visibleTileCount++;
+      }
+    }
+  }
+
   // Dibuja una capa de tiles pintada por casilla (decorado o techo).
   drawLayerTiles(world, layer = 'decor', time = 0) {
     if (!world || typeof world.getLayerTile !== 'function') return;
