@@ -60,21 +60,10 @@ export class ProjectChooser {
           </div>
         </header>
         <form class="chooser-new" id="chooserNewForm" autocomplete="off">
-          <label for="chooserNewName">Nuevo proyecto</label>
-          <div class="chooser-modes" role="group" aria-label="Tipo de proyecto nuevo">
-            <button type="button" class="chooser-mode" data-chooser-mode="blank" data-focusable aria-pressed="true"><strong>2D vacío</strong><small>Escena, fondo y cámara</small></button>
-            <button type="button" class="chooser-mode" data-chooser-mode="colony" data-focusable aria-pressed="false"><strong>Colonia de ejemplo</strong><small>Mundo, HUD y misiones</small></button>
-          </div>
+          <label for="chooserNewName">Nuevo proyecto 2D</label>
           <div class="chooser-new-row">
             <input id="chooserNewName" type="text" maxlength="40" placeholder="Nombre del proyecto" spellcheck="false" autocapitalize="sentences" enterkeyhint="done">
             <button type="submit" class="btn accent chooser-create" id="chooserCreate" data-focusable><span class="ico" aria-hidden="true">${icon('plus')}</span><span>Crear</span></button>
-          </div>
-          <div class="chooser-learn" role="group" aria-label="Juegos completos para aprender">
-            <span class="chooser-learn-label">Aprende con juegos editables</span>
-            <div class="chooser-learn-cards">
-              <button type="button" class="chooser-learn-card" data-chooser-learn="platformer" data-focusable>${icon('layers')}<strong>Saltos de Ámbar</strong><small>Juego de plataformas</small></button>
-              <button type="button" class="chooser-learn-card" data-chooser-learn="puzzle" data-focusable>${icon('cube')}<strong>Cristales de Lunaria</strong><small>Juego de puzles</small></button>
-            </div>
           </div>
         </form>
         <div class="chooser-list-wrap">
@@ -83,7 +72,6 @@ export class ProjectChooser {
           <p class="chooser-empty hidden" id="chooserEmpty">${icon('folder')}<strong>Aún no hay proyectos</strong><span>Crea uno o importa un archivo para empezar.</span></p>
         </div>
         <footer class="chooser-foot">
-          <button type="button" class="hub-mini" id="chooserGuide" data-focusable aria-label="Guía interactiva para aprender editando"><span aria-hidden="true">${icon('book')}</span><b>Guía interactiva</b></button>
           <button type="button" class="hub-mini" id="chooserImport" data-focusable aria-label="Importar archivo .probon"><span aria-hidden="true">${icon('download')}</span><b>Importar proyecto</b></button>
           <button type="button" class="hub-mini" id="chooserExportBackup" data-focusable aria-label="Exportar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('save')}</span><b>Exportar copia</b></button>
           <button type="button" class="hub-mini" id="chooserImportBackup" data-focusable aria-label="Importar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('upload')}</span><b>Importar copia</b></button>
@@ -117,18 +105,7 @@ export class ProjectChooser {
       e.preventDefault();
       this._create();
     });
-    this._setMode(this.mode);
-    for (const b of root.querySelectorAll('[data-chooser-mode]')) {
-      b.addEventListener('click', () => this._setMode(b.dataset.chooserMode));
-    }
-    for (const card of root.querySelectorAll('[data-chooser-learn]')) {
-      card.addEventListener('click', () => {
-        const id = card.dataset.chooserLearn;
-        const typed = String(this.nameInput?.value || '').trim().slice(0, 40);
-        if (typeof this.onNewGame === 'function') this.onNewGame(id, typed);
-        else this.onNew(typed || card.querySelector('strong')?.textContent || id, 'blank');
-      });
-    }
+    this._setMode(PROJECT_MODE_BLANK);
     root.querySelector('#chooserGuide')?.addEventListener('click', () => {
       if (typeof this.onGuide === 'function') this.onGuide();
     });
@@ -207,7 +184,8 @@ export class ProjectChooser {
   _create() {
     if (!this.nameInput) return;
     const typed = String(this.nameInput.value || '').trim().slice(0, 40);
-    this.onNew(typed || this.defaultName(), this.mode);
+    // Todos los proyectos nuevos son 2D vacíos para crear tu propio juego.
+    this.onNew(typed || this.defaultName(), PROJECT_MODE_BLANK);
   }
 
   _rowHtml(p) {

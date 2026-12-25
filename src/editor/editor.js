@@ -29,6 +29,7 @@ import { SDFFont, SDFFontError, DEFAULT_SDF_CHARSET, DEFAULT_SDF_FAMILY } from '
 import { icon } from '../ui/icons.js';
 import { localPointer, localDelta } from '../ui/orientation.js';
 import { captureViewportPng, parseCaptureCommand, captureFileName, dataUrlSize, formatFileSize } from '../ui/viewport-capture.js';
+import { createDefaultDialogue, createDialogueNode, cleanDialogueId } from '../core/dialogues.js';
 import { runNetSimCommand } from '../net/client.js';
 import { loadTestResultLine, parseLoadTestCommand } from '../net/load-test.js';
 import { runLoadTest as runLoadTestHttp } from '../net/load-test-client.js';
@@ -465,6 +466,7 @@ export class Editor {
       return;
     }
     this.openState = true;
+    if (this.engine) this.engine.skipRender = false;
     this.originalPaused = this.engine.paused;
     this.originalBlock = this.engine.input.blockGameInput;
     this.engine.setPaused(true);
@@ -3500,6 +3502,28 @@ export class Editor {
       case 'player':
         this._consolePlayer(words, ok, err);
         break;
+      case 'scene':
+        this._consoleScene(words, ok, err);
+        break;
+      case 'object':
+      case 'obj':
+      case 'objeto':
+        this._consoleObject(words, ok, err);
+        break;
+      case 'dialogue':
+      case 'dialogo':
+        this._consoleDialogue(words, ok, err);
+        break;
+      case 'layer':
+      case 'layers':
+      case 'capa':
+      case 'capas':
+        this._consoleLayer(words, ok, err);
+        break;
+      case 'export':
+      case 'exportar':
+        this._consoleExport(words, ok, err);
+        break;
       case 'test': {
         const filter = rest(1).trim();
         try {
@@ -3584,6 +3608,327 @@ export class Editor {
         err(`Comando desconocido: ${cmd}. Escribe 'help' para buscar comandos.`);
     }
     this.game._hudDirty = true;
+  }
+
+  // ---------- Consola: escenas, objetos, diálogos, capas y exportación (2D) ----------
+  _consoleIs2D() {
+    return !!(this.game && typeof this.game.getScene === 'function' && typeof this.game.getScenes === 'function');
+  }
+
+  _consoleFindScene(ref) {
+    const list = this.game?.getScenes?.() || [];
+    const key = this._consoleNorm(ref);
+    if (!key) return null;
+    return list.find((s) => s.id === ref)
+      || list.find((s) => this._consoleNorm(s.name) === key)
+      || list.find((s) => this._consoleNorm(s.name).includes(key))
+      || null;
+  }
+
+  _consoleScene(words, ok, err) {
+    if (!this._consoleIs2D()) { err('Las escenas solo están disponibles en proyectos 2D.'); return; }
+    const sub = String(words[1] || '').toLowerCase();
+    const rest = words.slice(2).join(' ').trim();
+    if (!sub || sub === 'list') {
+      const list = this.game.getScenes();
+      ok(`Escenas (${list.length}):`);
+      for (const s of list) ok(`  ${s.active ? '●' : '○'} ${s.name} [${s.id}] · ${s.objects} objeto(s)${s.initial ? ' · inicial' : ''}`);
+      return;
+    }
+    if (sub === 'create') {
+      if (!rest) { err(`Uso: ${commandUsage('scene')}`); return; }
+      const scene = this.game.addScene(rest);
+      if (!scene) { err('No se pudo crear la escena.'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Escena «${scene.name}» creada y activa.`);
+      return;
+    }
+    if (sub === 'open') {
+      if (!rest) { err(`Uso: ${commandUsage('scene')}`); return; }
+      const target = this._consoleFindScene(rest);
+      if (!target) { err(`No hay ninguna escena «${rest}». Usa scene list.`); return; }
+      if (!this.game.changeScene(target.id)) { err('No se pudo abrir la escena.'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Escena «${target.name}» activa.`);
+      return;
+    }
+    if (sub === 'rename') {
+      if (words.length < 4) { err(`Uso: ${commandUsage('scene')}`); return; }
+      const target = this._consoleFindScene(words[2]);
+      const name = words.slice(3).join(' ').trim();
+      if (!target) { err(`No hay ninguna escena «${words[2]}».`); return; }
+      if (!this.game.renameScene(target.id, name)) { err('No se pudo renombrar la escena.'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Escena «${target.name}» renombrada a «${name}».`);
+      return;
+    }
+    if (sub === 'delete') {
+      if (!rest) { err(`Uso: ${commandUsage('scene')}`); return; }
+      const target = this._consoleFindScene(rest);
+      if (!target) { err(`No hay ninguna escena «${rest}».`); return; }
+      if (!this.game.removeScene(target.id)) { err('No se pudo borrar (debe quedar al menos una escena).'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Escena «${target.name}» borrada.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('scene')}`);
+  }
+
+  _consoleFindObject(ref) {
+    const state = this.game?.getScene?.();
+    if (!state) return null;
+    const scenes = Array.isArray(state.scenes) ? state.scenes : [];
+    const active = scenes.find((s) => s.id === state.activeSceneId) || scenes[0];
+    if (!active) return null;
+    const key = this._consoleNorm(ref);
+    if (!key) return null;
+    const list = Array.isArray(active.objects) ? active.objects : [];
+    return list.find((o) => o.id === ref)
+      || list.find((o) => this._consoleNorm(o.name) === key)
+      || list.find((o) => this._consoleNorm(o.name).includes(key))
+      || null;
+  }
+
+  _consoleObject(words, ok, err) {
+    if (!this._consoleIs2D()) { err('Los objetos de escena solo están disponibles en proyectos 2D.'); return; }
+    const sub = String(words[1] || '').toLowerCase();
+    if (!sub || sub === 'list') {
+      const state = this.game.getScene();
+      const scenes = Array.isArray(state.scenes) ? state.scenes : [];
+      const active = scenes.find((s) => s.id === state.activeSceneId) || scenes[0];
+      const list = active?.objects || [];
+      ok(`Objetos de «${active?.name || 'escena'}» (${list.length}):`);
+      for (const o of list) ok(`  ${o.visible === false ? '○' : '●'} ${o.name} [${o.id}] · ${o.frame} · (${o.x}, ${o.y})`);
+      return;
+    }
+    if (sub === 'add') {
+      const frame = words[2];
+      if (!frame) { err(`Uso: ${commandUsage('object')}`); return; }
+      const options = {};
+      const x = Number(words[3]);
+      const y = Number(words[4]);
+      if (words[3] !== undefined && words[4] !== undefined && Number.isFinite(x) && Number.isFinite(y)) {
+        options.x = x;
+        options.y = y;
+        const name = words.slice(5).join(' ').trim();
+        if (name) options.name = name;
+      } else {
+        const name = words.slice(3).join(' ').trim();
+        if (name) options.name = name;
+      }
+      const created = this.game.addSceneSprite(frame, options);
+      if (!created) { err(`No se pudo crear el objeto con el frame «${frame}».`); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Objeto «${created.name}» [${created.id}] creado en (${created.x}, ${created.y}).`);
+      return;
+    }
+    if (sub === 'move') {
+      const obj = this._consoleFindObject(words[2]);
+      const x = Number(String(words[3] ?? '').replace(',', '.'));
+      const y = Number(String(words[4] ?? '').replace(',', '.'));
+      if (!obj || !Number.isFinite(x) || !Number.isFinite(y)) { err(`Uso: ${commandUsage('object')}`); return; }
+      const updated = this.game.updateSceneSprite(obj.id, { x, y });
+      if (!updated) { err('No se pudo mover el objeto.'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Objeto «${updated.name}» movido a (${updated.x}, ${updated.y}).`);
+      return;
+    }
+    if (sub === 'set') {
+      const obj = this._consoleFindObject(words[2]);
+      const prop = String(words[3] || '').toLowerCase();
+      const rawValue = words.slice(4).join(' ').trim();
+      if (!obj || !prop) { err(`Uso: ${commandUsage('object')}`); return; }
+      const patch = {};
+      const num = Number(rawValue.replace(',', '.'));
+      if (prop === 'visible') patch.visible = !['false', '0', 'no', 'oculto', 'off'].includes(rawValue.toLowerCase());
+      else if (prop === 'name' || prop === 'nombre') patch.name = rawValue;
+      else if (prop === 'frame') patch.frame = rawValue;
+      else if (prop === 'dialogue' || prop === 'dialogo' || prop === 'diálogo') patch.dialogue = ['', '-', 'none', 'ninguno'].includes(rawValue.toLowerCase()) ? '' : rawValue;
+      else if (prop === 'solid' || prop === 'solido' || prop === 'sólido') patch.collider = { solid: ['true', '1', 'si', 'sí', 'yes'].includes(rawValue.toLowerCase()) };
+      else if (prop === 'rotation' || prop === 'rotacion' || prop === 'rotación') patch.rotation = num;
+      else if (prop === 'x' || prop === 'y') patch[prop] = num;
+      else { err('Propiedades: visible, name, frame, dialogue, solid, rotation, x, y.'); return; }
+      if ((prop === 'x' || prop === 'y' || prop === 'rotation' || prop === 'rotacion' || prop === 'rotación') && !Number.isFinite(num)) {
+        err(`Valor numérico inválido para ${prop}.`);
+        return;
+      }
+      const updated = this.game.updateSceneSprite(obj.id, patch);
+      if (!updated) { err('No se pudo actualizar el objeto (revisa el frame).'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Objeto «${updated.name}» actualizado (${prop}).`);
+      return;
+    }
+    if (sub === 'duplicate' || sub === 'duplicar') {
+      const obj = this._consoleFindObject(words[2]);
+      if (!obj) { err(`Uso: ${commandUsage('object')}`); return; }
+      const copy = this.game.duplicateSceneSprite(obj.id);
+      if (!copy) { err('No se pudo duplicar el objeto.'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Objeto duplicado como «${copy.name}» [${copy.id}].`);
+      return;
+    }
+    if (sub === 'delete' || sub === 'borrar') {
+      const obj = this._consoleFindObject(words[2]);
+      if (!obj) { err(`Uso: ${commandUsage('object')}`); return; }
+      if (!this.game.removeSceneSprite(obj.id)) { err('No se pudo borrar el objeto.'); return; }
+      this.getStudio?.()?.refreshBlankScene?.();
+      ok(`Objeto «${obj.name}» borrado.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('object')}`);
+  }
+
+  _consoleDialogue(words, ok, err) {
+    if (!this.game || typeof this.game.getDialogues !== 'function' || typeof this.game.setDialogues !== 'function') {
+      err('Los diálogos solo están disponibles en proyectos 2D.');
+      return;
+    }
+    const lib = this.game.getDialogues();
+    const list = Array.isArray(lib.dialogues) ? lib.dialogues : [];
+    const sub = String(words[1] || '').toLowerCase();
+    const findDialogue = (ref) => {
+      const key = this._consoleNorm(ref);
+      if (!key) return null;
+      return list.find((d) => d.id === ref)
+        || list.find((d) => this._consoleNorm(d.name) === key)
+        || list.find((d) => this._consoleNorm(d.name).includes(key))
+        || null;
+    };
+    const apply = (dialogues) => {
+      const next = { version: lib.version || 1, dialogues };
+      this.game.setDialogues(next);
+      this.getStudio?.()?.dialogueEditor?.setState?.(next);
+    };
+    if (!sub || sub === 'list') {
+      ok(`Conversaciones (${list.length}):`);
+      for (const d of list) ok(`  ${d.startOnPlay ? '★' : '○'} ${d.name} [${d.id}] · ${(d.nodes || []).length} nodo(s)`);
+      return;
+    }
+    if (sub === 'new') {
+      const name = words.slice(2).join(' ').trim() || `Conversación ${list.length + 1}`;
+      let n = list.length;
+      let id = '';
+      do { id = cleanDialogueId(`dlg_${n + 1}`); n++; } while (list.some((d) => d.id === id));
+      const dialogue = createDefaultDialogue(list.length, id);
+      dialogue.name = name;
+      apply([...list, dialogue]);
+      ok(`Conversación «${name}» creada [${dialogue.id}].`);
+      return;
+    }
+    if (sub === 'add') {
+      if (words.length < 4) { err(`Uso: ${commandUsage('dialogue')}`); return; }
+      const dialogue = findDialogue(words[2]);
+      const text = words.slice(3).join(' ').trim();
+      if (!dialogue) { err(`No hay ninguna conversación «${words[2]}».`); return; }
+      if (!text) { err('Escribe el texto de la línea.'); return; }
+      const nodes = Array.isArray(dialogue.nodes) ? dialogue.nodes : [];
+      let n = 1;
+      while (nodes.some((nd) => nd.id === `line_${n}`)) n++;
+      const newId = `line_${n}`;
+      let last = null;
+      for (const nd of nodes) if (nd.kind === 'line' && !nd.next) last = nd;
+      nodes.push(createDialogueNode('line', newId, 300, 120 + n * 90, { speaker: 'Hablante', text }));
+      if (last) last.next = newId;
+      apply([...list]);
+      ok(`Línea ${newId} añadida a «${dialogue.name}».`);
+      return;
+    }
+    if (sub === 'delete' || sub === 'borrar') {
+      const dialogue = findDialogue(words.slice(2).join(' ').trim());
+      if (!dialogue) { err(`Uso: ${commandUsage('dialogue')}`); return; }
+      apply(list.filter((d) => d.id !== dialogue.id));
+      ok(`Conversación «${dialogue.name}» borrada.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('dialogue')}`);
+  }
+
+  _consoleLayer(words, ok, err) {
+    const world = this.game?.world;
+    if (!world || typeof world.setLayerTile !== 'function') { err('El mapa no está disponible.'); return; }
+    const layerNames = ['decor', 'roof', 'collision'];
+    const sub = String(words[1] || '').toLowerCase();
+    if (!sub || sub === 'list') {
+      const parts = layerNames.map((l) => `${l}: ${world.layerEntries ? world.layerEntries(l).length : 0}`);
+      ok(`Capas del mapa — ${parts.join(' · ')}`);
+      return;
+    }
+    if (sub === 'clear' || sub === 'limpiar') {
+      const layer = String(words[2] || '').toLowerCase();
+      if (!layerNames.includes(layer)) { err(`Uso: ${commandUsage('layer')}`); return; }
+      const count = world.clearLayer ? world.clearLayer(layer) : 0;
+      this.game._worldChanged?.();
+      ok(`Capa ${layer} limpia (${count} casillas).`);
+      return;
+    }
+    if (sub === 'set' || sub === 'pintar') {
+      const layer = String(words[2] || '').toLowerCase();
+      const x = Math.floor(Number(words[3]));
+      const y = Math.floor(Number(words[4]));
+      const raw = String(words[5] ?? '').toLowerCase();
+      if (!layerNames.includes(layer) || !Number.isFinite(x) || !Number.isFinite(y) || !raw) {
+        err(`Uso: ${commandUsage('layer')}`);
+        return;
+      }
+      let value;
+      if (['clear', 'borrar', 'none', '-', 'null'].includes(raw)) value = null;
+      else if (layer === 'collision') value = ['1', 'true', 'si', 'sí', 'yes', 'bloquear', 'solido', 'sólido'].includes(raw) ? 1 : 0;
+      else {
+        value = Math.trunc(Number(raw));
+        if (!Number.isFinite(value) || value < 0 || value > 255) { err('Valor fuera de rango (0..255).'); return; }
+      }
+      if (!world.setLayerTile(layer, x, y, value)) { err('No se pudo pintar la casilla.'); return; }
+      this.game._worldChanged?.();
+      this.game._hudDirty = true;
+      ok(`Capa ${layer}: (${x}, ${y}) = ${value === null ? 'borrada' : value}.`);
+      return;
+    }
+    err(`Uso: ${commandUsage('layer')}`);
+  }
+
+  _consoleExport(words, ok, err) {
+    const studio = this.getStudio ? this.getStudio() : null;
+    if (!studio) { err('Studio no está disponible para exportar.'); return; }
+    const sub = String(words[1] || '').toLowerCase();
+    if (sub === 'project' || sub === 'proyecto') {
+      if (typeof studio.exportProject !== 'function') { err('Exportar proyecto no está disponible.'); return; }
+      studio.exportProject();
+      ok('Proyecto .probon exportado.');
+      return;
+    }
+    if (sub === 'web') {
+      if (String(words[2] || '').toLowerCase() === 'download' && typeof studio._downloadWebGameExport === 'function') {
+        ok('Generando y descargando el juego web…');
+        Promise.resolve(studio._downloadWebGameExport()).then(
+          () => ok('Juego web descargado.'),
+          (e) => err(`No se pudo exportar el juego web: ${e?.message || e}`),
+        );
+        return;
+      }
+      if (typeof studio.openWebGameExport !== 'function') { err('La exportación web no está disponible.'); return; }
+      studio.openWebGameExport();
+      ok('Exportación de juego web abierta: elige el formato y descarga.');
+      return;
+    }
+    if (sub === 'android') {
+      if (typeof studio.openAndroidGameExport !== 'function') { err('La exportación Android no está disponible.'); return; }
+      studio.openAndroidGameExport();
+      ok('Exportación Android abierta.');
+      return;
+    }
+    if (sub === 'ios') {
+      if (typeof studio.openIosGameExport !== 'function') { err('La exportación iOS no está disponible.'); return; }
+      studio.openIosGameExport();
+      ok('Exportación iOS abierta.');
+      return;
+    }
+    if (sub === 'desktop' || sub === 'escritorio') {
+      if (typeof studio.openDesktopGameExport !== 'function') { err('La exportación de escritorio no está disponible.'); return; }
+      studio.openDesktopGameExport();
+      ok('Exportación de escritorio abierta.');
+      return;
+    }
+    err(`Uso: ${commandUsage('export')}`);
   }
 
   // Prueba de carga: lanza el trabajo en el servidor (hilo aparte) y muestra

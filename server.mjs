@@ -24,7 +24,7 @@ import { normalizeLoadTestRequest, loadTestResultLine } from './src/net/load-tes
 import {
   LAN_DEFAULT_PORT, LAN_BEACON_INTERVAL_MS, LAN_SCAN_TIMEOUT_MS,
   lanAddresses, lanUrls, lanBroadcastAddresses, createLanBeacon, createLanProbe,
-  parseLanBeacon, lanServerFromBeacon,
+  parseLanBeacon, lanServerFromBeacon, isLanOrLocalAddress,
 } from './src/net/lan.js';
 import {
   normalizePlannerOrder, PLANNER_LIMITS,
@@ -1253,6 +1253,8 @@ const RATE_LIMITS = {
   ai: { windowMs: 60_000, max: 20, globalMax: 120 },
   loadtest: { windowMs: 60_000, max: 4, globalMax: 12 },
   planner: { windowMs: 60_000, max: 60, globalMax: 240 },
+  plannerPoll: { windowMs: 60_000, max: 240, globalMax: 1200 },
+  plannerResult: { windowMs: 60_000, max: 60, globalMax: 240 },
 };
 
 function rateLimitClientKey(req) {
@@ -1377,6 +1379,41 @@ function apiOriginAllowed(req) {
   } catch (err) {
     return false;
   }
+}
+
+// El planificador acepta órdenes externas, así que no se abre a cualquier web:
+// con PLANNER_TOKEN definido se puede llamar con la cabecera x-planner-token o
+// ?token=; sin token sólo se atiende al mismo origen, a clientes sin Origin
+// (scripts) o a direcciones de la red local, y se rechaza a una web ajena que
+// el navegador marca como cross-site.
+function plannerTokenOk(req, url) {
+  const expected = String(process.env.PLANNER_TOKEN || '');
+  if (!expected) return false;
+  const header = req.headers['x-planner-token'];
+  const fromHeader = Array.isArray(header) ? header[0] : header;
+  const provided = String(fromHeader || url?.searchParams?.get('token') || '');
+  return safeEqual(provided, expected);
+}
+
+function plannerAccessAllowed(req, url) {
+  if (plannerTokenOk(req, url)) return true;
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+  if (site === 'cross-site') return false;
+  if (site === 'same-origin' || site === 'same-site' || site === 'none') return true;
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      const originHost = new URL(origin).host.toLowerCase();
+      const candidates = [req.headers.host, req.headers['x-forwarded-host']]
+        .filter(Boolean)
+        .map((value) => String(value).split(',')[0].trim().toLowerCase());
+      if (candidates.some((host) => host === originHost)) return true;
+    } catch (err) {
+      return false;
+    }
+    return false;
+  }
+  return isLanOrLocalAddress(req.socket?.remoteAddress || '');
 }
 
 async function handleAiApi(req, res, pathname, url) {
@@ -1511,21 +1548,37 @@ function plannerStatusPayload() {
 }
 
 async function handlePlannerApi(req, res, pathname, url) {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { Allow: 'GET, POST, OPTIONS', 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+  if (!plannerAccessAllowed(req, url)) {
+    sendApi(res, 403, {
+      ok: false,
+      error: 'Origen no permitido para /api/planner. Llama desde la app, la red local o envía x-planner-token (o ?token=).',
+    });
+    return;
+  }
   // El planificador está pensado para órdenes externas (Buffy, FreeMilk u otra
-  // IA, desde el chat o el navegador): acepta cualquier origen, con límite de
-  // peticiones por IP; la app abierta es la que ejecuta la orden.
+  // IA, desde el chat o el navegador): con token o desde el mismo origen o la
+  // red local, con límite de peticiones por IP; la app abierta ejecuta la orden.
   if (pathname === '/api/planner/poll') {
     if (req.method !== 'GET') { sendApi(res, 405, { ok: false, error: 'Usa GET en /api/planner/poll.' }); return; }
+    const limit = checkRateLimit('plannerPoll', req);
+    if (!limit.ok) { rateLimited(res, limit, 'Demasiadas consultas al planificador. Espera un momento.'); return; }
     const afterRaw = url.searchParams.get('after') ?? url.searchParams.get('since') ?? '0';
     const after = Math.trunc(Number(afterRaw) || 0);
     const limitRaw = Math.trunc(Number(url.searchParams.get('limit')) || PLANNER_LIMITS.queueMax);
-    const limit = Math.max(1, Math.min(PLANNER_LIMITS.queueMax, Number.isFinite(limitRaw) ? limitRaw : PLANNER_LIMITS.queueMax));
-    const orders = plannerOrders.filter((order) => order.id > after).slice(0, limit);
+    const limitCount = Math.max(1, Math.min(PLANNER_LIMITS.queueMax, Number.isFinite(limitRaw) ? limitRaw : PLANNER_LIMITS.queueMax));
+    const orders = plannerOrders.filter((order) => order.id > after).slice(0, limitCount);
     sendApi(res, 200, { ok: true, orders, nextId: plannerNextId });
     return;
   }
   if (pathname === '/api/planner/result') {
     if (req.method !== 'POST') { sendApi(res, 405, { ok: false, error: 'Usa POST en /api/planner/result.' }); return; }
+    const limit = checkRateLimit('plannerResult', req);
+    if (!limit.ok) { rateLimited(res, limit, 'Demasiados resultados al planificador. Espera un momento.'); return; }
     let body;
     try { body = await readJsonBody(req, 65536); } catch (err) { sendApi(res, 400, { ok: false, error: err.message }); return; }
     const result = plannerResultSummary(body);

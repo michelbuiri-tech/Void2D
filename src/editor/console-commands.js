@@ -128,6 +128,68 @@ export const CONSOLE_COMMANDS = [
     topics: ['mapa', 'tiles', 'pintar', 'terreno'],
   },
   {
+    name: 'layer',
+    aliases: ['layers', 'capa', 'capas'],
+    usages: [
+      'layer set <decor|roof|collision> <x> <y> <valor|clear>',
+      'layer clear <decor|roof|collision>',
+      'layer list',
+    ],
+    desc: 'Pinta o limpia las capas del mapa: decorado y techo (0..255) o colisión (1 bloquea, 0 desbloquea).',
+    topics: ['capas', 'mapa', 'decorado', 'techo', 'colisión', 'collider'],
+  },
+  {
+    name: 'scene',
+    usages: [
+      'scene list',
+      'scene create <nombre>',
+      'scene open <id|nombre>',
+      'scene rename <id|nombre> <nuevo nombre>',
+      'scene delete <id|nombre>',
+    ],
+    desc: 'Lista, crea, abre, renombra o borra escenas del proyecto 2D.',
+    topics: ['escenas', 'escena', 'nivel', '2d'],
+  },
+  {
+    name: 'object',
+    aliases: ['obj', 'objeto'],
+    usages: [
+      'object list',
+      'object add <frame> [x y] [nombre]',
+      'object move <objeto> <x> <y>',
+      'object set <objeto> <visible|name|frame|dialogue|solid|rotation|x|y> <valor>',
+      'object duplicate <objeto>',
+      'object delete <objeto>',
+    ],
+    desc: 'Lista, crea, mueve, edita, duplica o borra objetos de la escena 2D activa.',
+    topics: ['objetos', 'objeto', 'sprite', 'escena', '2d'],
+  },
+  {
+    name: 'dialogue',
+    aliases: ['dialogo'],
+    usages: [
+      'dialogue list',
+      'dialogue new <nombre>',
+      'dialogue add <id|nombre> <texto>',
+      'dialogue delete <id|nombre>',
+    ],
+    desc: 'Lista, crea, añade líneas o borra conversaciones del proyecto 2D.',
+    topics: ['diálogos', 'diálogo', 'conversación', 'escena'],
+  },
+  {
+    name: 'export',
+    aliases: ['exportar'],
+    usages: [
+      'export project',
+      'export web [download]',
+      'export android',
+      'export ios',
+      'export desktop',
+    ],
+    desc: 'Descarga el proyecto .probon u abre la exportación de juego web, Android, iOS o escritorio (web download descarga el ZIP).',
+    topics: ['exportar', 'exportación', 'proyecto', 'web', 'android', 'ios', 'escritorio'],
+  },
+  {
     name: 'player',
     usages: ['player get', 'player hp <valor>', 'player exp <n>'],
     desc: 'Muestra vida, energía, posición y nivel, o cambia la vida o la experiencia (exp negativa la quita).',
@@ -263,6 +325,23 @@ function completionOptions(tokens, context = {}) {
     const sub = String(tokens[1] || '').toLowerCase();
     if (sub === 'tile' && count === 5) return TILE_SUGGESTIONS;
     if (sub === 'fill' && count === 7) return TILE_SUGGESTIONS;
+    return [];
+  }
+  if (cmd === 'layer' || cmd === 'layers' || cmd === 'capa' || cmd === 'capas') {
+    if (count === 2) return ['set', 'clear', 'list'];
+    if ((tokens[1] === 'set' || tokens[1] === 'clear') && count === 3) return ['decor', 'roof', 'collision'];
+    return [];
+  }
+  if (cmd === 'scene') return count <= 2 ? ['list', 'create', 'open', 'rename', 'delete'] : [];
+  if (cmd === 'object' || cmd === 'obj' || cmd === 'objeto') {
+    if (count <= 2) return ['list', 'add', 'move', 'set', 'duplicate', 'delete'];
+    if (count === 3 && tokens[1] === 'set') return ctx.objects || [];
+    return [];
+  }
+  if (cmd === 'dialogue' || cmd === 'dialogo') return count <= 2 ? ['list', 'new', 'add', 'delete'] : [];
+  if (cmd === 'export' || cmd === 'exportar') {
+    if (count <= 2) return ['project', 'web', 'android', 'ios', 'desktop'];
+    if (count === 3 && tokens[1] === 'web') return ['download'];
     return [];
   }
   if (cmd === 'player') return count <= 2 ? ['get', 'hp', 'exp'] : [];

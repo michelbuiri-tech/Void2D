@@ -107,8 +107,29 @@ let hudState = null;
 let lastHudDraw = 0;
 let minimapLast = 0;
 const MINIMAP_SPAN = 44; // tiles visibles en el minimapa
+const MINIMAP_TILE_RGBA = ['#0b3042', '#155e70', '#c9b579', '#4f9d64', '#3d7e55', '#87939a', '#d6e5e4', '#8f7c59', '#805e3c', '#6e7d79', '#646a6d']
+  .map((hex) => [parseInt(hex.slice(1, 3), 16), parseInt(hex.slice(3, 5), 16), parseInt(hex.slice(5, 7), 16)]);
+const MINIMAP_EMPTY_RGBA = [6, 26, 24];
+const MINIMAP_UNKNOWN_RGBA = [102, 102, 102];
 let minimapBase = null; // lienzo fuera de pantalla con el mapa base
 let minimapCenter = { tx: 0, ty: 0 };
+let minimapDirty = true;
+let minimapOverlayLast = 0;
+let minimapCellCanvas = null;
+let minimapCellCtx = null;
+let minimapCellImage = null;
+let statsFrameTimer = 0;
+let chatStatusCache = '';
+let lastBannerVisible = null;
+// Caché del HUD: evita reconstruir DOM, canvas y texto SDF cuando el estado
+// visible no ha cambiado (antes se regeneraba 10 veces por segundo).
+const hudCache = {
+  text: new Map(),
+  bars: { hp: -1, energy: -1, hunger: -1 },
+  hotbar: '',
+  quests: '',
+  colony: '',
+};
 let musicMoodLast = 0;
 let uiPadPrev = new Set();
 let settings = {
@@ -287,16 +308,18 @@ function renderChatHistory() {
 function updateChatStatus() {
   const s = $('chatStatus');
   if (!s) return;
-  if (net && net.connected) {
-    const n = (net.lastPeers || []).length;
-    s.textContent = n
+  const connected = !!(net && net.connected);
+  const n = connected ? (net.lastPeers || []).length : 0;
+  const text = connected
+    ? (n
       ? `Conectado · ${n} ${n === 1 ? 'jugador cerca' : 'jugadores cerca'}. El chat llega a quienes estén dentro del interés espacial.`
-      : 'Conectado · el chat llega a los jugadores dentro del interés espacial.';
-    s.className = 'chat-status';
-  } else {
-    s.textContent = 'Sin conexión: conéctate en Amigos para chatear.';
-    s.className = 'chat-status muted';
-  }
+      : 'Conectado · el chat llega a los jugadores dentro del interés espacial.')
+    : 'Sin conexión: conéctate en Amigos para chatear.';
+  const cls = connected ? 'chat-status' : 'chat-status muted';
+  if (chatStatusCache === `${cls}|${text}`) return;
+  chatStatusCache = `${cls}|${text}`;
+  s.textContent = text;
+  s.className = cls;
 }
 
 function setChatOpen(open) {
@@ -356,8 +379,10 @@ function sendChatMessage() {
 function updateChatBubbles() {
   const layer = $('chatBubbles');
   if (!layer) return;
+  const hasNet = !!(net && engine && gameReady && net.connected);
+  if (!hasNet && chatBubbleEls.size === 0) return;
   const active = new Set();
-  if (net && engine && gameReady) {
+  if (hasNet && net.bubbles && net.bubbles.size > 0) {
     const bubbles = net.getBubbles(performance.now());
     if (bubbles.length) {
       const peers = new Map((net.lastPeers || []).map((p) => [p.id, p]));
@@ -394,8 +419,10 @@ function updateChatBubbles() {
 function updatePlayerLabels() {
   const layer = $('playerLabels');
   if (!layer) return;
+  const hasNet = !!(net && engine && gameReady && net.connected);
+  if (!hasNet && playerLabelEls.size === 0) return;
   const active = new Set();
-  if (net && engine && gameReady) {
+  if (hasNet) {
     const speaking = new Set((net.getSpeaking ? net.getSpeaking() : []).map((s) => s.id));
     const peers = net.lastPeers || [];
     if (peers.length) {
@@ -433,6 +460,9 @@ function updatePlayerLabels() {
 let lastTrailDraw = 0;
 let trailDrawn = false;
 function updatePlayerTrails(force = false) {
+  if (!settings.trails || !net || !net.connected) {
+    if (!trailDrawn) return;
+  }
   const c = $('playerTrails');
   if (!c) return;
   const now = performance.now();
@@ -523,7 +553,7 @@ function syncPauseUi() {
   if (!engine) return;
   const banner = $('pauseBanner');
   const showManual = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen()) && !(projectChooser && projectChooser.isOpen());
-  if (banner) banner.classList.toggle('hidden', !showManual);
+  if (banner && banner.classList.contains('hidden') !== !showManual) banner.classList.toggle('hidden', !showManual);
   setPauseButton(engine.paused);
 }
 
@@ -537,6 +567,9 @@ function openHomeHub() {
   closeEditorSilently();
   if (studio?.isOpen()) studio.close();
   if (projectChooser?.isOpen()) closeProjectChooser(false);
+  // Pantalla completa de Inicio/Proyectos: pausa el render del juego detrás
+  // para no gastar GPU/CPU mientras solo se ven los menús.
+  engine.skipRender = true;
   hubPrevPaused = engine.paused;
   hubPrevBlock = engine.input.blockGameInput;
   engine.setPaused(true);
@@ -555,6 +588,7 @@ function closeHomeHub(resumeGame = false) {
   if (!homeHub?.isOpen()) return;
   homeHub.close();
   if (engine) {
+    engine.skipRender = false;
     engine.setPaused(resumeGame ? false : hubPrevPaused);
     engine.input.blockGameInput = hubPrevBlock;
     engine.input.clearClicks();
@@ -623,6 +657,7 @@ function openProjectChooser() {
   closeEditorSilently();
   if (studio?.isOpen()) studio.close();
   if (homeHub?.isOpen()) closeHomeHub(false);
+  engine.skipRender = true;
   chooserPrevPaused = engine.paused;
   chooserPrevBlock = engine.input.blockGameInput;
   engine.setPaused(true);
@@ -636,6 +671,7 @@ function closeProjectChooser(resumeGame = false) {
   if (!projectChooser?.isOpen()) return;
   projectChooser.close();
   if (engine) {
+    engine.skipRender = false;
     engine.setPaused(resumeGame ? false : chooserPrevPaused);
     engine.input.blockGameInput = chooserPrevBlock;
     engine.input.clearClicks();
@@ -1155,35 +1191,51 @@ function closeButton(id) {
 function updateHud(state) {
   if (!state) return;
   hudState = state;
-  const set = (id, v, sdf) => {
+  const cache = hudCache.text;
+  const setPlain = (id, v) => {
     const e = $(id);
     if (!e) return;
-    if (sdf) ui.setSdfText(e, String(v), sdf);
-    else e.textContent = v;
+    const value = String(v ?? '');
+    if (cache.get(id) === value) return;
+    cache.set(id, value);
+    e.textContent = value;
   };
-  const ink = { size: 12, color: 'var(--ink)' };
-  set('statFps', Math.round(state.fps), { ...ink, bold: true });
-  set('statEntities', state.entities, { ...ink, bold: true });
-  set('statChunks', state.chunks, { ...ink, bold: true });
-  set('statTime', state.timeText, { size: 11, color: 'var(--muted)' });
-  set('statWeather', state.weatherText, { size: 11, color: 'var(--muted)' });
+  const setSdf = (id, v, sdf) => {
+    const e = $(id);
+    if (!e) return;
+    const sig = `${v}|${sdf.size}|${sdf.bold ? 1 : 0}|${sdf.color || ''}`;
+    if (cache.get(id) === sig) return;
+    cache.set(id, sig);
+    ui.setSdfText(e, String(v), sdf);
+  };
+  const ink = { size: 12, color: 'var(--ink)', bold: true };
+  const small = { size: 11, color: 'var(--muted)' };
+  setSdf('statFps', Math.round(state.fps), ink);
+  setSdf('statEntities', state.entities, ink);
+  setSdf('statChunks', state.chunks, ink);
+  setSdf('statTime', state.timeText, small);
+  setSdf('statWeather', state.weatherText, small);
   const hp = Math.max(0, Math.min(100, (state.health / Math.max(1, state.maxHealth)) * 100));
+  const energy = Math.max(0, Math.min(100, Number(state.energy) || 0));
+  const hunger = Math.max(0, Math.min(100, Number(state.hunger) || 0));
+  const bars = hudCache.bars;
   const hf = $('healthFill'), ef = $('energyFill'), ff = $('hungerFill');
-  if (hf) hf.style.width = `${hp}%`;
-  if (ef) ef.style.width = `${Math.max(0, Math.min(100, state.energy))}%`;
-  if (ff) ff.style.width = `${Math.max(0, Math.min(100, state.hunger))}%`;
-  set('healthText', `${state.health}/${state.maxHealth}`, { ...ink, bold: true });
-  set('energyText', Math.round(state.energy), { ...ink, bold: true });
-  set('hungerText', Math.round(state.hunger), { ...ink, bold: true });
+  if (hf && bars.hp !== hp) { bars.hp = hp; hf.style.transform = `scaleX(${hp / 100})`; }
+  if (ef && bars.energy !== energy) { bars.energy = energy; ef.style.transform = `scaleX(${energy / 100})`; }
+  if (ff && bars.hunger !== hunger) { bars.hunger = hunger; ff.style.transform = `scaleX(${hunger / 100})`; }
+  setSdf('healthText', `${state.health}/${state.maxHealth}`, ink);
+  setSdf('energyText', Math.round(state.energy), ink);
+  setSdf('hungerText', Math.round(state.hunger), ink);
   renderHotbar(state);
-  const hint = $('toolHint');
-  if (hint) hint.textContent = `${state.selectedName} · ${state.selectedHint}`;
+  setPlain('toolHint', `${state.selectedName} · ${state.selectedHint}`);
   renderQuests(state.quests);
   renderColony(state.colonists);
   const caption = $('minimapCaption');
   if (caption) {
-    caption.textContent = `${state.timeText} · ${state.weatherText}`;
-    caption.title = `Void2D · seed ${state.seed}`;
+    const cap = `${state.timeText} · ${state.weatherText}`;
+    if (cache.get('minimapCaption') !== cap) { cache.set('minimapCaption', cap); caption.textContent = cap; }
+    const title = `Void2D · seed ${state.seed}`;
+    if (caption.title !== title) caption.title = title;
   }
   syncPauseUi();
   updateChatStatus();
@@ -1197,7 +1249,7 @@ function syncSpectateUi(state) {
   const panel = $('spectatePanel');
   if (!panel) return;
   const on = !!(state && state.spectating);
-  panel.classList.toggle('hidden', !on);
+  if (panel.classList.contains('hidden') === on) panel.classList.toggle('hidden', !on);
   if (!on) return;
   const target = state.spectateTarget || '';
   const count = state.spectateCount || 0;
@@ -1232,10 +1284,17 @@ function drawItemCanvas(canvasEl, itemId, size = 32) {
 }
 
 function renderHotbar(state) {
+  const slots = state.hotbar || [];
+  let sig = String(state.selectedSlot);
+  for (let i = 0; i < 9; i++) {
+    const d = slots[i];
+    sig += d ? `|${d.itemId}:${d.count}` : '|-';
+  }
+  if (sig === hudCache.hotbar) return;
+  hudCache.hotbar = sig;
   const bar = $('hotbar');
   if (!bar) return;
   bar.innerHTML = '';
-  const slots = state.hotbar || [];
   for (let i = 0; i < 9; i++) {
     const data = slots[i];
     const b = document.createElement('button');
@@ -1269,6 +1328,10 @@ function renderHotbar(state) {
 function renderQuests(quests) {
   const body = $('questBody');
   if (!body) return;
+  let sig = '';
+  try { sig = JSON.stringify(quests || []); } catch (err) { sig = `n:${(quests || []).length}`; }
+  if (sig === hudCache.quests) return;
+  hudCache.quests = sig;
   body.innerHTML = '';
   if (!quests || !quests.length) {
     body.innerHTML = '<div class="quest-title">Sin misiones activas</div><div>Habla con el Anciano (E) para aceptar un encargo.</div>';
@@ -1328,6 +1391,14 @@ function renderQuests(quests) {
 function renderColony(colonists) {
   const body = $('colonyBody');
   if (!body) return;
+  const list = Array.isArray(colonists) ? colonists : [];
+  let sig = '';
+  for (let i = 0; i < list.length; i++) {
+    const c = list[i] || {};
+    sig += `${c.id}:${c.name}:${c.jobName}:${c.roleName}:${c.priorityName}:${c.hunger}:${c.energy}:${c.carryCount || 0}:${c.carryItem || ''}|`;
+  }
+  if (sig === hudCache.colony) return;
+  hudCache.colony = sig;
   body.innerHTML = '';
   if (!colonists || !colonists.length) {
     body.textContent = 'No hay colonos.';
@@ -1368,28 +1439,56 @@ function renderColony(colonists) {
 function drawMinimap(state) {
   const c = $('minimap');
   if (!c || !engine || !game) return;
+  const W = Math.max(1, c.width | 0), H = Math.max(1, c.height | 0);
   if (!minimapBase) minimapBase = document.createElement('canvas');
-  if (minimapBase.width !== c.width) minimapBase.width = c.width;
-  if (minimapBase.height !== c.height) minimapBase.height = c.height;
+  if (minimapBase.width !== W) minimapBase.width = W;
+  if (minimapBase.height !== H) minimapBase.height = H;
   const ctx = minimapBase.getContext('2d');
   if (!ctx) return;
-  const W = minimapBase.width, H = minimapBase.height;
   const span = MINIMAP_SPAN; // tiles visibles en el minimapa
   const step = Math.max(1, Math.ceil(W / span));
   const cells = Math.ceil(W / step);
   const p = state.playerTile || { tx: 0, ty: 0 };
   minimapCenter = { tx: p.tx, ty: p.ty };
-  const colors = ['#0b3042', '#155e70', '#c9b579', '#4f9d64', '#3d7e55', '#87939a', '#d6e5e4', '#8f7c59', '#805e3c', '#6e7d79', '#646a6d'];
+  // Rejilla de tiles en un lienzo de `cells × cells` píxeles y luego escalada
+  // sin suavizado: antes se hacían miles de fillRect en cada actualización.
+  if (!minimapCellCanvas || minimapCellCanvas.width !== cells || minimapCellCanvas.height !== cells) {
+    minimapCellCanvas = document.createElement('canvas');
+    minimapCellCanvas.width = cells;
+    minimapCellCanvas.height = cells;
+    minimapCellCtx = minimapCellCanvas.getContext('2d');
+    minimapCellImage = minimapCellCtx ? minimapCellCtx.createImageData(cells, cells) : null;
+  }
   ctx.clearRect(0, 0, W, H);
   ctx.fillStyle = '#06120f';
   ctx.fillRect(0, 0, W, H);
-  for (let y = 0; y < cells; y++) {
-    for (let x = 0; x < cells; x++) {
-      const tx = p.tx + x - Math.floor(cells / 2);
-      const ty = p.ty + y - Math.floor(cells / 2);
-      const tile = game.world.getTile(tx, ty);
-      ctx.fillStyle = tile < 0 ? '#061a18' : (colors[tile] || '#666');
-      ctx.fillRect(x * step, y * step, step, step);
+  if (minimapCellCtx && minimapCellImage) {
+    const data = minimapCellImage.data;
+    const half = Math.floor(cells / 2);
+    let o = 0;
+    for (let y = 0; y < cells; y++) {
+      const ty = p.ty + y - half;
+      for (let x = 0; x < cells; x++) {
+        const tx = p.tx + x - half;
+        const tile = game.world.getTile(tx, ty);
+        const col = tile >= 0 ? (MINIMAP_TILE_RGBA[tile] || MINIMAP_UNKNOWN_RGBA) : MINIMAP_EMPTY_RGBA;
+        data[o] = col[0]; data[o + 1] = col[1]; data[o + 2] = col[2]; data[o + 3] = 255;
+        o += 4;
+      }
+    }
+    minimapCellCtx.putImageData(minimapCellImage, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(minimapCellCanvas, 0, 0, cells * step, cells * step);
+  } else {
+    const colors = ['#0b3042', '#155e70', '#c9b579', '#4f9d64', '#3d7e55', '#87939a', '#d6e5e4', '#8f7c59', '#805e3c', '#6e7d79', '#646a6d'];
+    for (let y = 0; y < cells; y++) {
+      for (let x = 0; x < cells; x++) {
+        const tx = p.tx + x - Math.floor(cells / 2);
+        const ty = p.ty + y - Math.floor(cells / 2);
+        const tile = game.world.getTile(tx, ty);
+        ctx.fillStyle = tile < 0 ? '#061a18' : (colors[tile] || '#666');
+        ctx.fillRect(x * step, y * step, step, step);
+      }
     }
   }
   // edificios, colonos, limos y anciano
@@ -1423,23 +1522,35 @@ function drawMinimap(state) {
   ctx.fillRect(Math.floor(W / 2) - 2, Math.floor(H / 2) - 2, 4, 4);
   ctx.strokeStyle = 'rgba(255,255,255,.35)';
   ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
-  updateMinimapPlayers();
+  minimapDirty = true;
+  updateMinimapPlayers(true);
 }
 
 // Copia el mapa base al minimapa y dibuja encima a los jugadores de la sala:
 // su rastro (si está activado en Ajustes), y el punto de color con su nombre
-// si están dentro del radio o la flecha en el borde si quedan fuera. Se llama
-// cada cuadro para usar la posición interpolada.
-function updateMinimapPlayers() {
+// si están dentro del radio o la flecha en el borde si quedan fuera. Solo se
+// repinta a ~20 Hz cuando hay sala; sin sala basta la copia de drawMinimap.
+function updateMinimapPlayers(force = false) {
   const c = $('minimap');
   if (!c || !minimapBase) return;
+  const inRoom = !!(net && net.room && game);
+  const now = performance.now();
+  if (!force) {
+    if (!inRoom) {
+      if (!minimapDirty) return;
+    } else if (now - minimapOverlayLast < 50) {
+      return;
+    }
+  }
+  if (inRoom) minimapOverlayLast = now;
+  minimapDirty = false;
   const ctx = c.getContext('2d');
   if (!ctx) return;
   const W = c.width, H = c.height;
   ctx.clearRect(0, 0, W, H);
   if (minimapBase.width === W && minimapBase.height === H) ctx.drawImage(minimapBase, 0, 0);
   else ctx.drawImage(minimapBase, 0, 0, W, H);
-  if (!net || !net.room || !game) return;
+  if (!inRoom) return;
   const step = Math.max(1, Math.ceil(W / MINIMAP_SPAN));
   if (settings.trails) {
     let trails = [];
@@ -2828,7 +2939,9 @@ async function boot() {
   projectLibrary = new ProjectLibrary(projectStorage ? { storage: projectStorage } : undefined);
   const activeProjectId = projectLibrary.activeId() || '';
   const activeEntry = activeProjectId ? projectLibrary.get(activeProjectId) : null;
-  const projectMode = normalizeProjectMode(activeEntry?.mode);
+  // Sin proyecto activo se arranca en un proyecto 2D vacío (tu propio juego);
+  // solo un proyecto antiguo guardado como colonia sigue abriendo SampleGame.
+  const projectMode = activeEntry ? normalizeProjectMode(activeEntry.mode) : PROJECT_MODE_BLANK;
   const blankProject = projectMode === PROJECT_MODE_BLANK;
   app.classList.toggle('blank-mode', blankProject);
   if (blankProject) {
@@ -3068,6 +3181,7 @@ async function boot() {
     profile: () => ({ recommended: detectMobileProfile(deviceInfoSafe()), applied: mobileProfileApplied }),
   };
   engine.addFrameListener((e, dt) => {
+    if (engine.skipRender) return;
     editor.frame(dt);
     studio.frame(dt);
     updatePauseBannerSafe();
@@ -3077,8 +3191,12 @@ async function boot() {
     updateChatBubbles();
     updatePlayerLabels();
     updatePlayerTrails();
-    updateMinimapPlayers();
-    if (gameReady) syncProjectStats(false);
+    if (net && net.room) updateMinimapPlayers();
+    statsFrameTimer -= dt;
+    if (statsFrameTimer <= 0) {
+      statsFrameTimer = 1;
+      if (gameReady) syncProjectStats(false);
+    }
     if (isBlankProject() && gameReady) {
       blankHudTimer -= dt;
       if (blankHudTimer <= 0) {
@@ -3127,9 +3245,12 @@ async function boot() {
 function updatePauseBannerSafe() {
   const banner = $('pauseBanner');
   if (!banner || !engine) return;
-  const show = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen()) && !(projectChooser && projectChooser.isOpen());
-  banner.classList.toggle('hidden', !show);
   const btn = $('btnPause');
+  const show = engine.paused && !activeModal && !(editor && editor.isOpen()) && !(homeHub && homeHub.isOpen()) && !(projectChooser && projectChooser.isOpen());
+  if (lastBannerVisible !== show) {
+    lastBannerVisible = show;
+    banner.classList.toggle('hidden', !show);
+  }
   if (btn && document.activeElement !== btn) setPauseButton(engine.paused);
 }
 

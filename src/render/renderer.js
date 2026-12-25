@@ -287,6 +287,8 @@ export class Renderer {
     this.lightsForShadow = [];
     this.lightShadowData = new Uint8Array(64 * MAX_LIGHTS * 4);
     this.lightShadowData.fill(255);
+    this._lightShadowClear = true;
+    this._quadCam = { zoom: 0, width: 0, height: 0, shakeX: 0, shakeY: 0, x: 0, y: 0, scale: 0, originX: 0, originY: 0 };
     this.time = 0;
     this.srgbTextures = false;
     this.visibleTileCount = 0;
@@ -477,11 +479,12 @@ export class Renderer {
 
   _updateLightShadow() {
     if (!this.lightShadowTex) return;
+    const lights = this.lightsForShadow;
+    if (!lights.length && this._lightShadowClear) return;
     const gl = this.gl;
     const W = 64, H = MAX_LIGHTS;
     const data = this.lightShadowData;
     data.fill(255);
-    const lights = this.lightsForShadow;
     for (let i = 0; i < lights.length && i < H; i++) {
       const l = lights[i];
       for (let a = 0; a < W; a++) {
@@ -508,6 +511,7 @@ export class Renderer {
     gl.bindTexture(gl.TEXTURE_2D, this.lightShadowTex);
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, W, H, gl.RGBA, gl.UNSIGNED_BYTE, data);
     gl.bindTexture(gl.TEXTURE_2D, null);
+    this._lightShadowClear = lights.length === 0;
   }
 
   _cloudTexture() {
@@ -623,7 +627,11 @@ export class Renderer {
   }
 
   setEnvironment(env) {
-    this.env = { ...this.env, ...env };
+    if (!env || typeof env !== 'object') return;
+    const target = this.env;
+    for (const key of ['ambient', 'sunColor', 'sunDir', 'bloom', 'clouds']) {
+      if (env[key] !== undefined) target[key] = env[key];
+    }
   }
 
   worldToScreen(wx, wy) {
@@ -643,12 +651,28 @@ export class Renderer {
   }
 
   _collectLights(ecs) {
-    if (!ecs) { this.lightCount = 0; this.lightsForShadow.length = 0; this._updateLightShadow(); return; }
+    if (!ecs) {
+      if (this.lightCount !== 0 || !this._lightShadowClear) {
+        this.lightCount = 0;
+        this.lightsForShadow.length = 0;
+        this._updateLightShadow();
+      }
+      return;
+    }
     const ids = ecs.query(['transform', 'light']);
+    if (!ids.length) {
+      if (this.lightCount !== 0 || !this._lightShadowClear) {
+        this.lightCount = 0;
+        this.lightsForShadow.length = 0;
+        this._updateLightShadow();
+      }
+      return;
+    }
     const t = ecs.component('transform');
     const l = ecs.component('light');
     const camX = this.camera.x, camY = this.camera.y;
-    const list = [];
+    const list = this._lightList || (this._lightList = []);
+    list.length = 0;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
       const intensity = l.intensity[id];
@@ -692,6 +716,21 @@ export class Renderer {
     this.time = time;
     this.srgbTextures = !!srgbTextures;
     if (environment) this.setEnvironment(environment);
+    // Fija la transformada de cámara una vez por frame para el lote de quads.
+    const q = this._quadCam;
+    if (q) {
+      const cam = this.camera;
+      q.zoom = cam.zoom;
+      q.width = this.cssWidth;
+      q.height = this.cssHeight;
+      q.shakeX = cam.shakeX || 0;
+      q.shakeY = cam.shakeY || 0;
+      q.x = cam.x;
+      q.y = cam.y;
+      q.scale = TILE_PX * cam.zoom;
+      q.originX = this.cssWidth * 0.5 + q.shakeX - cam.x * q.scale;
+      q.originY = this.cssHeight * 0.5 + q.shakeY - cam.y * q.scale;
+    }
     this._collectLights(ecs);
     this.quadCount = 0;
     this.visibleTileCount = 0;
@@ -710,46 +749,55 @@ export class Renderer {
   _quadCS(frame, wx, wy, scale, offX, offY, c, s, r, g, b, a, fx0, fx1, fx2, fx3, m0, m1, m2) {
     if (this.quadCount >= MAX_QUADS) return;
     const cam = this.camera;
-    const zoom = cam.zoom * scale;
-    const ax = (wx - cam.x) * TILE_PX * cam.zoom + this.cssWidth / 2 + (cam.shakeX || 0) + offX;
-    const ay = (wy - cam.y) * TILE_PX * cam.zoom + this.cssHeight / 2 + (cam.shakeY || 0) + offY;
-    const x0 = -frame.ax * zoom, x1 = (frame.w - frame.ax) * zoom;
-    const y0 = -frame.ay * zoom, y1 = (frame.h - frame.ay) * zoom;
+    let q = this._quadCam;
+    if (!q) q = this._quadCam = { zoom: 0, width: 0, height: 0, shakeX: 0, shakeY: 0, x: 0, y: 0, scale: 0, originX: 0, originY: 0 };
+    if (q.zoom !== cam.zoom || q.width !== this.cssWidth || q.height !== this.cssHeight
+      || q.shakeX !== cam.shakeX || q.shakeY !== cam.shakeY || q.x !== cam.x || q.y !== cam.y) {
+      q.zoom = cam.zoom;
+      q.width = this.cssWidth;
+      q.height = this.cssHeight;
+      q.shakeX = cam.shakeX || 0;
+      q.shakeY = cam.shakeY || 0;
+      q.x = cam.x;
+      q.y = cam.y;
+      q.scale = TILE_PX * cam.zoom;
+      q.originX = this.cssWidth * 0.5 + q.shakeX - cam.x * q.scale;
+      q.originY = this.cssHeight * 0.5 + q.shakeY - cam.y * q.scale;
+    }
+    const zs = cam.zoom * scale;
+    const ax = wx * q.scale + q.originX + offX;
+    const ay = wy * q.scale + q.originY + offY;
+    const x0 = -frame.ax * zs, x1 = (frame.w - frame.ax) * zs;
+    const y0 = -frame.ay * zs, y1 = (frame.h - frame.ay) * zs;
     const aw = this.atlas.width, ah = this.atlas.height;
     const u0 = frame.x / aw, u1 = (frame.x + frame.w) / aw;
     const v0 = frame.y / ah, v1 = (frame.y + frame.h) / ah;
-    const page = Number.isFinite(frame.page) ? frame.page : 0;
+    const page = frame.page === undefined ? 0 : frame.page;
     const pWx = wx * TILE_PX, pWy = wy * TILE_PX;
     const verts = this.vertices;
     let o = this.quadCount * 4 * STRIDE;
-    for (let i = 0; i < 4; i++) {
-      let lx, ly, u, v;
-      if (i === 0) { lx = x0 * c - y0 * s; ly = x0 * s + y0 * c; u = u0; v = v0; }
-      else if (i === 1) { lx = x1 * c - y0 * s; ly = x1 * s + y0 * c; u = u1; v = v0; }
-      else if (i === 2) { lx = x0 * c - y1 * s; ly = x0 * s + y1 * c; u = u0; v = v1; }
-      else { lx = x1 * c - y1 * s; ly = x1 * s + y1 * c; u = u1; v = v1; }
-      verts[o] = ax;
-      verts[o + 1] = ay;
-      verts[o + 2] = lx;
-      verts[o + 3] = ly;
-      verts[o + 4] = u;
-      verts[o + 5] = v;
-      verts[o + 6] = r;
-      verts[o + 7] = g;
-      verts[o + 8] = b;
-      verts[o + 9] = a;
-      verts[o + 10] = fx0;
-      verts[o + 11] = fx1;
-      verts[o + 12] = fx2;
-      verts[o + 13] = fx3;
-      verts[o + 14] = pWx;
-      verts[o + 15] = pWy;
-      verts[o + 16] = m0;
-      verts[o + 17] = m1;
-      verts[o + 18] = m2;
-      verts[o + 19] = page;
-      o += STRIDE;
-    }
+    // Cuatro vértices sin bucle ni ramas por vértice (camino caliente).
+    const x0c = x0 * c, x0s = x0 * s, x1c = x1 * c, x1s = x1 * s;
+    const y0c = y0 * c, y0s = y0 * s, y1c = y1 * c, y1s = y1 * s;
+    verts[o] = ax; verts[o + 1] = ay; verts[o + 2] = x0c - y0s; verts[o + 3] = x0s + y0c;
+    verts[o + 4] = u0; verts[o + 5] = v0; verts[o + 6] = r; verts[o + 7] = g; verts[o + 8] = b; verts[o + 9] = a;
+    verts[o + 10] = fx0; verts[o + 11] = fx1; verts[o + 12] = fx2; verts[o + 13] = fx3;
+    verts[o + 14] = pWx; verts[o + 15] = pWy; verts[o + 16] = m0; verts[o + 17] = m1; verts[o + 18] = m2; verts[o + 19] = page;
+    o += STRIDE;
+    verts[o] = ax; verts[o + 1] = ay; verts[o + 2] = x1c - y0s; verts[o + 3] = x1s + y0c;
+    verts[o + 4] = u1; verts[o + 5] = v0; verts[o + 6] = r; verts[o + 7] = g; verts[o + 8] = b; verts[o + 9] = a;
+    verts[o + 10] = fx0; verts[o + 11] = fx1; verts[o + 12] = fx2; verts[o + 13] = fx3;
+    verts[o + 14] = pWx; verts[o + 15] = pWy; verts[o + 16] = m0; verts[o + 17] = m1; verts[o + 18] = m2; verts[o + 19] = page;
+    o += STRIDE;
+    verts[o] = ax; verts[o + 1] = ay; verts[o + 2] = x0c - y1s; verts[o + 3] = x0s + y1c;
+    verts[o + 4] = u0; verts[o + 5] = v1; verts[o + 6] = r; verts[o + 7] = g; verts[o + 8] = b; verts[o + 9] = a;
+    verts[o + 10] = fx0; verts[o + 11] = fx1; verts[o + 12] = fx2; verts[o + 13] = fx3;
+    verts[o + 14] = pWx; verts[o + 15] = pWy; verts[o + 16] = m0; verts[o + 17] = m1; verts[o + 18] = m2; verts[o + 19] = page;
+    o += STRIDE;
+    verts[o] = ax; verts[o + 1] = ay; verts[o + 2] = x1c - y1s; verts[o + 3] = x1s + y1c;
+    verts[o + 4] = u1; verts[o + 5] = v1; verts[o + 6] = r; verts[o + 7] = g; verts[o + 8] = b; verts[o + 9] = a;
+    verts[o + 10] = fx0; verts[o + 11] = fx1; verts[o + 12] = fx2; verts[o + 13] = fx3;
+    verts[o + 14] = pWx; verts[o + 15] = pWy; verts[o + 16] = m0; verts[o + 17] = m1; verts[o + 18] = m2; verts[o + 19] = page;
     this.quadCount++;
   }
 
@@ -933,6 +981,8 @@ export class Renderer {
   // proyectos 2D vacíos conservan su fondo plano y muestran lo que se pinta.
   drawPaintedTiles(world, time = 0) {
     if (!world || typeof world.getOverrideTile !== 'function' || typeof world.getTile !== 'function') return;
+    if (typeof world.hasPaintedTiles === 'function' && !world.hasPaintedTiles()) return;
+    if (world.overrides && typeof world.overrides.size === 'number' && world.overrides.size === 0) return;
     const cam = this.camera;
     const pxPerTile = TILE_PX * cam.zoom;
     const halfW = this.cssWidth / 2 / pxPerTile + 2;
@@ -988,6 +1038,8 @@ export class Renderer {
   // Dibuja una capa de tiles pintada por casilla (decorado o techo).
   drawLayerTiles(world, layer = 'decor', time = 0) {
     if (!world || typeof world.getLayerTile !== 'function') return;
+    const map = world.layers && world.layers[layer];
+    if (!map || (typeof map.size === 'number' && map.size === 0)) return;
     const cam = this.camera;
     const pxPerTile = TILE_PX * cam.zoom;
     const halfW = this.cssWidth / 2 / pxPerTile + 2;
@@ -1015,31 +1067,37 @@ export class Renderer {
 
   drawECSSprites(ecs, dt = 0, alpha = 1, prev = null) {
     const ids = ecs.query(['transform', 'sprite']);
+    if (!ids.length) { this.visibleSpriteCount = 0; return; }
     const t = ecs.component('transform');
     const s = ecs.component('sprite');
     const cam = this.camera;
     const zoom = cam.zoom;
+    const pxPerTile = TILE_PX * zoom;
     const mix = Math.max(0, Math.min(1, Number.isFinite(Number(alpha)) ? Number(alpha) : 1));
     const usePrev = !!(prev && prev.x && prev.y && prev.valid && mix < 1);
-    // Posición dibujada: interpola entre la foto del paso anterior y el estado actual.
-    const drawX = (id) => (usePrev && prev.valid[id]
-      ? (prev.x[id] + (t.x[id] - prev.x[id]) * mix) / FP
-      : t.x[id] / FP);
-    const drawY = (id) => (usePrev && prev.valid[id]
-      ? (prev.y[id] + (t.y[id] - prev.y[id]) * mix) / FP
-      : t.y[id] / FP);
+    const prevX = usePrev ? prev.x : null;
+    const prevY = usePrev ? prev.y : null;
+    const prevValid = usePrev ? prev.valid : null;
+    const invFP = 1 / FP;
     const list = this.spriteList || (this.spriteList = []);
     let n = 0;
     const marginTiles = 3;
-    const halfW = this.cssWidth / 2 / (TILE_PX * zoom) + marginTiles;
-    const halfH = this.cssHeight / 2 / (TILE_PX * zoom) + marginTiles;
+    const halfW = this.cssWidth / 2 / pxPerTile + marginTiles;
+    const halfH = this.cssHeight / 2 / pxPerTile + marginTiles;
+    const camX = cam.x, camY = cam.y;
     for (let i = 0; i < ids.length; i++) {
       const id = ids[i];
       const alphaValue = s.alpha[id];
       if (alphaValue <= 0) continue;
-      const wx = drawX(id);
-      const wy = drawY(id);
-      if (Math.abs(wx - cam.x) > halfW || Math.abs(wy - cam.y) > halfH) continue;
+      let wx, wy;
+      if (prevValid && prevValid[id]) {
+        wx = (prevX[id] + (t.x[id] - prevX[id]) * mix) * invFP;
+        wy = (prevY[id] + (t.y[id] - prevY[id]) * mix) * invFP;
+      } else {
+        wx = t.x[id] * invFP;
+        wy = t.y[id] * invFP;
+      }
+      if (Math.abs(wx - camX) > halfW || Math.abs(wy - camY) > halfH) continue;
       let e = list[n];
       if (!e) { e = list[n] = { id: 0, layer: 0, sort: 0, y: 0 }; }
       e.id = id;
@@ -1049,25 +1107,38 @@ export class Renderer {
       n++;
     }
     list.length = n;
-    list.sort(spriteSortCmp);
+    if (n > 1) list.sort(spriteSortCmp);
 
     // primera pasada: sombras de contacto (siempre bajo las entidades)
-    for (let i = 0; i < list.length; i++) {
+    let shadowFrame = null;
+    for (let i = 0; i < n; i++) {
       const id = list[i].id;
       const sh = s.shadow[id];
       if (!sh) continue;
-      const wx = drawX(id);
-      const wy = drawY(id);
-      const frame = this.atlas.frame('shadow');
-      this._quad(frame, wx, wy, sh / 100, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, frame.h * zoom, 0);
+      if (!shadowFrame) shadowFrame = this.atlas.frame('shadow');
+      const px = prevValid && prevValid[id]
+        ? (prevX[id] + (t.x[id] - prevX[id]) * mix) * invFP
+        : t.x[id] * invFP;
+      const py = prevValid && prevValid[id]
+        ? (prevY[id] + (t.y[id] - prevY[id]) * mix) * invFP
+        : t.y[id] * invFP;
+      this._quadCS(shadowFrame, px, py, sh / 100, 0, 0, 1, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, shadowFrame.h * zoom, 0);
     }
 
     // segunda pasada: sprites con Y-sort (sin arrays ni cierres por sprite)
-    for (let i = 0; i < list.length; i++) {
+    const atlas = this.atlas;
+    const useDirectFrames = !!(atlas.byId && atlas.frames && atlas.frames.missing);
+    const byId = useDirectFrames ? atlas.byId : null;
+    const missingFrame = useDirectFrames ? atlas.frames.missing : null;
+    for (let i = 0; i < n; i++) {
       const id = list[i].id;
-      const frame = this.atlas.frameById(s.frame[id]);
-      const wx = drawX(id);
-      const wy = drawY(id);
+      const frame = useDirectFrames ? (byId[s.frame[id]] || missingFrame) : this.atlas.frameById(s.frame[id]);
+      const wx = prevValid && prevValid[id]
+        ? (prevX[id] + (t.x[id] - prevX[id]) * mix) * invFP
+        : t.x[id] * invFP;
+      const wy = prevValid && prevValid[id]
+        ? (prevY[id] + (t.y[id] - prevY[id]) * mix) * invFP
+        : t.y[id] * invFP;
       const turn = t.rot[id] | 0;
       let c = 1, s2 = 0;
       if (turn) { c = cosTurn(turn) / FP; s2 = sinTurn(turn) / FP; }
@@ -1098,12 +1169,24 @@ export class Renderer {
   // Partículas: sistema separado del ECS de simulación. La API las dibuja en
   // el mismo batch (unlit) para no aumentar draw calls.
   drawParticles(particles) {
+    const count = particles ? particles.count | 0 : 0;
+    if (count <= 0) return;
     const zoom = this.camera.zoom;
     const arr = particles.particles;
-    for (let i = 0; i < particles.count; i++) {
+    const atlas = this.atlas;
+    const frames = atlas.frames || null;
+    const direct = !!(frames && atlas.byId);
+    const cam = this.camera;
+    const halfW = this.cssWidth / 2 / (TILE_PX * zoom) + 2;
+    const halfH = this.cssHeight / 2 / (TILE_PX * zoom) + 2;
+    for (let i = 0; i < count; i++) {
       const p = arr[i];
       if (p.life <= 0) continue;
-      const frame = this.atlas.frame(typeof p.frame === 'string' ? p.frame : this.atlas.frameById(p.frame).name);
+      if (Math.abs(p.x - cam.x) > halfW || Math.abs(p.y - cam.y) > halfH) continue;
+      const frame = direct
+        ? (typeof p.frame === 'string' ? (frames[p.frame] || frames.missing) : (atlas.byId[p.frame] || frames.missing))
+        : atlas.frame(typeof p.frame === 'string' ? p.frame : atlas.frameById(p.frame).name);
+      if (!frame) continue;
       const t = p.life / p.maxLife;
       const color = p.color || DEFAULT_COLOR;
       const a = color[3] * Math.min(1, t * 1.8) * (p.alpha ?? 1);
@@ -1167,7 +1250,9 @@ export class Renderer {
       // _flushBatch ha sumado 1 al batch de escena
     }
 
-    const bloomOn = this.quality !== 'low' && (this.env.bloom || 0) > 0.001;
+    // El bloom solo en calidad alta (Media es HDR sin bloom y Baja sin
+    // post-procesado): ahorra tres pases de pantalla completa en móvil.
+    const bloomOn = this.quality === 'high' && (this.env.bloom || 0) > 0.001;
     if (bloomOn) {
       // extraer brillos a la mitad de resolución
       gl.disable(gl.BLEND);

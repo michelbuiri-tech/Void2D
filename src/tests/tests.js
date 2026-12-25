@@ -191,6 +191,7 @@ import {
 import {
   LAN_MAGIC, LAN_SCAN_TIMEOUT_MS, lanAddresses, lanUrls, lanWsUrls, lanBroadcastAddresses,
   ipv4BroadcastAddress, createLanBeacon, createLanProbe, parseLanBeacon, lanServerFromBeacon,
+  isLanOrLocalAddress,
 } from '../net/lan.js';
 import {
   PLANNER_LIMITS, normalizePlannerOrder, normalizePlannerCommands, parsePlannerPlan,
@@ -4483,12 +4484,9 @@ export function runTests(engine = null, game = null) {
       if (!again || !again.classList.contains('confirm')) return 'Borrar no pide confirmación';
       again.click();
       if (!calls.includes(`delete:${lib.activeId()}`)) return 'Borrar no avisó el proyecto tras confirmar';
-      // Tipos de proyecto: 2D vacío (por defecto) y Colonia de ejemplo.
-      const modes = [...chooser.root.querySelectorAll('[data-chooser-mode]')];
-      if (modes.length !== 2) return `faltan los tipos de proyecto (${modes.length})`;
-      const modeText = modes.map((b) => b.textContent).join(' ');
-      if (!modeText.includes('2D vacío') || !modeText.includes('Colonia de ejemplo')) return 'los tipos de proyecto no se nombran';
-      if (modes[0].getAttribute('aria-pressed') !== 'true' || modes[1].getAttribute('aria-pressed') !== 'false') return 'el tipo 2D vacío no es el inicial';
+      // Los proyectos nuevos son siempre 2D vacíos (sin juego de ejemplo).
+      if (chooser.root.querySelector('[data-chooser-mode="colony"]')) return 'Proyectos no debe ofrecer la colonia de ejemplo';
+      if (chooser.root.querySelectorAll('[data-chooser-mode]').length !== 0) return 'Proyectos no debe mostrar selector de tipo con juegos de ejemplo';
       // Crear: nombre escrito o «Proyecto N» libre.
       const form = chooser.root.querySelector('#chooserNewForm');
       const submit = () => {
@@ -4498,11 +4496,9 @@ export function runTests(engine = null, game = null) {
       chooser.nameInput.value = '';
       submit();
       if (!calls.includes('new:Proyecto 3:blank')) return `nombre por defecto inesperado: ${calls.filter((c) => c.startsWith('new:')).join(',')}`;
-      modes[1].click();
-      if (modes[1].getAttribute('aria-pressed') !== 'true' || modes[0].getAttribute('aria-pressed') !== 'false') return 'elegir Colonia no marcó el tipo';
       chooser.nameInput.value = 'Nueva aventura';
       submit();
-      if (!calls.includes('new:Nueva aventura:colony')) return 'Crear no usó el nombre o el tipo escrito';
+      if (!calls.includes('new:Nueva aventura:blank')) return 'Crear no usó el nombre escrito o creó un proyecto que no es 2D vacío';
       // Probar el modal de combinación/reemplazo y los controles de copias.
       if (!chooser.root.querySelector('#chooserExportBackup') || !chooser.root.querySelector('#chooserImportBackup') || !chooser.root.querySelector('#chooserBackupFile')) return 'faltan los controles de copia de seguridad';
       chooser.root.querySelector('#chooserExportBackup')?.click();
@@ -6168,6 +6164,163 @@ export function runTests(engine = null, game = null) {
     Editor.prototype._log.call(fakeLog, '> give wood 2', '');
     Editor.prototype._log.call(fakeLog, 'Dados 5 Madera.', 'ok');
     if (panel.length !== 1 || panel[0].kind !== 'ok' || !panel[0].text.includes('Dados 5 Madera')) return 'el resultado no llegó al panel Multijugador';
+    return true;
+  });
+
+  test('consola 2D: comandos de escenas, objetos, diálogos, capas y exportación', () => {
+    for (const name of ['scene', 'object', 'dialogue', 'layer', 'export']) {
+      const entry = CONSOLE_COMMANDS.find((c) => c.name === name);
+      if (!entry) return `falta el comando ${name} en el catálogo`;
+      if (!Array.isArray(entry.usages) || !entry.usages.length) return `el comando ${name} no declara sus usos`;
+    }
+    if (!searchConsoleCommands('escena').some((c) => c.name === 'scene')) return 'la búsqueda no encuentra scene por tema';
+    if (!helpLines('exportar').some((l) => l.startsWith('export '))) return 'help no muestra export';
+    const ctx = { objects: ['Heroína'] };
+    if (completeConsoleInput('sce', ctx) !== 'scene') return 'Tab no completó scene';
+    if (completeConsoleInput('scene cr', ctx) !== 'scene create') return 'Tab no completó scene create';
+    if (completeConsoleInput('obj', ctx) !== 'object') return 'Tab no completó object';
+    if (completeConsoleInput('dial', ctx) !== 'dialogue') return 'Tab no completó dialogue';
+    if (completeConsoleInput('layer se', ctx) !== 'layer set') return 'Tab no completó layer set';
+    if (completeConsoleInput('export w', ctx) !== 'export web') return 'Tab no completó export web';
+    if (completeConsoleInput('object set H', ctx) !== 'object set Heroína') return 'Tab no completó el objeto de la escena';
+
+    const logs = [];
+    const game = new BlankGame({ saveKey: 'probon.test.console2d' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 } } };
+    game.world = new World(1337);
+    const studioCalls = [];
+    const studio = {
+      exportProject() { studioCalls.push('exportProject'); },
+      openWebGameExport() { studioCalls.push('web'); },
+      openAndroidGameExport() { studioCalls.push('android'); },
+      openIosGameExport() { studioCalls.push('ios'); },
+      openDesktopGameExport() { studioCalls.push('desktop'); },
+      refreshBlankScene() { studioCalls.push('refresh'); },
+    };
+    const fake = Object.assign(Object.create(Editor.prototype), {
+      game, consoleLog: [], getStudio: () => studio,
+      _log(text, type) { logs.push({ text, type }); },
+      _renderConsoleLog() {},
+    });
+    const run = (line) => Editor.prototype.executeCommand.call(fake, line);
+    const ran = (line, needle) => {
+      const from = logs.length;
+      run(line);
+      return logs.slice(from).some((l) => l.text.includes(needle));
+    };
+
+    // Escenas: listar, crear, renombrar, abrir y borrar.
+    const firstScene = game.getScene().scenes[0];
+    if (!ran('scene', 'Escenas (1)')) return 'scene list no listó las escenas';
+    if (!ran('scene create Nivel 2', 'Escena «Nivel 2» creada')) return 'scene create no creó la escena';
+    if (game.getScene().scenes.length !== 2) return 'scene create no añadió la escena';
+    if (!ran('scene rename "Nivel 2" Pantano', 'renombrada a «Pantano»')) return 'scene rename no renombró la escena';
+    if (!game.getScene().scenes.some((s) => s.name === 'Pantano')) return 'scene rename no guardó el nombre';
+    if (!ran(`scene open ${firstScene.id}`, 'activa')) return 'scene open no abrió la escena';
+    if (game.getScene().activeSceneId !== firstScene.id) return 'scene open no cambió la escena activa';
+    if (!ran('scene delete Pantano', 'borrada')) return 'scene delete no borró la escena';
+    if (game.getScene().scenes.length !== 1) return 'scene delete no quitó la escena';
+    if (!ran(`scene delete "${firstScene.name}"`, 'No se pudo borrar')) return 'scene delete no avisó al intentar borrar la última';
+    if (!ran('scene volar', 'Uso: scene')) return 'scene no explicó su uso con una suborden desconocida';
+
+    // Objetos: crear, listar, mover, editar, duplicar y borrar.
+    if (!ran('object add hero 2 3 Héroe', 'Objeto «Héroe»')) return 'object add no creó el objeto';
+    if (game.getScene().scenes[0].objects.length !== 1) return 'object add no añadió el objeto a la escena';
+    if (!ran('obj list', 'Héroe')) return 'object list no mostró el objeto';
+    if (!ran('objeto move Héroe 5 6', 'movido a (5, 6)')) return 'object move no movió el objeto';
+    let obj = game.getScene().scenes[0].objects[0];
+    if (!obj || obj.x !== 5 || obj.y !== 6) return 'object move no guardó la posición';
+    if (!ran('object set Héroe visible false', 'actualizado')) return 'object set no ocultó el objeto';
+    if (game.getScene().scenes[0].objects[0].visible !== false) return 'object set visible no cambió el objeto';
+    if (!ran('object set Héroe frame foe', 'actualizado')) return 'object set frame no cambió el frame';
+    if (game.getScene().scenes[0].objects[0].frame !== 'foe') return 'object set frame no guardó el frame';
+    if (!ran('object duplicate Héroe', 'duplicado')) return 'object duplicate no duplicó el objeto';
+    if (game.getScene().scenes[0].objects.length !== 2) return 'object duplicate no añadió la copia';
+    if (!ran('object delete Héroe', 'borrado')) return 'object delete no borró el objeto';
+    if (game.getScene().scenes[0].objects.some((o) => o.name === 'Héroe')) return 'object delete no quitó el objeto';
+    if (!ran('object move Nadie 1 2', 'Uso: object')) return 'object move no avisó del objeto inexistente';
+
+    // Diálogos: listar, crear, añadir línea y borrar.
+    const initialDialogues = game.getDialogues().dialogues.length;
+    if (!ran('dialogue list', 'Conversaciones')) return 'dialogue list no listó las conversaciones';
+    if (!ran('dialogue new Prueba', 'Conversación «Prueba» creada')) return 'dialogue new no creó la conversación';
+    if (game.getDialogues().dialogues.length !== initialDialogues + 1) return 'dialogue new no guardó la conversación';
+    if (!ran('dialogo add Prueba Hola mundo', 'añadida a «Prueba»')) return 'dialogue add no añadió la línea';
+    const created = game.getDialogues().dialogues.find((d) => d.name === 'Prueba');
+    if (!created || !created.nodes.some((n) => n.text === 'Hola mundo')) return 'dialogue add no guardó el texto';
+    if (!ran('dialogue delete Prueba', 'borrada')) return 'dialogue delete no borró la conversación';
+    if (game.getDialogues().dialogues.some((d) => d.name === 'Prueba')) return 'dialogue delete no quitó la conversación';
+
+    // Capas del mapa: listar, pintar y limpiar.
+    if (!ran('layer', 'Capas del mapa')) return 'layer list no describió las capas';
+    if (!ran('capa set decor 2 3 15', 'Capa decor: (2, 3) = 15')) return 'layer set no pintó decorado';
+    if (game.world.getLayerTile('decor', 2, 3) !== 15) return 'layer set no guardó el tile en la capa';
+    if (!ran('layers set collision 4 4 1', 'Capa collision: (4, 4) = 1')) return 'layer set no pintó colisión';
+    if (game.world.getLayerTile('collision', 4, 4) !== 1) return 'layer set no guardó la colisión';
+    if (!ran('layer list', 'decor: 1')) return 'layer list no contó las casillas pintadas';
+    if (!ran('layer clear decor', 'Capa decor limpia (1 casillas)')) return 'layer clear no limpió la capa';
+    if (game.world.getLayerTile('decor', 2, 3) !== -1) return 'layer clear no vació la capa';
+    if (!ran('layer set techo 1 1 5', 'Uso: layer')) return 'layer set no validó la capa desconocida';
+
+    // Exportación: proyecto y ventanas de exportación.
+    if (!ran('export project', 'exportado')) return 'export project no exportó el .probon';
+    if (!ran('exportar web', 'Exportación de juego web abierta')) return 'export web no abrió la exportación web';
+    if (!ran('export android', 'Exportación Android abierta')) return 'export android no abrió la exportación';
+    if (!ran('export ios', 'Exportación iOS abierta')) return 'export ios no abrió la exportación';
+    if (!ran('export desktop', 'Exportación de escritorio abierta')) return 'export desktop no abrió la exportación';
+    for (const call of ['exportProject', 'web', 'android', 'ios', 'desktop']) {
+      if (!studioCalls.includes(call)) return `export no llamó a studio (${call}): ${studioCalls.join(',')}`;
+    }
+    if (!ran('export', 'Uso: export')) return 'export sin argumentos no explicó su uso';
+    return true;
+  });
+
+  test('render: capas vacías y sprites sin entidades no dibujan quads', () => {
+    const r = Object.create(Renderer.prototype);
+    r.camera = { x: 0, y: 0, zoom: 1 };
+    r.cssWidth = 640;
+    r.cssHeight = 360;
+    r.visibleTileCount = 0;
+    r.visibleSpriteCount = 3;
+    let quads = 0;
+    r._quad = () => { quads++; };
+    r.atlas = { frames: {}, frame: () => ({ w: 32, h: 32 }), frameForTile: () => 'grass' };
+    let tileReads = 0;
+    let layerReads = 0;
+    const world = {
+      overrides: new Map(),
+      layers: { decor: new Map(), roof: new Map() },
+      hasPaintedTiles: () => false,
+      getOverrideTile() { tileReads++; return 13; },
+      getTile: () => 0,
+      getLayerTile() { layerReads++; return 13; },
+    };
+    r.drawPaintedTiles(world, 0);
+    r.drawLayerTiles(world, 'decor', 0);
+    r.drawLayerTiles(world, 'roof', 0);
+    if (tileReads !== 0) return `drawPaintedTiles recorrió el mapa sin tiles pintados (${tileReads} lecturas)`;
+    if (layerReads !== 0) return `drawLayerTiles recorrió una capa vacía (${layerReads} lecturas)`;
+    if (quads !== 0) return `las capas vacías dibujaron ${quads} quads`;
+    // Con casillas pintadas sí dibuja.
+    world.overrides.set('0,0', 13);
+    world.hasPaintedTiles = () => true;
+    r.drawPaintedTiles(world, 0);
+    if (quads < 1) return 'drawPaintedTiles no dibujó un tile pintado';
+    quads = 0;
+    world.overrides = new Map();
+    world.getOverrideTile = () => 13;
+    r.drawPaintedTiles(world, 0);
+    if (quads !== 0) return 'drawPaintedTiles dibujó con overrides vacío';
+    world.layers.decor.set('0,0', 13);
+    r.drawLayerTiles(world, 'decor', 0);
+    if (quads < 1) return 'drawLayerTiles no dibujó una casilla pintada';
+    quads = 0;
+    r.drawParticles({ count: 0, particles: [] });
+    if (quads !== 0) return 'drawParticles dibujó sin partículas';
+    r.drawECSSprites({ query: () => [], component: () => null }, 0, 1, null);
+    if (quads !== 0) return 'drawECSSprites dibujó sin entidades';
+    if (r.visibleSpriteCount !== 0) return 'drawECSSprites no reinició el contador al no haber entidades';
     return true;
   });
 
@@ -9209,13 +9362,12 @@ export function runTests(engine = null, game = null) {
       });
       try {
         const cards = [...chooser.root.querySelectorAll('[data-chooser-learn]')];
-        if (cards.length !== 2) return `Proyectos debe ofrecer los dos juegos (${cards.length})`;
-        if (!chooser.root.textContent.includes('Juego de plataformas') || !chooser.root.textContent.includes('Juego de puzles')) return 'Proyectos no nombra los dos juegos';
-        chooser.nameInput.value = 'Mi salto';
-        cards[0].click();
-        if (!chooserCalls.includes('game:platformer:Mi salto')) return 'la tarjeta de plataformas no avisó con el nombre escrito';
-        chooser.root.querySelector('#chooserGuide').click();
-        if (!chooserCalls.includes('guide')) return 'el botón de guía de Proyectos no avisó';
+        if (cards.length !== 0) return `Proyectos ya no debe ofrecer juegos de ejemplo (${cards.length})`;
+        if (chooser.root.textContent.includes('Aprende con juegos editables')) return 'Proyectos no debe mostrar la sección de juegos de ejemplo';
+        if (chooser.root.querySelector('#chooserGuide')) return 'Proyectos no debe mostrar la guía de los juegos de ejemplo';
+        chooser.nameInput.value = 'Mi juego propio';
+        chooser._create();
+        if (!chooserCalls.includes('new:Mi juego propio:blank')) return 'Crear no avisó con el nombre escrito como proyecto 2D vacío';
       } finally {
         chooser.close();
         chooser.root.remove();
@@ -11471,6 +11623,12 @@ export function runTests(engine = null, game = null) {
     if (addrs.length !== 2 || !addrs.includes('192.168.1.30') || !addrs.includes('10.0.0.5')) return 'lanAddresses no filtra direcciones internas o IPv6';
     const urls = lanUrls(8080, interfaces);
     if (!urls.includes('http://192.168.1.30:8080')) return 'lanUrls no construye las URL del servidor';
+    for (const local of ['', '127.0.0.1', '::1', '192.168.1.20', '10.1.2.3', '172.20.1.1', '169.254.1.1', '::ffff:192.168.0.5', 'fe80::1', 'fd00::1', 'localhost']) {
+      if (!isLanOrLocalAddress(local)) return `isLanOrLocalAddress rechazó una dirección local: ${local || '(vacía)'}`;
+    }
+    for (const remote of ['8.8.8.8', '172.32.1.1', '2001:4860:4860::8888', 'no-es-ip']) {
+      if (isLanOrLocalAddress(remote)) return `isLanOrLocalAddress aceptó una dirección externa: ${remote}`;
+    }
     return true;
   });
 

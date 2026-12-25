@@ -44,6 +44,7 @@ export class Engine {
     this.lastError = null;
     this.errorCount = 0;
     this.streamFocus = null;
+    this.skipRender = false;
     this.camera = { x: 0, y: 0, zoom: 1.5, shakeX: 0, shakeY: 0 };
     this._bindStreamCallbacks();
     this._defineCoreComponents();
@@ -187,7 +188,7 @@ export class Engine {
       this.accumulator = 0;
     }
 
-    if (this.game && typeof this.game.frame === 'function') {
+    if (this.game && typeof this.game.frame === 'function' && !this.skipRender) {
       const t0 = this.profiler.now();
       try {
         this.game.frame(this, dt, this.accumulator / FIXED_STEP);

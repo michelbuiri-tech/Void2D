@@ -549,6 +549,7 @@ export class Studio {
       return;
     }
     this.openState = true;
+    if (this.engine) this.engine.skipRender = false;
     this.shaderGraph?.close();
     this.dialogueEditor?.close();
     this.root?.classList.remove('shader-mode');

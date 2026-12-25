@@ -90,6 +90,35 @@ export function lanUrls(port, interfaces) {
   return lanAddresses(interfaces).map((ip) => `http://${ip}:${p}`);
 }
 
+// Indica si una dirección (la del socket que llama) pertenece al propio equipo
+// o a la red local: loopback o rango privado IPv4/IPv6. Una dirección vacía se
+// acepta (sin datos del socket, como en una conexión local de pruebas).
+export function isLanOrLocalAddress(address) {
+  const raw = String(address ?? '').trim().toLowerCase();
+  if (!raw) return true;
+  if (raw === 'localhost') return true;
+  let value = raw;
+  const zone = value.indexOf('%');
+  if (zone >= 0) value = value.slice(0, zone);
+  if (value.startsWith('::ffff:')) value = value.slice(7);
+  if (value === '::1' || value === '0:0:0:0:0:0:0:1') return true;
+  if (value.includes(':')) {
+    if (/^f[cd][0-9a-f]{2}:/.test(value)) return true; // fc00::/7 (única local)
+    if (/^fe[89ab][0-9a-f]:/.test(value)) return true; // fe80::/10 (enlace local)
+    return false;
+  }
+  const ip = ipv4ToInt(value);
+  if (ip === null) return false;
+  const a = (ip >>> 24) & 255;
+  const b = (ip >>> 16) & 255;
+  if (a === 127) return true; // loopback
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true; // enlace local
+  return false;
+}
+
 export function lanWsUrls(port, interfaces, wsPath = '/ws') {
   const p = Number.isFinite(Number(port)) && Number(port) > 0 ? Math.trunc(Number(port)) : 8080;
   const ws = cleanText(wsPath, 40) || '/ws';
