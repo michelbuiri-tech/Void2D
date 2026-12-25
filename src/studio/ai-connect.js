@@ -103,7 +103,7 @@ export function buildAiConnectPrompts(options = {}) {
   const freeBuffPrompt = [
     '[Void2D · Conexión IA · FreeBuff]',
     `Conecta el motor Void2D por MCP en Freebuff → Integrations → Custom MCP con esta URL: ${endpoints.mcp}. Autorización: ${authorization}.`,
-    `Si prefieres HTTP directo, la base es ${httpBase}: POST /jobs, GET /jobs/{id}/context, POST /jobs/{id}/orders, GET /jobs/{id}/results?after=N&wait=10000 y POST /jobs/{id}/finish.`,
+    `Si prefieres HTTP directo: trabajos ${httpBase}/jobs · contexto ${httpBase}/jobs/{id}/context · órdenes ${httpBase}/jobs/{id}/orders · resultados ${httpBase}/jobs/{id}/results?after=N&wait=10000 · terminar ${httpBase}/jobs/{id}/finish.`,
     'Usa las herramientas MCP void2d_create_job, void2d_get_context, void2d_send_order, void2d_wait_results, void2d_finish_job y void2d_status. Si no aparecen, llama por HTTP con fetch y Content-Type: application/json.',
     'Crea un trabajo con mi objetivo, lee el contexto, envía órdenes de una en una (línea de consola o comandos del puente), espera el resultado con data y changed, corrige fallos y marca el trabajo como done o error. No pidas al usuario copiar ni pegar nada.',
     ...steps,
