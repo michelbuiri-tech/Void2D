@@ -8,7 +8,7 @@ import { PROJECT_KEY } from '../studio/project-store.js';
 import { PROJECT_MODE_BLANK } from '../studio/project-mode.js';
 import {
   SCENE_BACKGROUND_DEFAULT, SCENE_CAMERA_ZOOM_MIN, SCENE_CAMERA_ZOOM_MAX,
-  SCENE_OBJECT_LIMIT,
+  SCENE_OBJECT_LIMIT, SCENE_BACKGROUND_LAYERS_LIMIT,
   defaultSceneDefinition, defaultSceneState, normalizeSceneLibrary,
   resolveSceneRenderObjects, findSceneByRef, findObjectById,
   objectSubtreeIds, siblingsOf, uniqueNameInList, normalizeAngleDegrees, cleanSceneName,
@@ -20,10 +20,14 @@ import {
 } from '../core/character.js';
 import {
   PROJECT_ACTIONS, defaultProjectActions, normalizeActionBindings,
+  defaultProjectActions2, normalizePlayer2Bindings,
 } from '../core/actions.js';
 import {
   normalizeRuleGraphState, validateRuleGraph, VisualRuleRuntime, isRuleLikeKind,
 } from '../core/visual-rules.js';
+import {
+  normalizeDialogueLibrary, DialogueRuntime, initialDialogueId,
+} from '../core/dialogues.js';
 
 export const BLANK_MOVE_SPEED = 4.5;
 export const BLANK_SPRITE_LIMIT = SCENE_OBJECT_LIMIT;
@@ -150,6 +154,8 @@ export class BlankGame {
     for (const id of Object.keys(this.data.items)) this._registerItemId(id);
     this.projectKey = options.projectKey || PROJECT_KEY;
     this.actionBindings = defaultProjectActions();
+    this.actionBindings2 = defaultProjectActions2();
+    this.coopEnabled = false;
     this.saveManager = new SaveManager(options.saveKey || 'probon.blank.save');
     this.inventory = {};
     // Colecciones mínimas para que las herramientas compartidas de Studio y
@@ -162,6 +168,7 @@ export class BlankGame {
     this.stockpile = { wood: 0, stone: 0, berry: 0, fiber: 0, mushroom: 0, copperOre: 0 };
     this.kills = {};
     this.playerId = 0;
+    this.player2Id = 0;
     this.playerEnergy = 100;
     this.playerHunger = 100;
     this.playerExp = 0;
@@ -185,6 +192,9 @@ export class BlankGame {
     this.stream = null;
     this.scene = defaultBlankScene();
     this.ruleGraph = normalizeRuleGraphState({ nodes: [], edges: [], variables: {} });
+    this.dialogueLibrary = normalizeDialogueLibrary(null);
+    this._dialogueRuntime = null;
+    this._dialogueLocalVars = {};
     this.spriteAnimations = [];
     this._frameAnimations = new Map();
     this.onSceneChange = null;
@@ -213,12 +223,21 @@ export class BlankGame {
     this.stream = engine.stream;
     if (engine.renderer && typeof engine.renderer.setOccluderCheck === 'function') engine.renderer.setOccluderCheck(null);
     engine.addSystem('escena2d', (e, dt) => this._fixedStep(dt));
-    engine.input?.setActionBindings?.(this.actionBindings);
     const saved = this.saveManager.load();
     this.hadSave = !!saved;
-    if (saved && saved.scene) {
-      try { this.scene = normalizeBlankScene(saved.scene); } catch (err) { this.scene = defaultBlankScene(); }
+    if (saved) {
+      if (saved.scene) {
+        try { this.scene = normalizeBlankScene(saved.scene); } catch (err) { this.scene = defaultBlankScene(); }
+      }
+      if (typeof saved.coop === 'boolean') this.coopEnabled = saved.coop;
+      if (saved.actions2) this.actionBindings2 = normalizePlayer2Bindings(saved.actions2);
+      if (saved.dialogues) {
+        try { this.dialogueLibrary = normalizeDialogueLibrary(saved.dialogues); }
+        catch (err) { this.dialogueLibrary = normalizeDialogueLibrary(null); }
+      }
     }
+    engine.input?.setActionBindings?.(this.actionBindings, this.actionBindings2);
+    engine.input?.setCoop?.(this.coopEnabled);
     this._applyBackground();
     this._resetCamera();
     this._syncEntities();
@@ -250,7 +269,7 @@ export class BlankGame {
 
   setActionBindings(raw) {
     this.actionBindings = normalizeActionBindings(raw);
-    this.engine?.input?.setActionBindings?.(this.actionBindings);
+    this.engine?.input?.setActionBindings?.(this.actionBindings, this.actionBindings2);
     return this.getActionBindings();
   }
 
@@ -262,6 +281,225 @@ export class BlankGame {
       ...current,
       [action]: { ...current[action], ...merge },
     });
+  }
+
+  // Acciones propias del segundo jugador local (movimiento y salto).
+  getPlayer2Bindings() {
+    return normalizePlayer2Bindings(this.actionBindings2);
+  }
+
+  setPlayer2Bindings(raw) {
+    this.actionBindings2 = normalizePlayer2Bindings(raw);
+    const input = this.engine?.input;
+    if (input && typeof input.setActionBindings2 === 'function') input.setActionBindings2(this.actionBindings2);
+    else input?.setActionBindings?.(this.actionBindings, this.actionBindings2);
+    return this.getPlayer2Bindings();
+  }
+
+  updatePlayer2Binding(action, patch = {}) {
+    if (!PROJECT_ACTIONS.includes(action)) return null;
+    const current = this.getPlayer2Bindings();
+    const merge = patch && typeof patch === 'object' ? patch : {};
+    return this.setPlayer2Bindings({
+      ...current,
+      [action]: { ...current[action], ...merge },
+    });
+  }
+
+  isCoopEnabled() {
+    return !!this.coopEnabled;
+  }
+
+  // Activa o desactiva el cooperativo local. Al activarlo sin un objeto válido
+  // para el jugador 2, asigna otro objeto visible o añade una copia del
+  // jugador 1 para que ambos aparezcan en la escena.
+  setCoopEnabled(enabled, options = {}) {
+    this.coopEnabled = !!enabled;
+    if (this.coopEnabled && !(options && options.ensurePlayer === false)) this._ensureCoopPlayer();
+    this.engine?.input?.setCoop?.(this.coopEnabled);
+    return this.coopEnabled;
+  }
+
+  _ensureCoopPlayer() {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    if (!scene || !scene.objects.length) return '';
+    const visible = resolveSceneRenderObjects(scene);
+    if (!visible.length) return '';
+    const p1 = visible.find((s) => s.id === scene.controlledId) || visible[0];
+    if (scene.controlled2Id && scene.controlled2Id !== p1?.id && visible.some((s) => s.id === scene.controlled2Id)) {
+      return scene.controlled2Id;
+    }
+    const other = visible.find((s) => s.id !== p1?.id);
+    if (other) {
+      scene.controlled2Id = other.id;
+      this._commitScene(draft);
+      return other.id;
+    }
+    const p1Obj = p1 ? findObjectById(scene, p1.id) : null;
+    if (!p1Obj) return '';
+    const used = this._usedObjectIds(draft);
+    const id = this._nextObjectIdIn(used);
+    const copy = {
+      id,
+      name: uniqueNameInList(scene.objects.map((o) => o.name), 'Jugador 2'),
+      frame: p1Obj.frame,
+      parentId: '',
+      visible: true,
+      order: siblingsOf(scene, '').reduce((max, s) => Math.max(max, s.order), -1) + 1,
+      x: round3(finite(p1.x, 0) + 1, 1),
+      y: round3(finite(p1.y, 0), 0),
+      rotation: 0,
+      character: normalizeCharacter(p1Obj.character, DEFAULT_CHARACTER),
+      collider: normalizeCollider(p1Obj.collider, DEFAULT_COLLIDER),
+      cameraFollow: normalizeCameraFollow(p1Obj.cameraFollow, DEFAULT_CAMERA_FOLLOW),
+    };
+    copyExtensionFields(p1Obj, copyResourceFields(p1Obj, copy));
+    scene.objects.push(copy);
+    scene.controlled2Id = id;
+    this._commitScene(draft);
+    return id;
+  }
+
+  setSecondControlledSprite(id) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    if (!scene) return false;
+    const wanted = cleanText(id, 60);
+    if (!wanted) {
+      scene.controlled2Id = '';
+      this._commitScene(draft);
+      return true;
+    }
+    const obj = findObjectById(scene, wanted);
+    if (!obj || !obj.visible || wanted === scene.controlledId) return false;
+    scene.controlled2Id = wanted;
+    this._commitScene(draft);
+    return true;
+  }
+
+  // Diálogos ramificados del proyecto: biblioteca de conversaciones y runtime
+  // de la conversación activa, con variables compartidas con las reglas.
+  setDialogues(raw) {
+    this.dialogueLibrary = normalizeDialogueLibrary(raw);
+    if (this.testSandbox?.dialogueRuntime) {
+      this.testSandbox.dialogueRuntime.setLibrary(this.dialogueLibrary);
+    }
+    if (this._dialogueRuntime) this._dialogueRuntime.setLibrary(this.dialogueLibrary);
+    return this.getDialogues();
+  }
+
+  getDialogues() {
+    return normalizeDialogueLibrary(this.dialogueLibrary);
+  }
+
+  // Variables de los diálogos: durante la prueba viven en el runtime de
+  // reglas (así las condiciones leen el mismo valor que el juego); fuera de la
+  // prueba se guardan en un mapa local inicializado con las del grafo.
+  _dialogueVariableHost(sandbox = null) {
+    if (sandbox) {
+      const rules = sandbox.rules;
+      return {
+        getVariable: (name) => {
+          if (rules && typeof rules.getVariable === 'function') return rules.getVariable(name);
+          const value = Number(sandbox.dialogueVars?.[name]);
+          return Number.isFinite(value) ? value : 0;
+        },
+        setVariable: (name, value) => {
+          if (rules && typeof rules.setVariable === 'function') rules.setVariable(name, value);
+          if (!sandbox.dialogueVars || typeof sandbox.dialogueVars !== 'object') sandbox.dialogueVars = {};
+          sandbox.dialogueVars[name] = value;
+        },
+        changeScene: (ref) => {
+          const before = this._activeScene(sandbox.scene)?.id || '';
+          const ok = this._changeTestSandboxScene(sandbox, ref);
+          if (ok) {
+            const after = this._activeScene(sandbox.scene)?.id || '';
+            if (after !== before && sandbox.rules) this._notifySandboxRuleScene(sandbox);
+          }
+          return ok;
+        },
+      };
+    }
+    const graphVars = normalizeRuleGraphState(this.ruleGraph).variables;
+    if (!this._dialogueLocalVars || typeof this._dialogueLocalVars !== 'object') this._dialogueLocalVars = {};
+    return {
+      getVariable: (name) => {
+        if (Object.prototype.hasOwnProperty.call(this._dialogueLocalVars, name)) return Number(this._dialogueLocalVars[name]) || 0;
+        return Number(graphVars[name]) || 0;
+      },
+      setVariable: (name, value) => {
+        this._dialogueLocalVars[name] = value;
+      },
+      changeScene: (ref) => this.changeScene(ref),
+    };
+  }
+
+  _ensureDialogueRuntime() {
+    if (this.testSandbox) {
+      const sb = this.testSandbox;
+      if (!sb.dialogueRuntime) {
+        const graphVars = normalizeRuleGraphState(this.ruleGraph).variables;
+        sb.dialogueVars = { ...graphVars };
+        sb.dialogueRuntime = new DialogueRuntime(this.dialogueLibrary, {
+          host: this._dialogueVariableHost(sb),
+        });
+      } else {
+        sb.dialogueRuntime.setLibrary(this.dialogueLibrary);
+      }
+      return sb.dialogueRuntime;
+    }
+    if (!this._dialogueRuntime) {
+      const graphVars = normalizeRuleGraphState(this.ruleGraph).variables;
+      this._dialogueLocalVars = { ...graphVars };
+      this._dialogueRuntime = new DialogueRuntime(this.dialogueLibrary, {
+        variables: graphVars,
+        host: this._dialogueVariableHost(),
+      });
+    } else {
+      this._dialogueRuntime.setLibrary(this.dialogueLibrary);
+    }
+    return this._dialogueRuntime;
+  }
+
+  startDialogue(ref = '') {
+    const runtime = this._ensureDialogueRuntime();
+    const wanted = ref || initialDialogueId(this.dialogueLibrary);
+    if (!wanted && !this.dialogueLibrary.dialogues.length) return this.getDialogueState();
+    return runtime.start(wanted);
+  }
+
+  getDialogueState() {
+    const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
+    if (!runtime) {
+      return {
+        active: false, finished: false, dialogueId: '', dialogueName: '', nodeId: '',
+        kind: '', speaker: '', text: '', portrait: '', options: [], step: 0, error: '',
+      };
+    }
+    return runtime.getState();
+  }
+
+  isDialogueActive() {
+    return !!this.getDialogueState().active;
+  }
+
+  advanceDialogue() {
+    const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
+    if (!runtime) return this.getDialogueState();
+    return runtime.advance();
+  }
+
+  chooseDialogue(index) {
+    const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
+    if (!runtime) return this.getDialogueState();
+    return runtime.choose(index);
+  }
+
+  closeDialogue() {
+    const runtime = this.testSandbox?.dialogueRuntime || this._dialogueRuntime || null;
+    if (!runtime) return this.getDialogueState();
+    return runtime.close();
   }
 
   // Reglas visuales del grafo de Studio: se ejecutan sobre la copia temporal
@@ -398,6 +636,35 @@ export class BlankGame {
     return scene.sprites.find((s) => s.id === scene.controlledId) || scene.sprites[0] || null;
   }
 
+  // Objeto del jugador 2: el designado en la escena o, si no hay, el primer
+  // objeto visible distinto del controlado por el jugador 1.
+  _secondControlledSprite() {
+    const scene = this._sceneState();
+    if (!scene || !Array.isArray(scene.sprites) || !scene.sprites.length) return null;
+    const p1 = this.controlledSprite();
+    const wanted = scene.controlled2Id || '';
+    const byId = wanted ? scene.sprites.find((s) => s.id === wanted) : null;
+    if (byId && (!p1 || byId.id !== p1.id)) return byId;
+    return scene.sprites.find((s) => !p1 || s.id !== p1.id) || null;
+  }
+
+  _playerLabels() {
+    if (!this.coopEnabled) return [];
+    const p1 = this.controlledSprite();
+    const p2 = this._secondControlledSprite();
+    const out = [];
+    const posOf = (rec) => (this.testing && this._testPos.has(rec.id) ? this._testPos.get(rec.id) : rec);
+    if (p1) {
+      const pos = posOf(p1);
+      out.push({ player: 1, id: p1.id, x: finite(pos.x, 0), y: finite(pos.y, 0) });
+    }
+    if (p2 && (!p1 || p2.id !== p1.id)) {
+      const pos = posOf(p2);
+      out.push({ player: 2, id: p2.id, x: finite(pos.x, 0), y: finite(pos.y, 0) });
+    }
+    return out;
+  }
+
   _extensionComponentsFor(obj) {
     if (!obj || !obj.ext || typeof obj.ext !== 'object') return null;
     const ecs = this.ecs;
@@ -469,6 +736,8 @@ export class BlankGame {
     }
     const ctrl = this.controlledSprite();
     this.playerId = ctrl ? (this._entities.get(ctrl.id) || 0) : 0;
+    const ctrl2 = this.coopEnabled ? this._secondControlledSprite() : null;
+    this.player2Id = ctrl2 && ctrl2.id !== ctrl?.id ? (this._entities.get(ctrl2.id) || 0) : 0;
   }
 
   // Movimiento a 60 Hz fijos del sprite controlado: teclado, mando y táctil
@@ -484,7 +753,8 @@ export class BlankGame {
     if (!this.ready) return;
     this._syncEntities();
     const cam = engine.camera;
-    const sceneCam = this._sceneState().camera;
+    const sceneState = this._sceneState();
+    const sceneCam = sceneState.camera;
     if (this.testing) {
       const testCam = this.testSandbox?.camera || sceneCam;
       cam.x = testCam.x;
@@ -500,7 +770,17 @@ export class BlankGame {
     const env = { ambient: [1, 1, 1], sunColor: [0, 0, 0], sunDir: [0, 0], bloom: 0, clouds: 0 };
     engine.renderer.beginFrame({ camera: cam, environment: env, ecs: this.ecs, time: engine.simTime });
     if (typeof engine.renderer.drawBlankBackdrop === 'function') engine.renderer.drawBlankBackdrop(this._bgRgb);
+    const layers = Array.isArray(sceneState.backgroundLayers) ? sceneState.backgroundLayers : [];
+    if (layers.length && typeof engine.renderer.drawParallaxLayers === 'function') {
+      engine.renderer.drawParallaxLayers(layers);
+    }
     engine.renderer.drawECSSprites(this.ecs, dt);
+    if (this.coopEnabled) {
+      const labels = this._playerLabels();
+      if (labels.length && typeof engine.renderer.drawBlankPlayerLabels === 'function') {
+        engine.renderer.drawBlankPlayerLabels(labels);
+      }
+    }
     engine.renderer.endFrame();
   }
 
@@ -735,6 +1015,7 @@ export class BlankGame {
     const name = uniqueNameInList(draft.scenes.map((s) => s.name), `Copia de ${src.name}`);
     const scene = defaultSceneDefinition(id, name);
     scene.background = src.background;
+    scene.backgroundLayers = (src.backgroundLayers || []).map((layer) => ({ ...layer }));
     scene.camera = { ...src.camera };
     const used = this._usedObjectIds(draft);
     const usedInstances = new Set();
@@ -765,6 +1046,9 @@ export class BlankGame {
     scene.controlledId = src.controlledId && idMap.has(src.controlledId)
       ? idMap.get(src.controlledId)
       : (scene.objects[0]?.id || '');
+    scene.controlled2Id = src.controlled2Id && idMap.has(src.controlled2Id)
+      ? idMap.get(src.controlled2Id)
+      : '';
     draft.scenes.splice(idx + 1, 0, scene);
     draft.activeSceneId = scene.id;
     if (!this.testSandbox) {
@@ -839,9 +1123,13 @@ export class BlankGame {
     sandbox.scene = normalizeBlankScene(draft);
     sandbox.positions = this._sandboxPositions(sandbox.scene);
     sandbox.controlledId = sandbox.scene.controlledId || '';
+    sandbox.controlled2Id = sandbox.scene.controlled2Id || '';
     sandbox.camera = { ...sandbox.scene.camera };
     sandbox.bodies = new Map();
     sandbox.jumpPrev = false;
+    sandbox.jumpPrev2 = false;
+    sandbox.interactPrev = false;
+    sandbox.input2 = { x: 0, y: 0, jump: false };
     sandbox.transitions = Math.max(0, Math.trunc(Number(sandbox.transitions) || 0) + 1);
     if (Array.isArray(sandbox.events) && sandbox.events.length < SANDBOX_EVENT_LIMIT) {
       sandbox.events.push({ type: 'scene', sceneId: scene.id, time: Number(sandbox.time) || 0 });
@@ -932,6 +1220,98 @@ export class BlankGame {
 
   addSceneChild(parentId, frameName, options = {}) {
     return this.addSceneSprite(frameName, { ...options, parentId });
+  }
+
+  // ---------- Fondo por capas (parallax) ----------
+  _nextLayerIdIn(scene) {
+    const used = new Set((scene?.backgroundLayers || []).map((layer) => layer.id));
+    let n = 1;
+    while (used.has(`layer_${n}`)) n++;
+    return `layer_${n}`;
+  }
+
+  _validLayerImage(image) {
+    const name = cleanText(image, 120);
+    if (!name) return '';
+    if (this.atlas && this.atlas.frames && Object.keys(this.atlas.frames).length && !this.atlas.frames[name]) return '';
+    return name;
+  }
+
+  addBackgroundLayer(options = {}) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    if (!scene) return null;
+    if (!Array.isArray(scene.backgroundLayers)) scene.backgroundLayers = [];
+    if (scene.backgroundLayers.length >= SCENE_BACKGROUND_LAYERS_LIMIT) return null;
+    const image = this._validLayerImage(options.image);
+    if (!image) return null;
+    const layer = {
+      id: this._nextLayerIdIn(scene),
+      image,
+      speedX: round3(finite(options.speedX, 0.5), 0.5),
+      speedY: round3(finite(options.speedY, 0.5), 0.5),
+      repeat: !(options.repeat === false || options.repeat === 0 || options.repeat === 'false'),
+      opacity: round3(finite(options.opacity, 1), 1),
+    };
+    if (typeof options.imageResourceId === 'string' && options.imageResourceId.trim()) {
+      layer.imageResourceId = cleanText(options.imageResourceId, 120);
+    }
+    scene.backgroundLayers.push(layer);
+    this._commitScene(draft);
+    const created = (this._activeScene(this.scene)?.backgroundLayers || []).find((l) => l.id === layer.id);
+    return created ? { ...created } : null;
+  }
+
+  updateBackgroundLayer(id, patch = {}) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const layer = (scene?.backgroundLayers || []).find((l) => l.id === id);
+    if (!layer) return null;
+    if (patch.image !== undefined) {
+      const image = this._validLayerImage(patch.image);
+      if (!image) return null;
+      layer.image = image;
+    }
+    if (patch.imageResourceId !== undefined) {
+      const rid = typeof patch.imageResourceId === 'string' ? cleanText(patch.imageResourceId, 120) : '';
+      if (rid) layer.imageResourceId = rid;
+      else delete layer.imageResourceId;
+    }
+    if (patch.speedX !== undefined && Number.isFinite(Number(patch.speedX))) layer.speedX = round3(patch.speedX, layer.speedX);
+    if (patch.speedY !== undefined && Number.isFinite(Number(patch.speedY))) layer.speedY = round3(patch.speedY, layer.speedY);
+    if (patch.opacity !== undefined && Number.isFinite(Number(patch.opacity))) layer.opacity = round3(patch.opacity, layer.opacity);
+    if (patch.repeat !== undefined) layer.repeat = !(patch.repeat === false || patch.repeat === 0 || patch.repeat === 'false');
+    this._commitScene(draft);
+    const updated = (this._activeScene(this.scene)?.backgroundLayers || []).find((l) => l.id === id);
+    return updated ? { ...updated } : null;
+  }
+
+  removeBackgroundLayer(id) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    if (!scene || !Array.isArray(scene.backgroundLayers)) return false;
+    const before = scene.backgroundLayers.length;
+    scene.backgroundLayers = scene.backgroundLayers.filter((layer) => layer.id !== id);
+    if (scene.backgroundLayers.length === before) return false;
+    this._commitScene(draft);
+    return true;
+  }
+
+  moveBackgroundLayer(id, direction) {
+    const draft = this._draftState();
+    const scene = this._activeScene(draft);
+    const layers = Array.isArray(scene?.backgroundLayers) ? scene.backgroundLayers : null;
+    if (!layers) return false;
+    const idx = layers.findIndex((layer) => layer.id === id);
+    if (idx < 0) return false;
+    const delta = (direction === 1 || direction === 'down' || direction === 'bajar' || direction === 'abajo') ? 1 : -1;
+    const to = idx + delta;
+    if (to < 0 || to >= layers.length) return false;
+    const tmp = layers[idx];
+    layers[idx] = layers[to];
+    layers[to] = tmp;
+    this._commitScene(draft);
+    return true;
   }
 
   updateSceneSprite(id, patch = {}) {
@@ -1613,6 +1993,16 @@ export class BlankGame {
     return scene.sprites.find((s) => s.id === scene.controlledId) || scene.sprites[0] || null;
   }
 
+  _sandboxControlled2(sandbox) {
+    const scene = sandbox?.scene;
+    if (!scene || !Array.isArray(scene.sprites) || !scene.sprites.length) return null;
+    const p1 = scene.sprites.find((s) => s.id === scene.controlledId) || scene.sprites[0] || null;
+    const wanted = scene.controlled2Id || '';
+    const byId = wanted ? scene.sprites.find((s) => s.id === wanted) : null;
+    if (byId && (!p1 || byId.id !== p1.id)) return byId;
+    return scene.sprites.find((s) => !p1 || s.id !== p1.id) || null;
+  }
+
   _moveSandboxRuleObject(sandbox, objectId, dx, dy) {
     if (!sandbox) return false;
     const dxv = round3(finite(dx, 0), 0);
@@ -1744,7 +2134,9 @@ export class BlankGame {
       scene,
       positions,
       controlledId: scene.controlledId || active.controlledId || '',
+      controlled2Id: scene.controlled2Id || active.controlled2Id || '',
       input: { x: 0, y: 0, jump: false },
+      input2: { x: 0, y: 0, jump: false },
       time: 0,
       steps: 0,
       transitions: 0,
@@ -1752,6 +2144,7 @@ export class BlankGame {
       camera: { ...scene.camera },
       bodies: new Map(),
       jumpPrev: false,
+      jumpPrev2: false,
       originSceneId: this.scene.activeSceneId,
       events: [],
       rules: null,
@@ -1771,7 +2164,10 @@ export class BlankGame {
     if (!Array.isArray(sandbox.events)) sandbox.events = [];
     if (!sandbox.camera || typeof sandbox.camera !== 'object') sandbox.camera = { ...sandbox.scene.camera };
     if (!sandbox.bodies || typeof sandbox.bodies.set !== 'function') sandbox.bodies = new Map();
+    if (!sandbox.input2 || typeof sandbox.input2 !== 'object') sandbox.input2 = { x: 0, y: 0, jump: false };
     sandbox.jumpPrev = false;
+    sandbox.jumpPrev2 = false;
+    sandbox.interactPrev = false;
     this.testSandbox = sandbox;
     this.testing = true;
     this.testReturnSceneId = this.scene.activeSceneId;
@@ -1781,6 +2177,13 @@ export class BlankGame {
     this._resetCamera();
     this._syncEntities();
     this._startSandboxRules(sandbox);
+    // La conversación marcada como inicial arranca al jugar el juego completo
+    // (no al restaurar una partida guardada ni en la prueba dentro de Studio,
+    // donde el editor de diálogos tiene su propia vista previa).
+    if (sandbox.mode === 'game' && !sandbox.skipDialogueStart && !this.studioMode) {
+      const startId = initialDialogueId(this.dialogueLibrary);
+      if (startId) this.startDialogue(startId);
+    }
     return true;
   }
 
@@ -1796,11 +2199,19 @@ export class BlankGame {
     sandbox.rules = null;
     sandbox.ruleEnv = null;
     sandbox.ruleError = '';
+    sandbox.dialogueRuntime = null;
+    sandbox.dialogueVars = null;
+    sandbox.interactPrev = false;
     sandbox.input = { x: 0, y: 0, jump: false };
+    sandbox.input2 = { x: 0, y: 0, jump: false };
     sandbox.paused = false;
     sandbox.camera = null;
     sandbox.jumpPrev = false;
+    sandbox.jumpPrev2 = false;
     sandbox.controlledId = '';
+    sandbox.controlled2Id = '';
+    this._dialogueRuntime = null;
+    this._dialogueLocalVars = {};
     this._applyBackground();
     this._resetCamera();
     this._syncEntities();
@@ -1839,61 +2250,56 @@ export class BlankGame {
 
   // Un paso fijo de la prueba: mueve el personaje controlado dentro de la
   // copia temporal con su movimiento, gravedad, salto, colisión y cámara.
-  stepTestSandbox(dt, move = null) {
-    const sb = this.testSandbox;
-    if (!sb) return false;
-    const step = Math.max(0, Number(dt) || 0);
+  _readPlayerMove(move, player = 1) {
+    if (move && typeof move === 'object') {
+      return {
+        vx: Math.max(-1, Math.min(1, Number(move.x) || 0)),
+        vy: Math.max(-1, Math.min(1, Number(move.y) || 0)),
+        jumpDown: !!move.jump,
+      };
+    }
     let vx = 0;
     let vy = 0;
     let jumpDown = false;
-    if (move && typeof move === 'object') {
-      vx = Number(move.x) || 0;
-      vy = Number(move.y) || 0;
-      jumpDown = !!move.jump;
-    } else if (this.engine?.input) {
-      const input = this.engine.input;
+    const input = this.engine?.input;
+    if (input) {
       if (typeof input.moveVector === 'function') {
-        const mv = input.moveVector() || {};
+        const mv = input.moveVector(player) || {};
         vx = Number(mv.x) || 0;
         vy = Number(mv.y) || 0;
       }
       if (typeof input.isDown === 'function') {
-        try { jumpDown = !!input.isDown('jump'); } catch (err) { jumpDown = false; }
+        try { jumpDown = !!input.isDown('jump', player); } catch (err) { jumpDown = false; }
       }
     }
-    vx = Math.max(-1, Math.min(1, vx));
-    vy = Math.max(-1, Math.min(1, vy));
-    sb.input = { x: vx, y: vy, jump: jumpDown };
-    sb.time = Math.max(0, (Number(sb.time) || 0) + step);
-    sb.steps = Math.max(0, Math.trunc(Number(sb.steps) || 0) + 1);
-    const ctrl = this._sandboxControlled(sb);
-    if (!ctrl || step <= 0) {
-      sb.jumpPrev = jumpDown;
-      if (step > 0) this._stepSandboxRules(sb, step);
-      return true;
-    }
-    const active = this._activeScene(sb.scene);
-    const obj = findObjectById(active, ctrl.id);
+    return {
+      vx: Math.max(-1, Math.min(1, vx)),
+      vy: Math.max(-1, Math.min(1, vy)),
+      jumpDown,
+    };
+  }
+
+  _stepSandboxBody(sb, active, sprite, input, prevKey, step) {
+    const obj = findObjectById(active, sprite.id);
     const character = normalizeCharacter(obj?.character, DEFAULT_CHARACTER);
     const collider = normalizeCollider(obj?.collider, DEFAULT_COLLIDER);
-    const follow = normalizeCameraFollow(obj?.cameraFollow, DEFAULT_CAMERA_FOLLOW);
-    const pos = sb.positions.get(ctrl.id) || { x: ctrl.x, y: ctrl.y };
+    const pos = sb.positions.get(sprite.id) || { x: sprite.x, y: sprite.y };
     if (!sb.bodies || typeof sb.bodies.get !== 'function') sb.bodies = new Map();
-    let body = sb.bodies.get(ctrl.id);
+    let body = sb.bodies.get(sprite.id);
     if (!body) {
       body = { vx: 0, vy: 0, grounded: false };
-      sb.bodies.set(ctrl.id, body);
+      sb.bodies.set(sprite.id, body);
     }
-    const wantJump = jumpDown && !sb.jumpPrev;
-    sb.jumpPrev = jumpDown;
-    const solids = collider.enabled ? this._sandboxSolids(sb, active, ctrl.id) : [];
+    const wantJump = input.jumpDown && !sb[prevKey];
+    sb[prevKey] = input.jumpDown;
+    const solids = collider.enabled ? this._sandboxSolids(sb, active, sprite.id) : [];
     const halfW = Math.max(0.05, collider.width / 2);
     const halfH = Math.max(0.05, collider.height / 2);
     let nx = pos.x;
     let ny = pos.y;
     if (character.mode === 'platformer') {
-      if (vx !== 0) {
-        const dx = vx * character.speed * step;
+      if (input.vx !== 0) {
+        const dx = input.vx * character.speed * step;
         nx = collider.enabled ? resolveAxisX(pos.x, pos.y, dx, halfW, halfH, solids) : pos.x + dx;
       }
       if (wantJump && body.grounded) {
@@ -1913,8 +2319,8 @@ export class BlankGame {
         body.grounded = false;
       }
     } else if (character.mode === 'topdown') {
-      let dx = vx;
-      let dy = vy;
+      let dx = input.vx;
+      let dy = input.vy;
       const len = Math.hypot(dx, dy);
       if (len > 1) { dx /= len; dy /= len; }
       dx *= character.speed * step;
@@ -1930,8 +2336,65 @@ export class BlankGame {
       body.vy = 0;
       body.grounded = false;
     }
-    sb.positions.set(ctrl.id, { x: round3(nx, 0), y: round3(ny, 0) });
-    this._updateSandboxCamera(sb, nx, ny, follow, step);
+    sb.positions.set(sprite.id, { x: round3(nx, 0), y: round3(ny, 0) });
+    return sb.positions.get(sprite.id);
+  }
+
+  // Un paso fijo de la prueba: mueve al jugador controlado (y al segundo
+  // jugador si el cooperativo está activo) dentro de la copia temporal con su
+  // movimiento, gravedad, salto, colisión y cámara compartida.
+  stepTestSandbox(dt, move = null, move2 = null) {
+    const sb = this.testSandbox;
+    if (!sb) return false;
+    const step = Math.max(0, Number(dt) || 0);
+    const input1 = this._readPlayerMove(move, 1);
+    const ctrl = this._sandboxControlled(sb);
+    const p2 = this.coopEnabled ? this._sandboxControlled2(sb) : null;
+    const twoPlayers = !!(p2 && (!ctrl || p2.id !== ctrl.id));
+    let input2 = { vx: 0, vy: 0, jumpDown: false };
+    if (twoPlayers) {
+      const explicit = move && typeof move === 'object';
+      if (move2 && typeof move2 === 'object') input2 = this._readPlayerMove(move2, 2);
+      else if (!explicit) input2 = this._readPlayerMove(null, 2);
+    }
+    // La acción de interactuar avanza las líneas del diálogo activo y, con el
+    // panel abierto, los jugadores quedan quietos hasta que termine.
+    let interactDown = false;
+    const inputDev = this.engine?.input;
+    if (inputDev && typeof inputDev.isDown === 'function') {
+      try { interactDown = !!inputDev.isDown('interact'); } catch (err) { interactDown = false; }
+    }
+    const interactPressed = interactDown && !sb.interactPrev;
+    sb.interactPrev = interactDown;
+    const dialogue = this.testSandbox?.dialogueRuntime || null;
+    const dialogueActive = !!(dialogue && dialogue.active);
+    if (dialogueActive) {
+      if (interactPressed && dialogue.current?.kind === 'line') dialogue.advance();
+      input1.vx = 0;
+      input1.vy = 0;
+      input1.jumpDown = false;
+      input2 = { vx: 0, vy: 0, jumpDown: false };
+    }
+    sb.input = { x: input1.vx, y: input1.vy, jump: input1.jumpDown };
+    sb.input2 = { x: input2.vx, y: input2.vy, jump: input2.jumpDown };
+    sb.time = Math.max(0, (Number(sb.time) || 0) + step);
+    sb.steps = Math.max(0, Math.trunc(Number(sb.steps) || 0) + 1);
+    if (!ctrl || step <= 0) {
+      sb.jumpPrev = input1.jumpDown;
+      sb.jumpPrev2 = input2.jumpDown;
+      if (step > 0) this._stepSandboxRules(sb, step);
+      return true;
+    }
+    const active = this._activeScene(sb.scene);
+    const pos1 = this._stepSandboxBody(sb, active, ctrl, input1, 'jumpPrev', step);
+    let pos2 = null;
+    if (twoPlayers) pos2 = this._stepSandboxBody(sb, active, p2, input2, 'jumpPrev2', step);
+    else sb.jumpPrev2 = false;
+    const obj = findObjectById(active, ctrl.id);
+    const follow = normalizeCameraFollow(obj?.cameraFollow, DEFAULT_CAMERA_FOLLOW);
+    const camX = pos2 ? (pos1.x + pos2.x) / 2 : pos1.x;
+    const camY = pos2 ? (pos1.y + pos2.y) / 2 : pos1.y;
+    this._updateSandboxCamera(sb, camX, camY, follow, step);
     this._stepSandboxRules(sb, step);
     return true;
   }
@@ -1963,7 +2426,12 @@ export class BlankGame {
 
   // ---------- Guardado y API compatible con las herramientas ----------
   serialize() {
-    return { mode: PROJECT_MODE_BLANK, scene: this.getScene() };
+    return {
+      mode: PROJECT_MODE_BLANK,
+      scene: this.getScene(),
+      coop: this.coopEnabled,
+      actions2: this.getPlayer2Bindings(),
+    };
   }
 
   save() {
@@ -2004,8 +2472,6 @@ export class BlankGame {
   getSelectedItemDef() { return null; }
   selectHotbarSlot() {}
   cycleHotbar() {}
-  chooseDialogue() {}
-  closeDialogue() {}
   updateQuests() {}
   _ensureHotbar() {}
   setWeather(kind) { this.weather = { kind: String(kind || 'clear'), timer: 50 }; }

@@ -2,7 +2,7 @@
 // poder abrir la app aunque falle la red. Las peticiones normales van primero
 // a la red (para recibir siempre la última versión) y caen a la caché si no
 // hay conexión; /api, /ws y /saves no se cachean.
-const CACHE = 'probon-app-v2';
+const CACHE = 'void2d-app-v1';
 const CORE = [
   './',
   './index.html',
@@ -11,7 +11,9 @@ const CORE = [
   './styles.css',
   './theme-godot.css',
   './theme-probon.css',
-  './theme-aurora.css',
+  './theme-void.css',
+  './src/ui/horizon.svg',
+  './src/editor/tabs.js',
 ];
 
 self.addEventListener('install', (event) => {

@@ -1,4 +1,4 @@
-// Laboratorio visual de rigging y animación esquelética 2D de Probon.
+// Laboratorio visual de rigging y animación esquelética 2D de Void2D.
 // Editor de huesos, pintado de pesos, IK, timeline Bézier, eventos y poses.
 import { Skeleton, createDefaultSkeleton, QUANT } from '../animation/skeleton.js';
 import { localPointer } from '../ui/orientation.js';
@@ -1340,7 +1340,7 @@ export class RigLab {
     ctx.save();
     ctx.font = '9px monospace';
     ctx.fillStyle = 'rgba(233,245,238,0.65)';
-    ctx.fillText(`Probon RigLab · ${this.mode}`, 8, 14);
+    ctx.fillText(`Void2D RigLab · ${this.mode}`, 8, 14);
     if (this.mode === 'anim') {
       const clip = this.currentClip();
       ctx.fillStyle = '#f2b758';

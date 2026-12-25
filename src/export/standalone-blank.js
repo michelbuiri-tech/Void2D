@@ -3,10 +3,12 @@
 // sin Studio ni servidor de Probon. Incluye la página de inicio y el final.
 import { Engine } from '../engine.js';
 import { BlankGame, defaultBlankScene, normalizeBlankScene } from '../game/blank.js';
-import { normalizeActionBindings } from '../core/actions.js';
+import { normalizeActionBindings, normalizePlayer2Bindings } from '../core/actions.js';
 import { normalizeRuleGraphState } from '../core/visual-rules.js';
+import { normalizeDialogueLibrary } from '../core/dialogues.js';
 import { normalizeProjectExtensions, applyExtensionRuntime } from '../core/extensions.js';
 import { ScriptRuntime } from '../scripting/probon-script.js';
+import { createDialoguePanel } from '../ui/dialogue-panel.js';
 
 const WEB_GAME_FORMAT = 'probon-web-game';
 
@@ -69,6 +71,9 @@ export function normalizeExportedGameData(raw) {
   const rulesRaw = isExport ? (src.rules || src.graph) : (src.graph || src.rules);
   const rules = normalizeRuleGraphState(rulesRaw && typeof rulesRaw === 'object' ? rulesRaw : { nodes: [], edges: [], variables: {} });
   const actions = normalizeActionBindings(src.actions);
+  const coop = !!src.coop;
+  const actions2 = normalizePlayer2Bindings(src.actions2);
+  const dialogues = normalizeDialogueLibrary(src.dialogues || src.dialogueLibrary);
   const name = cleanText(src.name, 60) || 'Juego';
   const seed = Number.isFinite(Number(src.seed)) ? Math.trunc(Number(src.seed)) : 1337;
   const images = [];
@@ -108,6 +113,9 @@ export function normalizeExportedGameData(raw) {
     scene,
     rules,
     actions,
+    actions2,
+    coop,
+    dialogues,
     images,
     scripts: { engine: engineScript },
     extensions: normalizeProjectExtensions(src.extensions),
@@ -121,8 +129,11 @@ export function applyExportedProject(game, data, engine = null) {
   // que sus nodos visuales se reconozcan al montar las reglas.
   applyExtensionRuntime({ extState: data.extensions, engine: engine || null, game });
   game.setActionBindings(data.actions);
+  if (typeof game.setPlayer2Bindings === 'function') game.setPlayer2Bindings(data.actions2);
+  if (typeof game.setDialogues === 'function') game.setDialogues(data.dialogues);
   game.setRuleGraph(data.rules);
   game.applyScene(data.scene);
+  if (typeof game.setCoopEnabled === 'function') game.setCoopEnabled(!!data.coop, { ensurePlayer: false });
   const animations = [];
   for (const image of data.images || []) {
     for (const anim of image.animations || []) {
@@ -162,6 +173,29 @@ export function registerExportedImages(engine, images, imageElements) {
   }
   if (total > 0 && typeof engine.renderer?.refreshAtlas === 'function') engine.renderer.refreshAtlas();
   return total;
+}
+
+// Botón táctil de salto para un jugador local (1 o 2). El jugador 2 usa su
+// propio botón cuando el juego exportado incluye cooperativo local.
+export function createTouchJumpButton(doc, input, options = {}) {
+  if (!doc) return null;
+  const player = Number(options.player) === 2 ? 2 : 1;
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.id = options.id || (player === 2 ? 'exportJump2' : 'exportJump');
+  btn.className = `export-jump${player === 2 ? ' second' : ''}`;
+  btn.textContent = options.label || (player === 2 ? 'Saltar J2' : 'Saltar');
+  btn.setAttribute('aria-label', options.ariaLabel || (player === 2 ? 'Saltar jugador 2' : 'Saltar'));
+  const press = (e) => {
+    try { btn.setPointerCapture?.(e?.pointerId); } catch (err) { /* ignorar */ }
+    input?.virtualAction?.('jump', true, player);
+  };
+  const release = () => { input?.virtualAction?.('jump', false, player); };
+  btn.addEventListener('pointerdown', press);
+  btn.addEventListener('pointerup', release);
+  btn.addEventListener('pointercancel', release);
+  btn.addEventListener('lostpointercapture', release);
+  return btn;
 }
 
 export function createExportedGame(options = {}) {
@@ -233,6 +267,7 @@ export function createExportedGame(options = {}) {
       if (filled.size) sandbox.positions = filled;
     }
     sandbox.mode = 'game';
+    sandbox.skipDialogueStart = true;
     if (!game.attachTestSandbox(sandbox)) return false;
     visited.clear();
     if (Array.isArray(snapshot.visited)) {
@@ -509,25 +544,31 @@ export async function bootExportedGame(options = {}) {
       win.__probonSave = persistGame;
       win.__probonPause = pauseGame;
       win.__probonResume = resumeGame;
-      if (data.actions.jump.touch === 'button') {
-        jumpBtn = doc.createElement('button');
-        jumpBtn.type = 'button';
-        jumpBtn.id = 'exportJump';
-        jumpBtn.className = 'export-jump';
-        jumpBtn.textContent = 'Saltar';
-        jumpBtn.setAttribute('aria-label', 'Saltar');
-        const press = (e) => {
-          try { jumpBtn.setPointerCapture?.(e.pointerId); } catch (err) { /* ignorar */ }
-          engine?.input?.virtualAction?.('jump', true);
-        };
-        const release = () => { engine?.input?.virtualAction?.('jump', false); };
-        jumpBtn.addEventListener('pointerdown', press);
-        jumpBtn.addEventListener('pointerup', release);
-        jumpBtn.addEventListener('pointercancel', release);
-        jumpBtn.addEventListener('lostpointercapture', release);
-        (stage || doc.body).appendChild(jumpBtn);
+      const touchStage = stage || doc.body;
+      const dialoguePanel = createDialoguePanel({
+        doc,
+        engine,
+        getAtlas: () => engine?.atlas || null,
+        container: touchStage,
+        onAdvance: () => { try { controller.game.advanceDialogue(); } catch (err) { /* ignorar */ } },
+        onChoose: (index) => { try { controller.game.chooseDialogue(index); } catch (err) { /* ignorar */ } },
+      });
+      const p1Jump = data.actions.jump.touch === 'button';
+      const p2Jump = !!(data.coop && data.actions2 && data.actions2.jump && data.actions2.jump.touch === 'button');
+      if (p1Jump) {
+        jumpBtn = createTouchJumpButton(doc, engine.input, { player: 1 });
+        if (jumpBtn) touchStage.appendChild(jumpBtn);
       }
-      engine.addFrameListener((e, dt) => { controller.tick(dt); controller.update(); });
+      if (p2Jump) {
+        const jumpBtn2 = createTouchJumpButton(doc, engine.input, { player: 2 });
+        if (jumpBtn2) touchStage.appendChild(jumpBtn2);
+      }
+      if (stage) stage.classList.toggle('coop', p1Jump && p2Jump);
+      engine.addFrameListener((e, dt) => {
+        try { dialoguePanel?.update(controller.game.getDialogueState()); } catch (err) { /* ignorar */ }
+        controller.tick(dt);
+        controller.update();
+      });
       win.addEventListener('probon-error', (e) => {
         const first = String(e && e.detail || 'Error del juego').split('\n')[0];
         showToast(first);

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 240" fill="none">
+  <defs>
+    <radialGradient id="corona">
+      <stop offset=".24" stop-color="#fff"/>
+      <stop offset=".29" stop-color="#fff" stop-opacity=".7"/>
+      <stop offset=".37" stop-color="#fff" stop-opacity=".23"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity=".06"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="disc">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset=".27" stop-color="#888"/>
+      <stop offset=".44" stop-color="#eee"/>
+      <stop offset=".65" stop-color="white"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="bloom" x="-30%" y="-60%" width="160%" height="220%"><feGaussianBlur stdDeviation="7"/></filter>
+    <path id="lens" d="M-393 5 Q-142 -1 -104 -15 C-80 -22 -84 -98 -2 -98 S80 -25 108 -17 Q150 -5 382 4"/>
+    <path id="band" d="M-400 6 C-250 -5 -147 -15 -90 -6 Q-16 7 92 -8 C157 -16 291 -4 400 4 Q153 5 94 18 C38 29 -48 25 -109 14 Q-178 4 -400 6Z"/>
+  </defs>
+  <g transform="translate(409 127) rotate(-9)">
+    <ellipse rx="353" ry="197" fill="url(#corona)"/>
+    <g stroke="url(#disc)">
+      <use href="#lens" stroke-width="20" filter="url(#bloom)"/>
+      <use href="#lens" stroke-width="4"/>
+      <use href="#lens" transform="scale(1.09 1.08)" opacity=".47"/>
+      <use href="#lens" transform="scale(1.14 1.16)" opacity=".19"/>
+      <use href="#lens" transform="scale(1 -.86)" stroke-width="3" opacity=".8"/>
+      <ellipse rx="278" ry="35" opacity=".28"/>
+      <ellipse rx="316" ry="43" opacity=".14"/>
+    </g>
+    <circle r="83" fill="black" stroke="#fff" stroke-width="4"/>
+    <circle r="77" stroke="#999" stroke-width="1"/>
+    <circle r="87" stroke="white" stroke-width="9" opacity=".7" filter="url(#bloom)"/>
+    <use href="#band" fill="url(#disc)" filter="url(#bloom)"/>
+    <use href="#band" fill="url(#disc)"/>
+    <g stroke="url(#disc)">
+      <path d="M-398 7C-176 6 -92 37 24 31S200 6 365 5" stroke-width="2"/>
+      <path d="M-273 7C-137 13 -67 41 41 35S192 7 321 6" opacity=".55"/>
+      <path d="M-377 0Q-164 -20 -80 -11T87 -12Q166 -21 348 -2" stroke-width="1.5"/>
+      <path d="M-241 -5Q-156 -24 -76 -16M71 -16Q109 -29 227 -13" opacity=".8"/>
+    </g>
+    <path d="M-185 4Q-6 8 14 8L236 2Q85 7 24 12T-185 4M-95 9Q-18 25 97 11Q-6 28 -95 9" fill="#000" opacity=".45"/>
+  </g>
+</svg>

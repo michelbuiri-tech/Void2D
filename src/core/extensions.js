@@ -1,4 +1,4 @@
-// Extensiones locales de Probon: manifiestos versionados con compatibilidad
+// Extensiones locales de Void2D: manifiestos versionados con compatibilidad
 // declarada, registro local en el dispositivo, activación por proyecto y
 // puntos de extensión para componentes ECS, inspector y nodos visuales.
 // Los datos de una extensión desactivada se conservan y sus referencias
@@ -101,7 +101,7 @@ export function checkExtensionCompatibility(manifest, options = {}) {
   const apiVersion = Number.isFinite(Number(options.apiVersion)) ? Number(options.apiVersion) : EXTENSION_API_VERSION;
   const reasons = [];
   if (!manifest || typeof manifest !== 'object' || manifest.format !== EXTENSION_FORMAT) {
-    reasons.push('El manifiesto no tiene el formato de extensión de Probon.');
+    reasons.push('El manifiesto no tiene el formato de extensión de Void2D.');
     return { compatible: false, reasons };
   }
   const api = Number(manifest.apiVersion);
@@ -109,9 +109,9 @@ export function checkExtensionCompatibility(manifest, options = {}) {
     reasons.push(`API ${manifest.apiVersion ?? '?'} no compatible con la API ${apiVersion}.`);
   }
   const range = manifest.compatibility?.probon;
-  if (!range) reasons.push('La extensión no declara compatibilidad con Probon.');
+  if (!range) reasons.push('La extensión no declara compatibilidad con Void2D.');
   else if (!parseExtensionVersion(appVersion)) reasons.push(`Versión de app no válida: ${appVersion}.`);
-  else if (!extensionVersionSatisfies(appVersion, range)) reasons.push(`Requiere Probon ${range} y la app es ${appVersion}.`);
+  else if (!extensionVersionSatisfies(appVersion, range)) reasons.push(`Requiere Void2D ${range} y la app es ${appVersion}.`);
   return { compatible: reasons.length === 0, reasons };
 }
 
@@ -191,7 +191,7 @@ export function parseExtensionManifest(raw) {
   if (!parseExtensionVersion(version)) errors.push('La versión debe tener el formato x.y.z.');
   const compatRaw = src.compatibility && typeof src.compatibility === 'object' ? src.compatibility : null;
   const probonRange = compatRaw ? cleanText(compatRaw.probon, 60) : '';
-  if (!compatRaw || !probonRange) errors.push('Falta compatibility.probon con el rango de versiones de Probon compatible.');
+  if (!compatRaw || !probonRange) errors.push('Falta compatibility.probon con el rango de versiones de Void2D compatible.');
   else if (!parseRangeTokens(probonRange)) errors.push(`El rango de compatibilidad «${probonRange}» no es válido.`);
 
   const components = [];

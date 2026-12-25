@@ -2060,7 +2060,7 @@ export class SampleGame {
     choices.push({ label: 'Adiós', action: () => {} });
     let text;
     if (available.length) {
-      text = 'Bienvenido, forastero. Las tierras de Probon necesitan manos. ¿Aceptarás uno de mis encargos?';
+      text = 'Bienvenido, forastero. Las tierras de Void2D necesitan manos. ¿Aceptarás uno de mis encargos?';
     } else if (active.length) {
       text = 'Sigue tu misión. El diario de la izquierda te recuerda lo que falta. Cuando termines, tráeme la buena noticia.';
     } else {

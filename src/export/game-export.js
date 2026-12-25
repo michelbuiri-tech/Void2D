@@ -6,7 +6,7 @@ import { normalizeProjectMode, PROJECT_MODE_BLANK, PROJECT_MODE_COLONY } from '.
 import { normalizeResourceLibrary } from '../studio/resource-library.js';
 import { normalizeBlankScene, defaultBlankScene } from '../game/blank.js';
 import { findSceneByRef, findPrefabByRef, findPrefabCycle } from '../core/scene-tree.js';
-import { normalizeActionBindings, actionKeyLabel } from '../core/actions.js';
+import { normalizeActionBindings, normalizePlayer2Bindings, actionKeyLabel } from '../core/actions.js';
 import {
   normalizeRuleGraphState, validateRuleGraph, isRuleNodeKind, isRuleLikeKind,
   setExtensionRuleNodes, captureExtensionRuleNodes, restoreExtensionRuleNodes,
@@ -17,6 +17,7 @@ import {
 } from '../core/extensions.js';
 import { normalizeAutotileRules, defaultAutotileRules } from '../core/autotile.js';
 import { normalizeWangRules, defaultWangRules } from '../core/wang.js';
+import { normalizeDialogueLibrary, validateDialogueLibrary } from '../core/dialogues.js';
 import { normalizeMapPhysics } from '../core/map-defs.js';
 import { createData } from '../game/data.js';
 import { createAtlas } from '../render/atlas.js';
@@ -31,11 +32,12 @@ const BLANK_RUNTIME_MODULES = Object.freeze([
   'core/fixed.js', 'core/ecs.js', 'core/chunks.js', 'core/chunk-worker.js', 'core/input.js', 'core/profiler.js',
   'core/save.js', 'core/rng.js', 'core/worldgen.js', 'core/autotile.js', 'core/wang.js',
   'core/scene-tree.js', 'core/character.js', 'core/actions.js', 'core/visual-rules.js', 'core/extensions.js',
+  'core/dialogues.js',
   'render/atlas.js', 'render/renderer.js', 'render/particles.js',
   'game/blank.js', 'game/data.js',
   'studio/project-store.js', 'studio/project-mode.js',
   'scripting/probon-script.js',
-  'ui/orientation.js',
+  'ui/dialogue-panel.js', 'ui/orientation.js',
 ]);
 
 const COLONY_RUNTIME_MODULES = Object.freeze([
@@ -295,6 +297,9 @@ function collectBlankExport(project, options = {}) {
   const library = normalizeBlankScene(sourceScene);
   const graphRaw = normalizeRuleGraphState(project?.graph && typeof project.graph === 'object' ? project.graph : { nodes: [], edges: [], variables: {} });
   const actions = normalizeActionBindings(project?.actions);
+  const coop = !!project?.coop;
+  const actions2 = normalizePlayer2Bindings(project?.actions2);
+  const dialogueLibrary = normalizeDialogueLibrary(project?.dialogues);
   const resourceLib = normalizeResourceLibrary(project?.resources || null);
   const resourceItems = resourceLib.items;
   const engineCode = resolveEngineCode(project, resourceItems);
@@ -320,6 +325,21 @@ function collectBlankExport(project, options = {}) {
     if (!ref) continue;
     const target = findSceneByRef(library, ref);
     if (target) keepSceneIds.add(target.id);
+  }
+  // Las acciones de los diálogos también pueden cambiar de escena.
+  for (const dialogue of dialogueLibrary.dialogues) {
+    const actions = [];
+    for (const node of dialogue.nodes) {
+      if (node.kind === 'action') actions.push(...(node.actions || []));
+      if (node.kind === 'choice') {
+        for (const option of node.options || []) actions.push(...(option.actions || []));
+      }
+    }
+    for (const action of actions) {
+      if (!action || action.type !== 'change_scene' || !action.scene) continue;
+      const target = findSceneByRef(library, action.scene);
+      if (target) keepSceneIds.add(target.id);
+    }
   }
   if (engineCode.trim()) {
     const callRe = /\b(?:game\s*\.\s*)?(?:changeScene|setActiveScene)\s*\(([^)]*)\)/g;
@@ -450,6 +470,15 @@ function collectBlankExport(project, options = {}) {
       requireFrame(obj.frame, where);
       checkObjectRefs(obj, where);
     }
+    for (const layer of scene.backgroundLayers || []) {
+      const where = `Escena «${scene.name || scene.id}» · capa de fondo «${layer.id || layer.image || ''}»`;
+      requireFrame(layer.image, where);
+      if (typeof layer.imageResourceId === 'string' && layer.imageResourceId.trim()) {
+        const item = findResource(layer.imageResourceId, 'image');
+        if (item) markResource(item);
+        else missing.push({ kind: 'recurso', message: `${where}: la referencia imageResourceId="${layer.imageResourceId}" no existe entre los recursos del proyecto (imagen).` });
+      }
+    }
   }
   for (const prefab of sceneState.prefabs || []) {
     for (const obj of prefab.objects || []) {
@@ -457,6 +486,22 @@ function collectBlankExport(project, options = {}) {
       requireFrame(obj.frame, where);
       checkObjectRefs(obj, where);
     }
+  }
+  // Diálogos: retratos y escenas de sus acciones forman parte del paquete.
+  for (const dialogue of dialogueLibrary.dialogues) {
+    const where = `Diálogo «${dialogue.name || dialogue.id}»`;
+    for (const node of dialogue.nodes) {
+      if (node.kind === 'line' && node.portrait) {
+        requireFrame(node.portrait, `${where} · retrato de «${node.speaker || 'línea'}»`);
+      }
+    }
+  }
+  const dialogueValidation = validateDialogueLibrary(dialogueLibrary, {
+    scenes: allScenes.map((scene) => ({ id: scene.id, name: scene.name })),
+  });
+  for (const issue of dialogueValidation.issues || []) {
+    if (issue.severity === 'error') missing.push({ kind: 'diálogo', message: issue.message });
+    else warnings.push({ code: 'dialogo-aviso', message: issue.message });
   }
 
   // Resuelve cada frame: atlas base o recurso importado; si un recurso tiene
@@ -580,8 +625,18 @@ function collectBlankExport(project, options = {}) {
   if (initialScene && !initialScene.objects.some((obj) => obj.visible !== false)) {
     warnings.push({ code: 'escena-vacia', message: `La escena inicial «${initialScene.name}» no tiene objetos visibles.` });
   }
+  if (coop && initialScene) {
+    const visibleObjects = (initialScene.objects || []).filter((obj) => obj.visible !== false);
+    const p1 = initialScene.controlledId;
+    if (!visibleObjects.some((obj) => obj.id !== p1)) {
+      warnings.push({ code: 'coop-jugador2', message: `El cooperativo está activado pero la escena inicial «${initialScene.name}» no tiene un segundo objeto visible para el jugador 2.` });
+    }
+  }
   if ((sceneState.scenes || []).length < allScenes.length) {
     warnings.push({ code: 'escenas-sin-alcanzar', message: `Se incluyen ${sceneState.scenes.length} de ${allScenes.length} escenas: las demás no se alcanzan desde la escena inicial ni tienen transición.` });
+  }
+  if (dialogueLibrary.dialogues.length && !dialogueLibrary.dialogues.some((dialogue) => dialogue.startOnPlay)) {
+    warnings.push({ code: 'dialogo-sin-inicio', message: 'Hay diálogos pero ninguno está marcado como «Iniciar al jugar»; no se abrirán solos en el juego.' });
   }
 
   const data = {
@@ -595,6 +650,11 @@ function collectBlankExport(project, options = {}) {
     actions,
     images: imageEntries,
   };
+  if (coop) {
+    data.coop = true;
+    data.actions2 = actions2;
+  }
+  if (dialogueLibrary.dialogues.length) data.dialogues = dialogueLibrary;
   if (usedExtState.active.length) data.extensions = usedExtState;
   if (options.persist) data.persist = true;
   if (engineCode.trim()) data.scripts = { engine: engineCode };
@@ -602,7 +662,7 @@ function collectBlankExport(project, options = {}) {
   if (fontEntries.length) data.fonts = fontEntries;
   if (extraScriptEntries.length) data.resourceScripts = extraScriptEntries;
 
-  const controls = blankControlsText(actions);
+  const controls = blankControlsText(actions, { coop, actions2 });
   const summary = {
     name, mode: PROJECT_MODE_BLANK,
     slug,
@@ -617,6 +677,7 @@ function collectBlankExport(project, options = {}) {
     fonts: fontEntries.length,
     scripts: (engineCode.trim() ? 1 : 0) + extraScriptEntries.length,
     rules: exportedRules.nodes.length,
+    dialogues: dialogueLibrary.dialogues.length,
     extensions: usedExtState.active.length,
     completion: sceneState.scenes.length > 1 ? 'all-scenes' : 'open',
     controls,
@@ -625,7 +686,7 @@ function collectBlankExport(project, options = {}) {
   return { mode: PROJECT_MODE_BLANK, name, slug, seed, data, assets, missing, warnings, summary, controls };
 }
 
-function blankControlsText(actions) {
+function blankControlsText(actions, options = {}) {
   const names = (list) => (Array.isArray(list) ? list : []).map((code) => actionKeyLabel(code)).filter(Boolean).join(' / ');
   const move = [
     names(actions.left?.keys), names(actions.right?.keys),
@@ -635,7 +696,20 @@ function blankControlsText(actions) {
   const touch = actions.jump?.touch === 'button'
     ? ' En pantalla táctil arrastra en la mitad izquierda y pulsa Saltar.'
     : ' En pantalla táctil arrastra en la mitad izquierda del juego.';
-  return `Mover: ${move || 'flechas'}${jump ? ` · Saltar: ${jump}` : ''}.${touch}`;
+  let text = `Mover: ${move || 'flechas'}${jump ? ` · Saltar: ${jump}` : ''}.${touch}`;
+  if (options.coop) {
+    const a2 = options.actions2 || {};
+    const move2 = [
+      names(a2.left?.keys), names(a2.right?.keys),
+      names(a2.up?.keys), names(a2.down?.keys),
+    ].filter(Boolean).join(' / ');
+    const jump2 = names(a2.jump?.keys);
+    const touch2 = a2.jump?.touch === 'button'
+      ? ' En pantalla táctil: jugador 1 en la mitad izquierda y jugador 2 en la derecha, cada uno con su botón Saltar.'
+      : ' En pantalla táctil: jugador 1 en la mitad izquierda y jugador 2 en la derecha.';
+    text += ` Jugador 2: mover ${move2 || 'IJKL'}${jump2 ? ` · saltar ${jump2}` : ''}.${touch2}`;
+  }
+  return text;
 }
 
 function collectColonyExport(project, options = {}) {
@@ -807,6 +881,24 @@ button{font:inherit;color:inherit;cursor:pointer}
 .export-complete p{margin:0 0 16px;color:var(--muted);font-size:13px}
 .export-error{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);z-index:90;max-width:92vw;margin:0;padding:10px 14px;border-radius:12px;background:rgba(60,16,16,.94);border:1px solid rgba(255,140,140,.5);color:#ffd6d6;font-size:12px;text-align:center}
 .export-jump{position:absolute;right:18px;bottom:26px;z-index:20;width:86px;height:86px;border-radius:50%;border:1.5px solid var(--border);background:rgba(10,34,27,.82);color:var(--ink);font-size:12px;font-weight:800;touch-action:none;user-select:none;-webkit-user-select:none}
+.export-stage.coop .export-jump{right:auto;left:18px}
+.export-stage.coop .export-jump.second{left:auto;right:18px}
+.blank-dialogue-panel{position:absolute;left:50%;bottom:calc(max(12px,env(safe-area-inset-bottom)) + 108px);transform:translateX(-50%);width:min(620px,calc(100% - 20px));z-index:30;max-height:min(46vh,320px);overflow:auto;touch-action:manipulation}
+.blank-dialogue-panel.hidden{display:none!important}
+.blank-dialogue-panel .dialogue-box{display:flex;gap:10px;padding:10px;border-radius:12px;background:rgba(10,20,17,.96);border:1px solid var(--border);box-shadow:0 14px 40px rgba(0,0,0,.5);color:var(--ink)}
+.blank-dialogue-panel .dialogue-portrait-wrap{flex:0 0 auto;width:88px;height:88px;border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);display:grid;place-items:center;align-self:flex-end}
+.blank-dialogue-panel .dialogue-portrait-wrap.hidden{display:none!important}
+.blank-dialogue-panel .dialogue-portrait{width:100%;height:100%;display:block;image-rendering:pixelated}
+.blank-dialogue-panel .dialogue-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:7px}
+.blank-dialogue-panel .dialogue-head{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.blank-dialogue-panel .dialogue-head strong{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+.blank-dialogue-panel .dialogue-head .muted{color:var(--muted);font-size:10px}
+.blank-dialogue-panel p{margin:0;line-height:1.5;font-size:15px;white-space:pre-wrap}
+.blank-dialogue-panel .dialogue-choices{display:flex;flex-direction:column;gap:6px}
+.blank-dialogue-panel .dialogue-choices.hidden{display:none!important}
+.blank-dialogue-panel .dialogue-choice{text-align:left;min-height:44px;padding:9px 12px;font-size:14px;border-radius:9px;border:1px solid var(--border);background:rgba(255,255,255,.05);color:var(--ink)}
+.blank-dialogue-panel .dialogue-continue{align-self:flex-end;min-height:42px;padding:8px 16px;border-radius:9px;border:0;background:var(--accent);color:#04170f;font-weight:800;font-size:13px}
+.blank-dialogue-panel .dialogue-continue.hidden{display:none!important}
 .export-toast{position:fixed;left:50%;top:18px;transform:translateX(-50%);z-index:80;padding:8px 14px;border-radius:10px;background:rgba(10,34,27,.95);border:1px solid rgba(121,221,178,.45);font-size:12px;max-width:90vw;text-align:center}
 @media (hover:hover) and (pointer:fine){.export-jump{display:none}}
 .colony-hud{position:absolute;inset:0;pointer-events:none;font-size:12px}
@@ -850,6 +942,9 @@ button{font:inherit;color:inherit;cursor:pointer}
 .ch-toast,.ch-subtitle{position:absolute;left:50%;transform:translateX(-50%);padding:6px 10px;border-radius:8px;background:rgba(0,0,0,.72);font-size:11px;max-width:80%;text-align:center}
 .ch-toast{top:46px}
 .ch-subtitle{bottom:150px}
+.export-landing,.export-complete{filter:grayscale(1);overflow:auto;background:radial-gradient(ellipse at top,#222,#000 75%)}
+.export-card,.export-complete .export-panel{max-height:100%;overflow:auto;border-radius:12px;background:#101010;border-color:#393939}
+.export-start{background:white;color:black;border:0;border-radius:7px;padding:8px 26px;min-height:40px;font-size:15px}
 `;
 }
 
@@ -864,14 +959,14 @@ function buildIndexHtml(model) {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#04110d">
+  <meta name="theme-color" content="#000000">
   <title>${title}</title>
   <style>${webGameStyles()}</style>
 </head>
 <body>
   <section id="exportLanding" class="export-landing">
     <div class="export-card">
-      <p class="export-kicker">Juego web · Probon</p>
+      <p class="export-kicker">Juego web · Void2D</p>
       <h1>${title}</h1>
       <p class="export-sub">${escapeHtml(subtitle)}</p>
       <div class="export-controls"><strong>Controles</strong><p>${controls}</p></div>
@@ -905,18 +1000,18 @@ function buildGameJs(model) {
 
 function buildReadme(model) {
   const lines = [
-    `${model.name} · juego web independiente de Probon`,
+    `${model.name} · juego web independiente de Void2D`,
     '',
     'Para jugar: sirve esta carpeta con cualquier servidor estático limpio, por ejemplo:',
     '  python3 -m http.server 8080',
     'y abre http://localhost:8080/ en el navegador.',
     '',
-    'No necesita el servidor de Probon ni conexión a internet: todas las escenas, recursos y el runtime del motor están en esta carpeta.',
+    'No necesita el servidor de Void2D ni conexión a internet: todas las escenas, recursos y el runtime del motor están en esta carpeta.',
     '',
     'Contenido:',
     '  index.html  página de inicio y escenario del juego',
     '  game.js     arranque del juego (módulos ES)',
-    '  game.json   escenas, reglas, acciones y recursos usados',
+    '  game.json   escenas, reglas, diálogos, acciones y recursos usados',
     '  runtime/    módulos del motor copiados para el juego',
   ];
   if (model.assets.length) lines.push(`  assets/     ${model.assets.length} recurso(s) usados por el juego`);
@@ -924,7 +1019,7 @@ function buildReadme(model) {
   if (model.mode === PROJECT_MODE_BLANK && model.summary.completion === 'all-scenes') {
     lines.push('El juego se completa al visitar todas las escenas incluidas.');
   }
-  lines.push('', 'Generado con Probon. No incluye Studio, claves de IA ni partidas de otros proyectos.');
+  lines.push('', 'Generado con Void2D. No incluye Studio, claves de IA ni partidas de otros proyectos.');
   return `${lines.join('\n')}\n`;
 }
 

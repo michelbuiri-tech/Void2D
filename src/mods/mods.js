@@ -1,10 +1,10 @@
-// Gestor de mods de Probon por capas. Cada mod tiene su propio runtime de
+// Gestor de mods de Void2D por capas. Cada mod tiene su propio runtime de
 // ProbonScript, su archivo lógico y validación con errores por línea.
 import { ScriptRuntime, ScriptSyntaxError, ScriptRuntimeError } from '../scripting/probon-script.js';
 
 export const BUILTIN_MOD_ID = 'baya-lunar';
 
-export const BUILTIN_MOD_SOURCE = `// Mod de ejemplo de Probon: añade una baya lunar, una receta de hoguera,
+export const BUILTIN_MOD_SOURCE = `// Mod de ejemplo de Void2D: añade una baya lunar, una receta de hoguera,
 // una misión y una pequeña mecánica nocturna con scripting real.
 defineItem("lunaBerry", "Baya lunar", 0x8fc7ff, "food", 18, 1);
 defineRecipe("lunaBerry", 1, "campfire", "berry", 2, "mushroom", 1);

@@ -23,7 +23,7 @@ rm -rf "$OUT"
 mkdir -p "$OUT/assets/www" "$OUT/gen" "$OUT/classes" "$OUT/dex" "$OUT/dist"
 
 # Archivos web que van dentro de la APK (la app funciona sin servidor).
-cp "$ROOT/index.html" "$ROOT/styles.css" "$ROOT/theme-godot.css" "$ROOT/theme-probon.css" "$ROOT/theme-aurora.css" \
+cp "$ROOT/index.html" "$ROOT/styles.css" "$ROOT/theme-godot.css" "$ROOT/theme-probon.css" "$ROOT/theme-void.css" \
    "$ROOT/icon.svg" "$ROOT/manifest.webmanifest" "$ROOT/sw.js" "$OUT/assets/www/"
 cp -R "$ROOT/src" "$OUT/assets/www/src"
 

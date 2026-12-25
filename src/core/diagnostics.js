@@ -64,7 +64,7 @@ export class ErrorLocator {
     if (m.includes('shader') || m.includes('glsl') || m.includes('program')) return 'El shader no compiló: revisa el uniform/layout en src/render/renderer.js.';
     if (m.includes('frame') || m.includes('framebuffer')) return 'Fallo de render target: vuelve a llamar a engine.resize() o baja la calidad.';
     if (m.includes('import') || m.includes('module') || m.includes('fetch')) return 'Fallo de carga de un módulo: revisa la ruta relativa y que el servidor Node esté activo.';
-    if (m.includes('identificador no definido') || m.includes('no definida')) return 'Variable inexistente en ProbonScript: revisa el nombre y que se haya declarado antes.';
+    if (m.includes('identificador no definido') || m.includes('no definida')) return 'Variable inexistente en VoidScript: revisa el nombre y que se haya declarado antes.';
     if (m.includes('límite de pasos') || m.includes('bucle')) return 'Posible bucle infinito en un script o mod: añade una condición de salida.';
     if (m.includes('json')) return 'JSON inválido: revisa comas, comillas y llaves en el editor de datos/importación.';
     if (m.includes('mod')) return 'El mod no cargó: revisa el número de línea en el editor Script y aplica de nuevo.';

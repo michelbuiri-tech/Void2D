@@ -1203,7 +1203,7 @@ function serveApkDownload(req, res) {
   fs.readFile(path.join(ROOT, 'downloads', 'probon-android-apk.json'), 'utf8', (err, text) => {
     if (err) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('404 · Probon');
+      res.end('404 · Void2D');
       return;
     }
     let data = null;
@@ -1213,7 +1213,7 @@ function serveApkDownload(req, res) {
     try { buffer = b64 ? Buffer.from(b64, 'base64') : null; } catch (decodeErr) { buffer = null; }
     if (!buffer || !buffer.length) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('404 · Probon');
+      res.end('404 · Void2D');
       return;
     }
     res.writeHead(200, {
@@ -1257,7 +1257,7 @@ const server = http.createServer((req, res) => {
   // Los guardados de sala no se sirven por HTTP: sólo los lee el servidor.
   if (pathname === '/saves' || pathname.startsWith('/saves/')) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-    res.end('404 · Probon');
+    res.end('404 · Void2D');
     return;
   }
   if (pathname === '/') pathname = '/index.html';
@@ -1268,7 +1268,7 @@ const server = http.createServer((req, res) => {
   fs.stat(candidate, (err, st) => {
     if (err || !st.isFile()) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('404 · Probon');
+      res.end('404 · Void2D');
       return;
     }
     const ext = path.extname(candidate).toLowerCase();

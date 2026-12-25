@@ -1,4 +1,4 @@
-// Skeleton2D de Probon: huesos, FK, IK (TwoBone, CCDIK, FABRIK), slots,
+// Skeleton2D de Void2D: huesos, FK, IK (TwoBone, CCDIK, FABRIK), slots,
 // mallas con pesos, clips con curvas Bézier/Hermite, eventos y poses.
 // Las transformaciones globales se cuantizan para que el runtime sea estable.
 export const QUANT = 4096;
@@ -51,7 +51,7 @@ function quantizePose(pose) {
 }
 
 export class Skeleton {
-  constructor(name = 'Probon') {
+  constructor(name = 'Void2D') {
     this.name = name;
     this.bones = [];
     this.byId = new Map();
@@ -626,7 +626,7 @@ export class Skeleton {
 
   static fromJSON(data) {
     if (!data || typeof data !== 'object') throw new Error('JSON de esqueleto inválido');
-    const sk = new Skeleton(data.name || 'Probon');
+    const sk = new Skeleton(data.name || 'Void2D');
     for (const b of data.bones || []) {
       sk.addBone({
         id: b.id, name: b.name, parent: b.parent, x: b.x, y: b.y,
@@ -721,7 +721,7 @@ export class Skeleton {
 
 // Esqueleto de ejemplo: humanoide 2D con brazo IK y clip de ataque.
 export function createDefaultSkeleton() {
-  const sk = new Skeleton('Guardián de Probon');
+  const sk = new Skeleton('Guardián de Void2D');
   sk.addBone({ id: 'torso', name: 'Torso', parent: null, x: 0, y: 0, rotation: -Math.PI / 2, length: 58, color: '#7be0bd' });
   sk.addBone({ id: 'head', name: 'Cabeza', parent: 'torso', x: 58, y: 0, rotation: 0, length: 26, color: '#ffd58f' });
   sk.addBone({ id: 'arm_upper', name: 'Brazo superior', parent: 'torso', x: 48, y: 12, rotation: 2.15, length: 28, color: '#ffad7a' });

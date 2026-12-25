@@ -1,9 +1,9 @@
 {
-  "name": "probon",
+  "name": "void2d",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Probon: motor 2D determinista con editor visual, rigging esquelético y juego de ejemplo.",
+  "description": "Void2D: motor 2D determinista con editor visual, rigging esquelético y juego de ejemplo.",
   "scripts": {
     "start": "node server.mjs"
   }

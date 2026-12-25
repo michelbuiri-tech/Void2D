@@ -178,7 +178,7 @@ const COMMAND_DEFS = {
   },
   set_theme: {
     summary: 'Aplica un tema visual de la UI.',
-    args: { theme: 'bosque|ambar|oceano|contraste' },
+    args: { theme: 'void|bosque|ambar|oceano|contraste' },
     example: { command: 'set_theme', args: { theme: 'oceano' } },
     run(bridge, a) {
       const ui = bridge.studio?.ui;
@@ -362,14 +362,14 @@ const COMMAND_DEFS = {
     },
   },
   write_code: {
-    summary: 'Escribe código ProbonScript en Studio → IA → Código del motor (sin ejecutarlo).',
-    args: { code: 'texto ProbonScript', append: 'boolean opcional: añade al final' },
+    summary: 'Escribe código VoidScript en Studio → IA → Código del motor (sin ejecutarlo).',
+    args: { code: 'texto VoidScript', append: 'boolean opcional: añade al final' },
     example: { command: 'write_code', args: { code: 'game.setTimeOfDay(0.9);\ngame.addItem("berry", 5);' } },
     run(bridge, a) {
       const runner = bridge.engineCode;
       if (!runner?.setCode) return { ok: false, message: 'Código del motor no disponible.' };
       const code = text(a.code, 20000);
-      if (!code) return { ok: false, message: 'write_code necesita args.code con el código ProbonScript.' };
+      if (!code) return { ok: false, message: 'write_code necesita args.code con el código VoidScript.' };
       const prev = runner.getCode();
       const source = a.append && prev.trim() ? `${prev}\n${code}` : code;
       const res = runner.setCode(source);
@@ -377,8 +377,8 @@ const COMMAND_DEFS = {
     },
   },
   run_code: {
-    summary: 'Ejecuta código ProbonScript dentro del motor. Si args.code viene, lo escribe antes en Código del motor.',
-    args: { code: 'texto ProbonScript opcional; si falta ejecuta el código escrito en el editor' },
+    summary: 'Ejecuta código VoidScript dentro del motor. Si args.code viene, lo escribe antes en Código del motor.',
+    args: { code: 'texto VoidScript opcional; si falta ejecuta el código escrito en el editor' },
     example: { command: 'run_code', args: { code: 'game.setTimeOfDay(0.9);\ngame.addItem("berry", 5);\nprint("noche", game.timeOfDay);' } },
     run(bridge, a) {
       const runner = bridge.engineCode;
@@ -421,37 +421,37 @@ export const AI_ROLES = {
   creador: {
     name: 'Creador sin código',
     summary: 'Crea ítems, recetas, misiones, mapa, UI, shaders y pruebas desde órdenes.',
-    prompt: 'Eres el creador de juegos de Probon. Traduce cada orden en cambios reales del juego usando los comandos permitidos; no pidas al usuario programar.',
+    prompt: 'Eres el creador de juegos de Void2D. Traduce cada orden en cambios reales del juego usando los comandos permitidos; no pidas al usuario programar.',
     commands: Object.keys(COMMAND_DEFS),
   },
   programador: {
     name: 'Programador del motor',
-    summary: 'Escribe y ejecuta código ProbonScript dentro del motor.',
-    prompt: 'Eres el programador del motor 2D Probon. Escribes código ProbonScript que se ejecuta dentro del motor real (game, engine, studio) y usas write_code y run_code para guardarlo y ejecutarlo.',
+    summary: 'Escribe y ejecuta código VoidScript dentro del motor.',
+    prompt: 'Eres el programador del motor 2D Void2D. Escribes código VoidScript que se ejecuta dentro del motor real (game, engine, studio) y usas write_code y run_code para guardarlo y ejecutarlo.',
     commands: ['write_code', 'run_code', 'run_tests', 'diagnose', 'optimize', 'save', 'play'],
   },
   director: {
     name: 'Director de juego',
     summary: 'Ítems, recetas, misiones, clima, colonos y enemigos.',
-    prompt: 'Eres el director de diseño de Probon. Crea y equilibra contenido jugable: ítems, recetas, misiones, clima, colonos y enemigos.',
+    prompt: 'Eres el director de diseño de Void2D. Crea y equilibra contenido jugable: ítems, recetas, misiones, clima, colonos y enemigos.',
     commands: ['create_item', 'create_recipe', 'create_quest', 'give_item', 'set_weather', 'set_time', 'create_colonist', 'spawn_enemy', 'save', 'play'],
   },
   artista: {
     name: 'Artista 2D',
     summary: 'Galería pixel, tema de UI, calidad y Shader Graph.',
-    prompt: 'Eres el artista 2D de Probon. Pinta sprites en la galería pixel, ajusta el tema visual, la calidad de render y las plantillas de Shader Graph.',
+    prompt: 'Eres el artista 2D de Void2D. Pinta sprites en la galería pixel, ajusta el tema visual, la calidad de render y las plantillas de Shader Graph.',
     commands: ['paint_sprite', 'set_shader', 'set_theme', 'set_quality', 'save', 'play'],
   },
   arquitecto: {
     name: 'Arquitecto de mundo',
     summary: 'Tiles, autotiling, Wang y edificios.',
-    prompt: 'Eres el arquitecto de mundo de Probon. Pinta terrenos, configura autotiling y Wang de dos bordes y coloca edificios jugables.',
+    prompt: 'Eres el arquitecto de mundo de Void2D. Pinta terrenos, configura autotiling y Wang de dos bordes y coloca edificios jugables.',
     commands: ['set_tile', 'set_autotile', 'set_wang', 'place_building', 'create_colonist', 'save', 'play'],
   },
   probador: {
     name: 'Probador y optimizador',
     summary: 'Pruebas, diagnóstico y optimización a 60 FPS.',
-    prompt: 'Eres el probador de Probon. Ejecuta pruebas, localiza incidencias y aplica el optimizador para mantener 60 FPS.',
+    prompt: 'Eres el probador de Void2D. Ejecuta pruebas, localiza incidencias y aplica el optimizador para mantener 60 FPS.',
     commands: ['run_tests', 'diagnose', 'optimize', 'save', 'play'],
   },
 };
@@ -518,7 +518,7 @@ export class AIBridge {
     let player = null;
     try { player = g?._entityTile?.(g.playerId) || null; } catch (err) { player = null; }
     return {
-      proyecto: this.studio?.projectName || 'Probon',
+      proyecto: this.studio?.projectName || 'Void2D',
       jugador: player,
       clima: g?.weather?.kind || null,
       hora: g?.timeOfDay !== undefined ? Number((g.timeOfDay * 24).toFixed(1)) : null,
@@ -544,7 +544,7 @@ export class AIBridge {
   buildSystemPrompt(roleId) {
     const role = this.getRole(roleId);
     const lines = [
-      `Actúa como "${role.name}" dentro del motor 2D Probon.`,
+      `Actúa como "${role.name}" dentro del motor 2D Void2D.`,
       role.prompt,
       'Debes ordenar cambios al motor usando SOLO los comandos permitidos; no pidas al usuario programar ni editar archivos.',
       'Responde SIEMPRE con un único JSON válido, sin markdown ni texto fuera del JSON, con esta forma exacta:',
@@ -558,8 +558,8 @@ export class AIBridge {
       if (!c) continue;
       lines.push(`- ${id}: ${c.summary} args=${JSON.stringify(c.args)} ejemplo=${JSON.stringify(c.example)}`);
     }
-    lines.push('Código dentro del motor: el usuario escribe ProbonScript en Studio → IA → Código del motor. Usa write_code para guardar código en ese editor y run_code para ejecutarlo en el motor real (game, engine, studio). Si run_code lleva args.code, ese código se escribe antes de ejecutarse; si lo omite, ejecuta el que ya está en el editor.');
-    lines.push('Lenguaje ProbonScript: let/const, fn(a, b) { ... }, if/else, while, for, return, print(...), on("tick", fn() { ... }), objetos {clave: valor} y listas [...]. Globals disponibles: game, engine, studio, editor, graph, gallery, shaderGraph, optimizer, diagnostics, ui, audio, mods, player(), toast(msg). Llama métodos con punto: game.setTimeOfDay(0.9); game.setWeather("storm"); game.addItem("berry", 5); game.playerEnergy = 100; engine.camera.x = 12; graph.addNode("Nodo", "custom"); toast("hola");');
+    lines.push('Código dentro del motor: el usuario escribe VoidScript en Studio → IA → Código del motor. Usa write_code para guardar código en ese editor y run_code para ejecutarlo en el motor real (game, engine, studio). Si run_code lleva args.code, ese código se escribe antes de ejecutarse; si lo omite, ejecuta el que ya está en el editor.');
+    lines.push('Lenguaje VoidScript: let/const, fn(a, b) { ... }, if/else, while, for, return, print(...), on("tick", fn() { ... }), objetos {clave: valor} y listas [...]. Globals disponibles: game, engine, studio, editor, graph, gallery, shaderGraph, optimizer, diagnostics, ui, audio, mods, player(), toast(msg). Llama métodos con punto: game.setTimeOfDay(0.9); game.setWeather("storm"); game.addItem("berry", 5); game.playerEnergy = 100; engine.camera.x = 12; graph.addNode("Nodo", "custom"); toast("hola");');
     lines.push('Cuando el usuario pida código o una mecánica nueva, devuélvela con run_code y args.code (código completo, ejecutable y sin marcas de markdown dentro del string); tú la escribes y el motor la ejecuta, no pidas al usuario programar.');
     lines.push('Contexto actual del motor (no lo repitas entero en reply):');
     lines.push(JSON.stringify(this.context()));
@@ -578,7 +578,7 @@ export class AIBridge {
     const role = this.getRole(roleId);
     const order = text(task, 1000) || 'Crea contenido inicial para el juego usando las herramientas del motor.';
     const parts = [
-      `[Probon · Puente IA · ${provider.name} · rol: ${role.name}]`,
+      `[Void2D · Puente IA · ${provider.name} · rol: ${role.name}]`,
       this.buildSystemPrompt(roleId),
       '',
       `Orden del usuario: ${order}`,
@@ -612,11 +612,11 @@ export class AIBridge {
         }),
       });
     } catch (err) {
-      throw new Error('No hay servidor Probon para la conexión directa; usa el prompt manual.');
+      throw new Error('No hay servidor Void2D para la conexión directa; usa el prompt manual.');
     }
     void role;
     let data = null;
-    try { data = await res.json(); } catch (err) { throw new Error(`El servidor Probon respondió ${res.status} sin JSON.`); }
+    try { data = await res.json(); } catch (err) { throw new Error(`El servidor Void2D respondió ${res.status} sin JSON.`); }
     if (!data || !data.ok) {
       throw new Error(data?.message || data?.error || 'La IA externa no está configurada en el servidor.');
     }

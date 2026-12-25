@@ -38,7 +38,7 @@ export class AudioSystem {
       this.musicTimer = setInterval(this._scheduleMusic, 40);
       if (this.musicEnabled) this._applyMusicMood();
     } catch (err) {
-      console.warn('Probon audio:', err);
+      console.warn('Void2D audio:', err);
       this.ctx = null;
       this.ready = false;
     }

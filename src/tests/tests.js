@@ -15,7 +15,8 @@ import { UISystem } from '../ui/ui.js';
 import { createDefaultShaderGraph, compileShaderGraph, ShaderGraph } from '../studio/shader-graph.js';
 import { validateExternalAtlas, gridAtlas, importAtlasSheet } from '../editor/importers.js';
 import { createAtlas } from '../render/atlas.js';
-import { Renderer } from '../render/renderer.js';
+import { Renderer, TILE_PX } from '../render/renderer.js';
+import { SCENE_BACKGROUND_LAYERS_LIMIT, SCENE_LAYER_SPEED_MIN, SCENE_LAYER_SPEED_MAX } from '../core/scene-tree.js';
 import {
   RULE_NODE_TYPES, RULE_NODE_KIND_LIST, defaultRuleConfig, normalizeRuleConfig, normalizeRuleGraphState,
   validateRuleGraph, VisualRuleRuntime, ruleNodeSummary,
@@ -49,7 +50,8 @@ import {
   DEFAULT_CHARACTER, DEFAULT_COLLIDER, DEFAULT_CAMERA_FOLLOW,
 } from '../core/character.js';
 import {
-  PROJECT_ACTIONS, normalizeActionBindings, defaultProjectActions, actionKeyLabel, gamepadButtonLabel,
+  PROJECT_ACTIONS, normalizeActionBindings, defaultProjectActions, defaultProjectActions2,
+  normalizePlayer2Bindings, actionKeyLabel, gamepadButtonLabel,
 } from '../core/actions.js';
 import {
   ResourceLibrary, defaultResourceLibrary, normalizeResourceLibrary, collectResourceUsages,
@@ -62,6 +64,12 @@ import {
   SampleGame, SPECTATE_BLEND_S, SPECTATE_ZOOM_MIN, SPECTATE_ZOOM_MAX, SPECTATE_ZOOM_STEP,
 } from '../game/sample.js';
 import { BlankGame, defaultBlankScene, normalizeBlankScene, BLANK_MOVE_SPEED, BLANK_BACKGROUND_DEFAULT } from '../game/blank.js';
+import {
+  normalizeDialogueLibrary, emptyDialogueLibrary, createDefaultDialogue, createDialogueNode,
+  DialogueRuntime, initialDialogueId, dialogueVariables, dialogueSummary, validateDialogueLibrary,
+} from '../core/dialogues.js';
+import { DialogueEditor } from '../studio/dialogue-editor.js';
+import { createDialoguePanel, drawDialoguePortrait } from '../ui/dialogue-panel.js';
 import { createData } from '../game/data.js';
 import {
   PROJECT_MODE_BLANK, PROJECT_MODE_COLONY, normalizeProjectMode, projectModeLabel,
@@ -125,7 +133,7 @@ import {
   DESKTOP_PROFILES, defaultDesktopConfig, normalizeDesktopConfig, buildGameDesktopProject,
 } from '../export/desktop-export.js';
 import { readZipEntries } from '../export/zip.js';
-import { normalizeExportedGameData, createExportedGame } from '../export/standalone-blank.js';
+import { normalizeExportedGameData, createExportedGame, createTouchJumpButton } from '../export/standalone-blank.js';
 import {
   EXTENSION_FORMAT, EXTENSION_MANIFEST_VERSION, EXTENSION_API_VERSION, EXTENSION_STORAGE_KEY,
   parseExtensionVersion, compareExtensionVersions, extensionVersionSatisfies, checkExtensionCompatibility,
@@ -402,7 +410,7 @@ export function runTests(engine = null, game = null) {
     return loaded && loaded.v === 3 && loaded.seed === 9 ? true : 'guardado/carga falló';
   });
 
-  test('lenguaje ProbonScript: expresiones, tipos y funciones', () => {
+  test('lenguaje VoidScript: expresiones, tipos y funciones', () => {
     const rt = new ScriptRuntime({});
     const out = rt.run(`
       let x: int = 2;
@@ -414,7 +422,7 @@ export function runTests(engine = null, game = null) {
     return out === 9 ? true : `resultado ${String(out)}`;
   });
 
-  test('lenguaje ProbonScript: constructor y __proto__ no escapan del script', () => {
+  test('lenguaje VoidScript: constructor y __proto__ no escapan del script', () => {
     const rt = new ScriptRuntime({ game: { timeOfDay: 0.5 } });
     let blocked = 0;
     for (const code of ['let a = game.constructor;', 'let b = game["__proto__"];', 'game.constructor = 1;']) {
@@ -425,7 +433,7 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
-  test('depurador ProbonScript: puntos de interrupción por archivo y línea, pila, locales y paso a paso', () => {
+  test('depurador VoidScript: puntos de interrupción por archivo y línea, pila, locales y paso a paso', () => {
     const code = [
       'fn puntuar(aciertos, bonus) {',
       '  let total = aciertos * 10;',
@@ -1331,7 +1339,7 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
-  test('código del motor: ejecuta ProbonScript, hooks y errores por línea', () => {
+  test('código del motor: ejecuta VoidScript, hooks y errores por línea', () => {
     const storage = memoryStorage();
     const fakeGame = { playerEnergy: 10, countItem: () => 0 };
     const ec = new EngineCode({ storage, game: fakeGame });
@@ -4858,7 +4866,7 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
-  test('escenas: ProbonScript cambia escena sin duplicar entidades, cámara ni eventos y sobrevive a recargar', () => {
+  test('escenas: VoidScript cambia escena sin duplicar entidades, cámara ni eventos y sobrevive a recargar', () => {
     const makeEngine = () => {
       const ecs = new ECS(64);
       ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
@@ -4912,10 +4920,10 @@ export function runTests(engine = null, game = null) {
     const scriptState = { ticks: 0 };
     const rt = new ScriptRuntime({ game, state: scriptState });
     rt.run('on("tick", fn() { state.ticks = state.ticks + 1; });');
-    if (rt.hooks.length !== 1) return 'el hook de ProbonScript no se registró';
+    if (rt.hooks.length !== 1) return 'el hook de VoidScript no se registró';
     const code = new EngineCode({ game, storage: memoryStorage() });
     let res = code.run('changeScene("Nivel");');
-    if (!res.ok || res.rawValue !== true) return `ProbonScript no cambió de escena: ${res.error?.message || res.value}`;
+    if (!res.ok || res.rawValue !== true) return `VoidScript no cambió de escena: ${res.error?.message || res.value}`;
     if (sceneEvents !== 1) return `cambiar de escena no avisó una sola vez: ${sceneEvents}`;
     if (game._activeScene().name !== 'Nivel') return 'la escena activa no pasó a Nivel';
     if (game._entities.size !== 2 || eng1.ecs.aliveCount !== 2) return `el nivel no tiene exactamente sus dos entidades: ${game._entities.size}/${eng1.ecs.aliveCount}`;
@@ -4930,10 +4938,10 @@ export function runTests(engine = null, game = null) {
     }
     if (sceneEvents !== 8) return `los cambios de escena avisaron de más: ${sceneEvents}`;
     if (game._entities.size !== 2 || eng1.ecs.aliveCount !== 2) return 'los ciclos de escena acumularon entidades';
-    if (rt.hooks.length !== 1) return 'cambiar de escena duplicó los eventos de ProbonScript';
+    if (rt.hooks.length !== 1) return 'cambiar de escena duplicó los eventos de VoidScript';
     rt.emit('tick', {});
     rt.emit('tick', {});
-    if (scriptState.ticks !== 2) return 'el hook de ProbonScript dejó de emitirse una vez por tick';
+    if (scriptState.ticks !== 2) return 'el hook de VoidScript dejó de emitirse una vez por tick';
     // Guardar con el nivel activo y recargar en un juego nuevo.
     if (!game.changeScene('Nivel') || !game.save()) return 'no se guardó la partida con escenas';
     if (!savedData || !savedData.scene || savedData.scene.scenes?.length !== 2) return 'el guardado no incluyó las dos escenas';
@@ -5780,7 +5788,7 @@ export function runTests(engine = null, game = null) {
     if (p5.ok || !String(p5.error || '').includes(CAPTURE_USAGE)) return 'capture no avisó de una opción desconocida con su uso';
     if (captureFileName('  mi/ruta: captura?  ') !== 'mi-ruta-captura.png') return `captureFileName no limpió el nombre: ${captureFileName('  mi/ruta: captura?  ')}`;
     const defName = captureFileName('', new Date('2026-01-02T03:04:05Z'));
-    if (!defName.startsWith('probon-2026-01-02-03-04-05') || !defName.endsWith('.png')) return `captureFileName no puso fecha por defecto: ${defName}`;
+    if (!defName.startsWith('void2d-2026-01-02-03-04-05') || !defName.endsWith('.png')) return `captureFileName no puso fecha por defecto: ${defName}`;
     if (captureFileName('foto.png') !== 'foto.png') return 'captureFileName no conservó el .png indicado';
     if (dataUrlSize('data:image/png;base64,' + 'A'.repeat(120)) !== 90) return 'dataUrlSize no calculó los bytes del PNG';
     if (formatFileSize(90) !== '90 B' || !formatFileSize(2048).includes('KB') || !formatFileSize(2 * 1024 * 1024).includes('MB')) return 'formatFileSize no formatea el tamaño';
@@ -6593,7 +6601,7 @@ export function runTests(engine = null, game = null) {
     engine.input.vec = { x: 0, y: 0 };
     if (!session.pause() || !session.paused || !engine.paused) return 'Pausar no detuvo la prueba';
     // Cambiar de escena durante la prueba solo cambia la copia temporal.
-    if (!blank.changeScene('Menú')) return 'ProbonScript no pudo cambiar de escena en la copia temporal';
+    if (!blank.changeScene('Menú')) return 'VoidScript no pudo cambiar de escena en la copia temporal';
     if (blank._activeScene().id !== menuId) return 'el cambio de escena de la prueba no abrió la escena pedida';
     if (blank.getScene().activeSceneId !== level.id) return 'cambiar de escena durante la prueba tocó la escena editada';
     if (sceneEvents !== 0) return 'la prueba disparó eventos de escena de la edición';
@@ -6732,6 +6740,16 @@ export function runTests(engine = null, game = null) {
       const stopBtn = root?.querySelector('#studioTestStop');
       const modeSel = root?.querySelector('#studioTestMode');
       if (!play || !pause || !stepBtn || !stopBtn || !modeSel) return 'faltan Probar, Pausar, Avanzar un paso, Detener o el modo en Studio';
+      const toolButtons = [...root.querySelectorAll('#studioTools [data-tool]')];
+      if (new Set(toolButtons.map((b) => b.dataset.tool)).size !== 12) return 'faltan accesos directos al editor';
+      if (!root.querySelector('#studioRightTabs [data-right="extensions"]')) return 'falta Extensiones en Studio';
+      const nodesTab = root.querySelector('[data-mobile-graph]');
+      if (!nodesTab) return 'falta el acceso a Nodos';
+      nodesTab.click();
+      if (!root.querySelector('.studio-body.show-graph')) return 'no cambió al grafo';
+      nodesTab.click();
+      if (root.querySelector('.studio-body.show-graph')) return 'no volvió al panel original';
+      if (root.querySelector('#studioViewport #studioTestBar')) return 'los controles de prueba tapan el juego';
       const exportProjectBtn = root?.querySelector('#studioExport');
       const exportWebBtn = root?.querySelector('#studioExportGame');
       if (!exportProjectBtn || !exportWebBtn) return 'faltan Exportar proyecto y Exportar juego web en Studio';
@@ -8368,7 +8386,7 @@ export function runTests(engine = null, game = null) {
     for (const expected of [
       'Windows, macOS y Linux', 'ventana propia', 'teclado', 'mando', 'Gamepad API', 'carpeta de usuario',
       'ProbonGames/isla-de-prueba', 'test', 'signed', 'firma', 'Errores de empaquetado',
-      'build-report.json', 'no necesita tener Probon instalado', 'sin red',
+      'build-report.json', 'no necesita tener Void2D instalado', 'sin red',
       '2D con escenas', 'no incluye Studio',
     ]) {
       if (!readme.includes(expected)) return `el README de escritorio no explica ${expected}`;
@@ -9493,6 +9511,1091 @@ export function runTests(engine = null, game = null) {
       if (!diagnostics.preservedData.some((d) => d.extensionId === 'contador' && d.values.valor === 5)) return 'tras quitarla del dispositivo no se listaron los datos conservados';
     }
     setExtensionRuleNodes([]);
+    return true;
+  });
+
+  test('fondo parallax: capas por escena, render con cámara, exportación y recursos', () => {
+    const normalized = normalizeBlankScene({
+      scenes: [{
+        id: 'scene_1', name: 'Inicio', background: '#123456', camera: { x: 0, y: 0, zoom: 1.5 },
+        backgroundLayers: [
+          { id: 'cielo', image: 'sky', speedX: 0.2, speedY: 0.05, repeat: true, opacity: 0.8, imageResourceId: 'img_hero' },
+          { id: 'cielo', image: 'nubes', speedX: 99, speedY: -99, repeat: false, opacity: 5 },
+          { id: '', image: '' },
+        ],
+        objects: [],
+      }],
+    });
+    const layers = normalized.scenes[0].backgroundLayers;
+    if (layers.length !== 2) return `la normalización no conservó las capas válidas: ${layers.length}`;
+    if (layers[0].image !== 'sky' || layers[0].speedX !== 0.2 || layers[0].speedY !== 0.05 || layers[0].repeat !== true || layers[0].opacity !== 0.8 || layers[0].imageResourceId !== 'img_hero') return 'la capa no conservó imagen, velocidades, repetición u opacidad';
+    if (layers[1].id === layers[0].id) return 'la normalización no corrigió identificadores duplicados de capa';
+    if (layers[1].speedX !== SCENE_LAYER_SPEED_MAX || layers[1].speedY !== SCENE_LAYER_SPEED_MIN || layers[1].opacity !== 1 || layers[1].repeat !== false) return 'la normalización no limitó las velocidades o la opacidad';
+    if (!Array.isArray(normalized.backgroundLayers) || normalized.backgroundLayers.length !== 2) return 'el espejo de la escena no incluye las capas';
+    if (normalizeBlankScene({ scenes: [{ backgroundLayers: Array.from({ length: 30 }, (_, i) => ({ image: `f${i}` })) }] }).scenes[0].backgroundLayers.length !== SCENE_BACKGROUND_LAYERS_LIMIT) return 'la escena no limita el número de capas';
+    if (defaultBlankScene().scenes[0].backgroundLayers.length !== 0) return 'la escena nueva debe empezar sin capas';
+
+    const makeEngine = (draws) => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11, w: 16, h: 16 }, foe: { id: 12, w: 16, h: 16 }, sky: { id: 13, w: 64, h: 32 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: { vec: { x: 0, y: 0 }, moveVector() { return this.vec; }, blockGameInput: false },
+        renderer: {
+          setOccluderCheck() {},
+          beginFrame() {},
+          drawBlankBackdrop() { draws.push('bg'); },
+          drawParallaxLayers(list) { draws.push(`layers:${list.length}:${list[0]?.image || ''}`); },
+          drawECSSprites() { draws.push('sprites'); },
+          endFrame() {},
+        },
+        addSystem() { return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({
+            transform: { x, y },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          });
+        },
+      };
+      return engine;
+    };
+    const draws = [];
+    const game = new BlankGame({ saveKey: 'probon.test.parallax' });
+    const savedSnapshots = [];
+    game.saveManager = { load: () => null, save: (data) => { savedSnapshots.push(data); return true; }, lastError: null };
+    const eng = makeEngine(draws);
+    game.setup(eng);
+    game.addSceneSprite('hero');
+    game.frame(eng, 1 / 60);
+    if (draws.join('|') !== 'bg|sprites') return `sin capas el orden de dibujo cambió: ${draws.join('|')}`;
+    if (game.addBackgroundLayer({ image: 'missing' }) !== null) return 'se aceptó una capa con imagen inexistente';
+    const l1 = game.addBackgroundLayer({ image: 'sky', speedX: 0.25, speedY: 0, repeat: true, opacity: 0.8, imageResourceId: 'img_hero' });
+    if (!l1 || l1.image !== 'sky' || l1.speedX !== 0.25 || l1.opacity !== 0.8 || !l1.repeat) return 'añadir una capa no guardó sus parámetros';
+    const l2 = game.addBackgroundLayer({ image: 'hero', speedX: 0.5, speedY: 0.1, repeat: false, opacity: 0.5 });
+    if (!l2 || game.getScene().scenes[0].backgroundLayers.length !== 2) return 'no se añadió la segunda capa';
+    if (!game.updateBackgroundLayer(l1.id, { speedX: 0.4, opacity: 2 })) return 'no se pudo actualizar una capa';
+    const updatedLayer = game.getScene().scenes[0].backgroundLayers.find((l) => l.id === l1.id);
+    if (!updatedLayer || updatedLayer.speedX !== 0.4 || updatedLayer.opacity !== 1 || updatedLayer.image !== 'sky') return 'actualizar la capa no aplicó los cambios';
+    if (!game.moveBackgroundLayer(l2.id, -1) || game.getScene().scenes[0].backgroundLayers[0].id !== l2.id) return 'mover la capa no cambió el orden';
+    if (!game.moveBackgroundLayer(l2.id, 1) || game.getScene().scenes[0].backgroundLayers[0].id !== l1.id) return 'mover la capa hacia abajo no cambió el orden';
+    draws.length = 0;
+    game.frame(eng, 1 / 60);
+    if (draws.join('|') !== 'bg|layers:2:sky|sprites') return `las capas no se dibujan detrás de los objetos: ${draws.join('|')}`;
+    const serialized = game.serialize();
+    if (!serialized.scene.scenes[0].backgroundLayers || serialized.scene.scenes[0].backgroundLayers.length !== 2) return 'serializar el juego perdió las capas de fondo';
+    if (serialized.scene.scenes[0].backgroundLayers[1].repeat !== false || serialized.scene.scenes[0].backgroundLayers[1].opacity !== 0.5) return 'serializar cambió los parámetros de las capas';
+    if (!game.save() || !savedSnapshots.length) return 'el juego no guardó la escena con capas';
+    const restored = new BlankGame({ saveKey: 'probon.test.parallax.restore' });
+    restored.saveManager = { load: () => savedSnapshots[savedSnapshots.length - 1], save: () => true, lastError: null };
+    restored.setup(makeEngine([]));
+    const restoredLayers = restored.getScene().scenes[0].backgroundLayers;
+    if (restoredLayers.length !== 2 || restoredLayers[0].image !== 'sky' || restoredLayers[0].speedX !== 0.4 || restoredLayers[0].speedY !== 0) return 'al cargar el juego no se recuperaron las capas';
+    if (restoredLayers[1].image !== 'hero' || restoredLayers[1].repeat !== false || restoredLayers[1].opacity !== 0.5 || restoredLayers[1].speedY !== 0.1) return 'al cargar se perdieron parámetros de las capas';
+    const storage = memoryStorage();
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const entry = lib.create({ name: 'Parallax', mode: PROJECT_MODE_BLANK, blankScene: serialized.scene }, { name: 'Parallax', mode: PROJECT_MODE_BLANK });
+    const reopened = lib.load(entry.id);
+    if (!reopened || !reopened.blankScene || reopened.blankScene.scenes[0].backgroundLayers.length !== 2) return 'reabrir el proyecto no restauró las capas de fondo';
+    if (reopened.blankScene.scenes[0].backgroundLayers[0].image !== 'sky') return 'reabrir el proyecto cambió la imagen de la capa';
+    const dup = game.duplicateScene('scene_1');
+    if (!dup || dup.backgroundLayers.length !== 2 || dup.backgroundLayers[0].image !== 'sky') return 'duplicar la escena no copió las capas de fondo';
+    if (!game.removeBackgroundLayer(l1.id)) return 'no se pudo quitar una capa de fondo';
+    if (game.getScene().scenes.find((s) => s.id === dup.id).backgroundLayers.length !== 1) return 'quitar una capa no actualizó la escena';
+    if (game.removeBackgroundLayer('no-existe') !== false) return 'quitar una capa inexistente devolvió true';
+
+    // Renderer: desplazamiento respecto a la cámara, opacidad, repetición y única.
+    const quads = [];
+    const fakeRenderer = {
+      camera: { x: 0, y: 0, zoom: 2, shakeX: 0, shakeY: 0 },
+      cssWidth: 320, cssHeight: 180,
+      atlas: { frames: { sky: { id: 1, w: 64, h: 32 }, hero: { id: 2, w: 16, h: 16 } } },
+      quadCount: 0,
+      _quad(frame, wx, wy, scale, offX, offY, rotation, r, g, b, a) { quads.push({ frame: frame.id, wx, wy, a }); },
+    };
+    const screenX = (q, cam) => (q.wx - cam.x) * TILE_PX * cam.zoom + 320 / 2;
+    const screenY = (q, cam) => (q.wy - cam.y) * TILE_PX * cam.zoom + 180 / 2;
+    const callParallax = (layerList, cam) => {
+      quads.length = 0;
+      fakeRenderer.camera = { x: cam.x, y: cam.y, zoom: cam.zoom || 2, shakeX: 0, shakeY: 0 };
+      fakeRenderer.quadCount = 0;
+      Renderer.prototype.drawParallaxLayers.call(fakeRenderer, layerList);
+      return quads.slice();
+    };
+    const single = callParallax([{ id: 'a', image: 'sky', speedX: 0.25, speedY: 0.5, repeat: false, opacity: 0.4 }], { x: 0, y: 0, zoom: 2 });
+    if (single.length !== 1) return `una capa sin repetición debe dibujar un solo quad: ${single.length}`;
+    if (single[0].a !== 0.4 || single[0].frame !== 1) return 'la opacidad o la imagen de la capa no llegaron al quad';
+    const moved = callParallax([{ id: 'a', image: 'sky', speedX: 0.25, speedY: 0.5, repeat: false, opacity: 1 }], { x: 10, y: 4, zoom: 2 });
+    const camMoved = { x: 10, y: 4, zoom: 2 };
+    const dx = screenX(moved[0], camMoved) - screenX(single[0], { x: 0, y: 0, zoom: 2 });
+    const dy = screenY(moved[0], camMoved) - screenY(single[0], { x: 0, y: 0, zoom: 2 });
+    if (Math.abs(dx - (-10 * 0.25 * TILE_PX * 2)) > 0.001 || Math.abs(dy - (-4 * 0.5 * TILE_PX * 2)) > 0.001) return `la capa no se desplazó respecto a la cámara: ${dx}, ${dy}`;
+    const fixed = callParallax([{ id: 'a', image: 'sky', speedX: 0, speedY: 0, repeat: false, opacity: 1 }], camMoved);
+    if (Math.abs(screenX(fixed[0], camMoved) - 160) > 0.001 || Math.abs(screenY(fixed[0], camMoved) - 90) > 0.001) return 'con velocidad 0 la capa no queda fija en pantalla';
+    const tiled = callParallax([{ id: 'b', image: 'sky', speedX: 0.5, speedY: 0.5, repeat: true, opacity: 0.7 }], { x: 0, y: 0, zoom: 2 });
+    if (tiled.length <= 1) return 'la capa repetida no formó un mosaico';
+    const coveredX = tiled.map((q) => screenX(q, { x: 0, y: 0, zoom: 2 }));
+    if (Math.max(...coveredX) < 320 || Math.min(...coveredX) > 0) return 'el mosaico de la capa repetida no cubre la pantalla a lo ancho';
+    if (tiled.some((q) => q.a !== 0.7)) return 'la opacidad no se aplicó a todas las piezas del mosaico';
+    const tiledMoved = callParallax([{ id: 'b', image: 'sky', speedX: 0.5, speedY: 0.5, repeat: true, opacity: 0.7 }], { x: 3, y: 0, zoom: 2 });
+    const stepPx = 64 * 2;
+    const modStep = (v) => ((v % stepPx) + stepPx) % stepPx;
+    const shift = 3 * 0.5 * TILE_PX * 2;
+    if (Math.abs(modStep(screenX(tiledMoved[0], { x: 3, y: 0, zoom: 2 }) - (screenX(tiled[0], { x: 0, y: 0, zoom: 2 }) - shift))) > 0.01) return 'el mosaico repetido no se desplazó con la cámara';
+    const skipped = callParallax([
+      { id: 'c', image: 'no-existe', speedX: 0, speedY: 0, repeat: true, opacity: 1 },
+      { id: 'd', image: 'sky', speedX: 0, speedY: 0, repeat: false, opacity: 0 },
+    ], { x: 0, y: 0, zoom: 2 });
+    if (skipped.length !== 0) return 'una capa sin imagen o con opacidad 0 no se omitió';
+
+    // Exportación: los frames de las capas se incluyen y una imagen ausente se avisa.
+    const fx = webExportFixture();
+    const imgItem = fx.resources.items[0];
+    imgItem.frameNames = ['hero', 'meta', 'sky'];
+    imgItem.width = 3;
+    imgItem.jsonText = JSON.stringify({
+      frames: [
+        { filename: 'hero', frame: { x: 0, y: 0, w: 1, h: 1 } },
+        { filename: 'meta', frame: { x: 1, y: 0, w: 1, h: 1 } },
+        { filename: 'sky', frame: { x: 2, y: 0, w: 1, h: 1 } },
+      ],
+      meta: { size: { w: 3, h: 1 } },
+    });
+    fx.blankScene.scenes[0].backgroundLayers = [
+      { id: 'layer_1', image: 'sky', speedX: 0.25, speedY: 0.1, repeat: true, opacity: 0.75, imageResourceId: 'img_hero' },
+    ];
+    const report = analyzeWebGameExport(fx, { builtinFrames: new Set() });
+    if (!report.ok || report.missing.length) return `el análisis rechazó una capa con imagen válida: ${JSON.stringify(report.missing)}`;
+    if (report.summary.frames !== 3) return `el frame de la capa no se contó para exportar: ${report.summary.frames}`;
+    const built = buildWebGameExport(fx, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set() });
+    const exportedData = JSON.parse(built.files.find((f) => f.path === 'game.json').data);
+    const exportedScene = exportedData.scene.scenes.find((s) => s.id === 'scene_1');
+    if (!exportedScene || !exportedScene.backgroundLayers || exportedScene.backgroundLayers.length !== 1) return 'el juego exportado perdió las capas de fondo';
+    if (exportedScene.backgroundLayers[0].image !== 'sky' || exportedScene.backgroundLayers[0].repeat !== true || exportedScene.backgroundLayers[0].opacity !== 0.75) return 'el juego exportado cambió los parámetros de las capas';
+    const exportedImage = exportedData.images.find((img) => img.id === 'img_hero');
+    if (!exportedImage || !exportedImage.frames.some((f) => f.name === 'sky')) return 'el paquete exportado no incluyó el frame de la capa';
+    const brokenFx = webExportFixture();
+    brokenFx.blankScene.scenes[0].backgroundLayers = [{ id: 'layer_1', image: 'fantasma_capa', speedX: 0.3, speedY: 0, repeat: false, opacity: 1 }];
+    const brokenReport = analyzeWebGameExport(brokenFx, { builtinFrames: new Set() });
+    const brokenText = brokenReport.missing.map((m) => m.message).join(' | ');
+    if (brokenReport.ok || !brokenText.includes('fantasma_capa') || !brokenText.includes('capa de fondo')) return `el análisis no avisó de la imagen de capa inexistente: ${brokenText}`;
+
+    // Recursos: uso en capas y remapeo al sustituir la imagen.
+    const rlib = new ResourceLibrary();
+    const oldImg = rlib.addItem({ type: 'image', name: 'Cielo', dataUrl: 'data:image/png;base64,AAAA', jsonText: '{"frames":[]}', frameNames: ['sky', 'nubes'], width: 16, height: 16 });
+    const newImg = rlib.addItem({ type: 'image', name: 'Cielo 2', dataUrl: 'data:image/png;base64,BBBB', jsonText: '{"frames":[]}', frameNames: ['cielo_nuevo'], width: 16, height: 16 });
+    const sceneForResources = normalizeBlankScene({
+      scenes: [{ id: 'scene_1', objects: [], backgroundLayers: [{ id: 'layer_1', image: 'sky', imageResourceId: oldImg.id, speedX: 0.3, speedY: 0, repeat: true, opacity: 0.6 }] }],
+    });
+    const usages = collectResourceUsages(rlib, oldImg.id, { scene: sceneForResources });
+    if (!usages.some((u) => u.kind === 'scene-layer' && u.sceneId === 'scene_1')) return 'los usos del recurso no incluyen la capa de fondo';
+    if (replaceSceneResourceReferences(sceneForResources, oldImg, newImg) < 1) return 'sustituir la imagen no remapeó la capa de fondo';
+    const remapped = sceneForResources.scenes[0].backgroundLayers[0];
+    if (remapped.image !== 'cielo_nuevo' || remapped.imageResourceId !== newImg.id) return 'sustituir la imagen no actualizó la imagen de la capa';
+
+    // Pestaña Escena: el grupo de fondo ofrece imagen, velocidades, repetición y opacidad.
+    if (typeof document !== 'undefined') {
+      const uiEngine = makeEngine([]);
+      const uiGame = new BlankGame({ saveKey: 'probon.test.parallax.ui' });
+      uiGame.saveManager = { load: () => null, save: () => true, lastError: null };
+      uiGame.setup(uiEngine);
+      const studioFake = {
+        game: uiGame,
+        engine: uiEngine,
+        editor: { getImportedFrameNames: () => ['sky', 'hero'] },
+        resourceLibrary: new ResourceLibrary(),
+        blankSelectedObject: '', blankFrameChoice: '', blankEditingPrefab: '', blankSelectedPrefabPart: '', blankPrefabNameDraft: '',
+        audio: null,
+        onToast() {}, onLive() {}, _recordHistory() {}, refreshBlankScene() {}, openClassic() {},
+      };
+      studioFake.isBlankProject = () => true;
+      const body = document.createElement('div');
+      document.body.appendChild(body);
+      try {
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const section = body.querySelector('#blankBackgroundSection');
+        if (!section) return 'la pestaña Escena no tiene el grupo de fondo';
+        if (!section.textContent.includes('Fondo por capas')) return 'el grupo de fondo no se titula Fondo por capas';
+        if (!body.querySelector('#blankAddLayer')) return 'el grupo de fondo no ofrece Añadir capa';
+        body.querySelector('#blankAddLayer').click();
+        if (uiGame.getScene().scenes[0].backgroundLayers.length !== 1) return 'Añadir capa no creó la capa en la escena';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const speedInput = body.querySelector('[data-blank-layer-speed-x]');
+        const opacityInput = body.querySelector('[data-blank-layer-opacity]');
+        const repeatInput = body.querySelector('[data-blank-layer-repeat]');
+        const imageSelect = body.querySelector('[data-blank-layer-image]');
+        if (!speedInput || !opacityInput || !repeatInput || !imageSelect) return 'la capa no muestra imagen, velocidades, repetición y opacidad';
+        imageSelect.value = 'hero';
+        imageSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.getScene().scenes[0].backgroundLayers[0].image !== 'hero') return 'cambiar la imagen desde la pestaña no se guardó';
+        speedInput.value = '0.3';
+        speedInput.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.getScene().scenes[0].backgroundLayers[0].speedX !== 0.3) return 'cambiar la velocidad horizontal desde la pestaña no se guardó';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const repeatCheck = body.querySelector('[data-blank-layer-repeat]');
+        repeatCheck.checked = false;
+        repeatCheck.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.getScene().scenes[0].backgroundLayers[0].repeat !== false) return 'desactivar la repetición desde la pestaña no se guardó';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        body.querySelector('[data-blank-layer-remove]').click();
+        if (uiGame.getScene().scenes[0].backgroundLayers.length !== 0) return 'Quitar desde la pestaña no borró la capa';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        if (!body.querySelector('#blankBackgroundSection').textContent.includes('fondo plano')) return 'sin capas la pestaña no indica que se conserva el fondo plano';
+      } finally {
+        body.remove();
+      }
+    }
+    return true;
+  });
+
+  test('cooperativo local: dos jugadores, colisiones, cámara, etiquetas, Studio y exportación', () => {
+    // 1) Acciones propias del jugador 2.
+    const p2Defs = defaultProjectActions2();
+    if (!p2Defs || p2Defs.left.keys.join(',') !== 'KeyJ' || p2Defs.right.keys.join(',') !== 'KeyL' || p2Defs.up.keys.join(',') !== 'KeyI' || p2Defs.down.keys.join(',') !== 'KeyK' || p2Defs.jump.keys.join(',') !== 'Enter') return 'las acciones por defecto del jugador 2 no son IJKL + Enter';
+    if (p2Defs.left.touch !== 'joystick' || p2Defs.jump.touch !== 'button') return 'las acciones del jugador 2 no traen controles táctiles propios';
+    const p2clean = normalizePlayer2Bindings({ left: { keys: ['KeyQ', 'KeyQ', '123'], buttons: [14, 99], touch: 'joystick' }, jump: { keys: ['KeyU'], buttons: [0], touch: 'button' } });
+    if (p2clean.left.keys.join(',') !== 'KeyQ' || p2clean.left.buttons.join(',') !== '14' || p2clean.jump.keys.join(',') !== 'KeyU' || p2clean.jump.touch !== 'button') return 'la normalización de acciones del jugador 2 no limpia teclas, botones o táctil';
+    if (defaultProjectActions().left.keys.join(',') !== 'KeyA,ArrowLeft') return 'las acciones del jugador 1 cambiaron de teclas por defecto';
+
+    // 2) Entrada de dos jugadores: teclas, táctil, botones y mando independientes.
+    if (typeof window !== 'undefined') {
+      const input = new Input(null);
+      try {
+        input.gamepad = () => null;
+        input.setActionBindings(defaultProjectActions(), defaultProjectActions2());
+        input.setCoop(true);
+        input.down.add('KeyD');
+        input.down.add('KeyJ');
+        if (input.moveVector(1).x !== 1 || input.moveVector(2).x !== -1) return 'las teclas de cada jugador no mueven su propio personaje';
+        input.down.clear();
+        input.down.add('Enter');
+        if (!input.isDown('jump', 2) || input.isDown('jump', 1)) return 'Enter no activa solo el salto del jugador 2';
+        input.down.clear();
+        input.virtualAction('jump', true, 2);
+        if (!input.isDown('jump', 2) || input.isDown('jump', 1)) return 'el botón táctil del jugador 2 no activa solo su salto';
+        input.endTick();
+        input.virtualAction('jump', false, 2);
+        input.touchMove2.active = true;
+        input.touchMove2.dx = 30;
+        if (!input.touchJoystickEnabled(2) || input.moveVector(2).x !== 1 || input.moveVector(1).x !== 0) return 'el joystick táctil del jugador 2 no mueve solo al jugador 2';
+        input.touchMove2.active = false;
+        input.setCoop(false);
+        if (input.isDown('jump', 2) || input.moveVector(2).x !== 0) return 'desactivar el cooperativo dejó activo al jugador 2';
+      } finally {
+        input.dispose();
+      }
+    }
+
+    const makeCoopEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', {
+        frame: ['u16', 0], layer: ['i16', 1], sort: ['i32', 0], tint: ['u32', 0xffffffff],
+        alpha: ['u8', 255], flash: ['u8', 0], dissolve: ['u8', 0], sway: ['u8', 0],
+        squash: ['i16', 0], outline: ['u8', 0], glow: ['u8', 0], unlit: ['u8', 0], shadow: ['u8', 0],
+      });
+      const frames = { hero: { id: 11, w: 16, h: 16 }, foe: { id: 12, w: 16, h: 16 }, gate: { id: 13, w: 16, h: 16 } };
+      const atlas = { frames, frameId: (name) => (frames[name] ? frames[name].id : 0) };
+      const systems = {};
+      const labels = [];
+      const engine = {
+        world: new World(1337), ecs, atlas, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5 },
+        stream: { stats: { loaded: 0, pending: 0 }, primeSync: () => [] },
+        input: {
+          vec: { x: 0, y: 0 }, moveVector() { return this.vec; }, isDown() { return false; }, blockGameInput: false,
+          setActionBindings() {}, setActionBindings2() {}, setCoop() {},
+        },
+        renderer: {
+          setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawECSSprites() {},
+          drawBlankPlayerLabels(list) { labels.push(list.map((l) => ({ ...l }))); }, endFrame() {},
+        },
+        addSystem(name, fn) { systems[name] = fn; return this; },
+        spawnSprite(opts = {}) {
+          const x = opts.fixed ? opts.x : Math.round((opts.x ?? 0) * FP);
+          const y = opts.fixed ? opts.y : Math.round((opts.y ?? 0) * FP);
+          return ecs.create({ transform: { x, y }, sprite: { frame: atlas.frameId(opts.frame || 'missing') } });
+        },
+      };
+      return { engine, systems, labels };
+    };
+
+    // 3) BlankGame: activar el segundo jugador, colisiones de ambos, cámara
+    // compartida y etiquetas J1/J2 sobre cada uno.
+    const game = new BlankGame({ saveKey: 'probon.test.coop' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    const eng = makeCoopEngine();
+    game.setup(eng.engine);
+    const hero = game.addSceneSprite('hero', { x: 1, y: 2 });
+    const foe = game.addSceneSprite('foe', { x: 5, y: 2 });
+    if (!hero || !foe) return 'no se preparó la escena cooperativa';
+    if (game.isCoopEnabled()) return 'el cooperativo debe empezar desactivado';
+    game.frame(eng.engine, 1 / 60);
+    if (eng.labels.length) return 'sin cooperativo no deben dibujarse etiquetas de jugador';
+    if (!game.setCoopEnabled(true) || !game.isCoopEnabled()) return 'no se pudo activar el cooperativo';
+    const coopScene = game.getScene().scenes[0];
+    if (coopScene.controlled2Id !== foe.id) return 'activar el cooperativo no asignó el segundo objeto como jugador 2';
+    if (game.setSecondControlledSprite(hero.id) !== false) return 'el jugador 2 no puede ser el mismo objeto que el jugador 1';
+    if (!game.setSecondControlledSprite(foe.id)) return 'no se pudo elegir el objeto del jugador 2';
+    eng.labels.length = 0;
+    game.frame(eng.engine, 1 / 60);
+    if (!eng.labels.length || eng.labels[0].length !== 2 || eng.labels[0][0].player !== 1 || eng.labels[0][1].player !== 2) return 'no se dibujó una etiqueta sobre cada jugador';
+    const wall = game.addSceneSprite('gate', { x: 3, y: 2, collider: { enabled: true, solid: true, width: 1, height: 2 } });
+    if (!wall) return 'no se añadió el objeto sólido de la prueba cooperativa';
+    if (!game.startTest() || !game.testing) return 'no arrancó la prueba cooperativa';
+    for (let i = 0; i < 90; i++) game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false }, { x: -1, y: 0, jump: false });
+    const p1pos = game.testPosition(hero.id);
+    const p2pos = game.testPosition(foe.id);
+    if (!p1pos || Math.abs(p1pos.x - 2) > 0.05) return `el jugador 1 no chocó con el objeto sólido: ${p1pos ? p1pos.x : 'sin posición'}`;
+    if (!p2pos || Math.abs(p2pos.x - 4) > 0.05) return `el jugador 2 no chocó con el objeto sólido: ${p2pos ? p2pos.x : 'sin posición'}`;
+    const sharedCam = game.testSandbox.camera;
+    if (!sharedCam || Math.abs(sharedCam.x - 3) > 0.05 || Math.abs(sharedCam.y - 2) > 0.05) return `la cámara compartida no siguió el punto medio de los dos jugadores: ${sharedCam ? `${sharedCam.x},${sharedCam.y}` : 'sin cámara'}`;
+    eng.labels.length = 0;
+    game.frame(eng.engine, 1 / 60);
+    if (!eng.labels.length || eng.labels[0].length !== 2) return 'en la prueba cooperativa no se dibujaron las dos etiquetas';
+    if (Math.abs(eng.labels[0][0].x - 2) > 0.05 || Math.abs(eng.labels[0][1].x - 4) > 0.05) return 'las etiquetas no siguieron la posición de prueba de cada jugador';
+    if (!game.stopTest() || game.testing) return 'no se detuvo la prueba cooperativa';
+    if (game.getScene().scenes[0].objects.find((o) => o.id === hero.id).x !== 1) return 'la prueba cooperativa modificó la escena guardada';
+    game.setCoopEnabled(false);
+    eng.labels.length = 0;
+    game.frame(eng.engine, 1 / 60);
+    if (eng.labels.length) return 'al desactivar el cooperativo siguieron las etiquetas';
+
+    // Activar el cooperativo con un solo sprite añade al jugador 2 a la escena.
+    const solo = new BlankGame({ saveKey: 'probon.test.coop.solo' });
+    solo.saveManager = { load: () => null, save: () => true, lastError: null };
+    solo.setup(makeCoopEngine().engine);
+    solo.addSceneSprite('hero', { x: 2, y: 2 });
+    solo.setCoopEnabled(true);
+    const soloScene = solo.getScene().scenes[0];
+    if (solo.scene.sprites.length !== 2 || !soloScene.controlled2Id || soloScene.controlled2Id === soloScene.controlledId) return 'activar el segundo jugador con un solo sprite no añadió al jugador 2 a la escena';
+    const soloP2 = soloScene.objects.find((o) => o.id === soloScene.controlled2Id);
+    if (!soloP2 || Math.abs(soloP2.x - 3) > 0.001) return 'el jugador 2 creado no aparece junto al jugador 1';
+    solo.setPlayer2Bindings({ ...defaultProjectActions2(), left: { keys: ['KeyU'], buttons: [], touch: 'joystick' } });
+    const soloSaved = solo.serialize();
+    if (soloSaved.coop !== true || !soloSaved.actions2 || soloSaved.actions2.left.keys.join(',') !== 'KeyU' || soloSaved.scene.scenes[0].controlled2Id !== soloScene.controlled2Id) return 'el guardado no conserva el cooperativo, el objeto del jugador 2 o sus acciones';
+    const restoredCoop = new BlankGame({ saveKey: 'probon.test.coop.restore' });
+    restoredCoop.saveManager = { load: () => soloSaved, save: () => true, lastError: null };
+    restoredCoop.setup(makeCoopEngine().engine);
+    if (!restoredCoop.isCoopEnabled() || restoredCoop.getPlayer2Bindings().left.keys.join(',') !== 'KeyU') return 'al cargar no se restauró el cooperativo ni las acciones del jugador 2';
+    if (restoredCoop.getScene().scenes[0].controlled2Id !== soloScene.controlled2Id) return 'al cargar no se restauró el objeto del jugador 2';
+
+    // Renderer y atlas: etiquetas J1/J2.
+    const labelQuads = [];
+    const fakeRenderer = {
+      camera: { x: 0, y: 0, zoom: 1.5 }, quadCount: 0,
+      atlas: { frames: { blank_tag_j1: { id: 1, w: 28, h: 14 }, blank_tag_j2: { id: 2, w: 28, h: 14 } } },
+      _quad(frame, wx, wy) { labelQuads.push({ frame: frame.id, wx, wy }); },
+    };
+    Renderer.prototype.drawBlankPlayerLabels.call(fakeRenderer, [{ player: 1, x: 2, y: 2 }, { player: 2, x: 4, y: 2 }]);
+    if (labelQuads.length !== 2 || labelQuads[0].frame !== 1 || labelQuads[1].frame !== 2) return 'las etiquetas no usan los frames J1 y J2';
+    if (!(labelQuads[0].wy < 2 && labelQuads[1].wy < 2)) return 'las etiquetas no quedan sobre cada jugador';
+    if (typeof document !== 'undefined') {
+      const atlas = createAtlas();
+      if (!atlas.frames.blank_tag_j1 || !atlas.frames.blank_tag_j2) return 'el atlas no trae las etiquetas J1 y J2';
+    }
+
+    // 4) Studio: la prueba lee el segundo juego de teclas con GameTestSession.
+    const sessionGame = new BlankGame({ saveKey: 'probon.test.coop.session' });
+    sessionGame.saveManager = { load: () => null, save: () => true, lastError: null };
+    const sessionEng = makeCoopEngine();
+    sessionGame.setup(sessionEng.engine);
+    const sh = sessionGame.addSceneSprite('hero', { x: 1, y: 1 });
+    const sf = sessionGame.addSceneSprite('foe', { x: 3, y: 1 });
+    sessionGame.setCoopEnabled(true);
+    sessionGame.setSecondControlledSprite(sf.id);
+    sessionEng.engine.input = {
+      blockGameInput: true, down: new Set(),
+      touchMove: { active: false, id: -1, dx: 0, dy: 0 }, touchMove2: { active: false, id: -1, dx: 0, dy: 0 },
+      virtualDown: new Set(), virtualPressed: new Set(), virtualDown2: new Set(), virtualPressed2: new Set(),
+      clearClicks() {},
+      moveVector(player = 1) { return player === 2 ? { x: 0, y: -1 } : { x: 1, y: 0 }; },
+      isDown() { return false; },
+    };
+    const session = new GameTestSession({ engine: sessionEng.engine, game: sessionGame });
+    if (!session.start(TEST_MODE_SCENE)) return `no arrancó la prueba cooperativa en Studio: ${session.error}`;
+    if (!session.step(1 / 60)) return 'no se pudo avanzar un paso de la prueba cooperativa';
+    const spos1 = sessionGame.testPosition(sh.id);
+    const spos2 = sessionGame.testPosition(sf.id);
+    if (!spos1 || spos1.x <= 1) return `el primer juego de teclas no movió al jugador 1: ${spos1 ? spos1.x : 'sin posición'}`;
+    if (!spos2 || spos2.y >= 1) return `el segundo juego de teclas no movió al jugador 2: ${spos2 ? spos2.y : 'sin posición'}`;
+    session.stop();
+
+    // Proyecto .probon: cooperativo, objeto del jugador 2 y acciones se guardan
+    // y se recuperan al aplicar el proyecto.
+    const blankProject = Studio.prototype.newProjectContent.call({}, 'Coop', PROJECT_MODE_BLANK);
+    if (blankProject.coop !== false || !blankProject.actions2 || blankProject.actions2.left.keys.join(',') !== 'KeyJ') return 'el proyecto nuevo no trae cooperativo y acciones del jugador 2 por defecto';
+    const projectGame = new BlankGame({ saveKey: 'probon.test.coop.project' });
+    projectGame.world = { autotileRules: {}, wangRules: {} };
+    projectGame.engine = { input: { setActionBindings() {}, setActionBindings2() {}, setCoop() {} } };
+    projectGame.applyScene(normalizeBlankScene({
+      scenes: [{ id: 'scene_1', name: 'Inicio', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 }, controlledId: 'a', controlled2Id: 'b', objects: [
+        { id: 'a', name: 'J1', frame: 'hero', x: 1, y: 1 },
+        { id: 'b', name: 'J2', frame: 'foe', x: 3, y: 1 },
+      ] }],
+      initialSceneId: 'scene_1', activeSceneId: 'scene_1',
+    }));
+    projectGame.setCoopEnabled(true, { ensurePlayer: false });
+    projectGame.updatePlayer2Binding('left', { keys: ['KeyU'] });
+    const projStudio = {
+      projectName: 'Coop', projectId: 'p',
+      library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
+      _q: () => null, editor: null, mods: null, ui: null, diagnostics: null,
+      game: projectGame,
+      graph: { getState: () => ({ nodes: [], edges: [] }), setState() {} },
+      gallery: { toJSON: () => blankProject.pixel, fromJSON() {} },
+      shaderGraph: { getState: () => null, setState() {} },
+      aiBridge: { getState: () => null, applyState() {} },
+      engineCode: { getCode: () => '', setCode() {} },
+      engine: { seed: 1337 },
+      history: { seed() {} },
+      log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
+    };
+    const builtProject = Studio.prototype.buildProject.call(projStudio);
+    if (builtProject.coop !== true || !builtProject.actions2 || builtProject.actions2.left.keys.join(',') !== 'KeyU') return 'el proyecto .probon no guarda el cooperativo ni las acciones del jugador 2';
+    if (builtProject.blankScene.scenes[0].controlled2Id !== 'b') return 'el proyecto .probon no guarda el objeto del jugador 2';
+    const applyGame = new BlankGame({ saveKey: 'probon.test.coop.apply' });
+    applyGame.world = { autotileRules: {}, wangRules: {} };
+    applyGame.engine = { input: { setActionBindings() {}, setActionBindings2() {}, setCoop() {} } };
+    const applyStudio = { ...projStudio, game: applyGame };
+    const storedProject = { ...blankProject, name: 'Coop', actions: builtProject.actions, actions2: builtProject.actions2, coop: true, blankScene: builtProject.blankScene };
+    Studio.prototype.applyProject.call(applyStudio, storedProject, { silent: true });
+    if (!applyGame.isCoopEnabled() || applyGame.getPlayer2Bindings().left.keys.join(',') !== 'KeyU') return 'aplicar el proyecto no restauró el cooperativo ni las acciones del jugador 2';
+    if (applyGame.getScene().scenes[0].controlled2Id !== 'b') return 'aplicar el proyecto no restauró el objeto del jugador 2';
+
+    // Pestaña Escena: casilla de cooperativo, objeto del jugador 2 y sus acciones.
+    if (typeof document !== 'undefined') {
+      const uiGame = new BlankGame({ saveKey: 'probon.test.coop.ui' });
+      uiGame.saveManager = { load: () => null, save: () => true, lastError: null };
+      const uiEngine = makeCoopEngine();
+      let captured = null;
+      uiEngine.engine.input.captureKey = (cb) => { captured = cb; };
+      uiGame.setup(uiEngine.engine);
+      uiGame.addSceneSprite('hero', { x: 1, y: 1, name: 'Héroe' });
+      const studioFake = {
+        game: uiGame, engine: uiEngine.engine,
+        editor: { getImportedFrameNames: () => ['hero', 'foe', 'gate'] },
+        resourceLibrary: new ResourceLibrary(),
+        blankSelectedObject: '', blankFrameChoice: '', blankEditingPrefab: '', blankSelectedPrefabPart: '', blankPrefabNameDraft: '',
+        audio: null,
+        onToast() {}, onLive() {}, _recordHistory() {}, refreshBlankScene() {}, openClassic() {},
+      };
+      studioFake.isBlankProject = () => true;
+      const body = document.createElement('div');
+      document.body.appendChild(body);
+      try {
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const coopCheck = body.querySelector('#blankCoopEnabled');
+        if (!coopCheck || !body.querySelector('#blankCoopSection')) return 'la pestaña Escena no ofrece activar el cooperativo local';
+        if (body.querySelector('[data-blank-action2-key]')) return 'las acciones del jugador 2 no deberían mostrarse antes de activarlo';
+        coopCheck.checked = true;
+        coopCheck.dispatchEvent(new Event('change', { bubbles: true }));
+        if (!uiGame.isCoopEnabled()) return 'la casilla no activó el segundo jugador';
+        let uiScene = uiGame.getScene().scenes[0];
+        if (uiScene.objects.length !== 2 || !uiScene.controlled2Id) return 'activar el segundo jugador no añadió su objeto a la escena';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        if (!body.querySelector('[data-blank-action2-row="left"]') || !body.querySelector('[data-blank-action2-key="jump"]')) return 'la pestaña Escena no muestra las acciones del jugador 2';
+        const keyBtn = body.querySelector('[data-blank-action2-key="left"]');
+        keyBtn.click();
+        if (!captured) return 'el botón de tecla del jugador 2 no pidió captura';
+        captured('KeyU');
+        if (uiGame.getPlayer2Bindings().left.keys.join(',') !== 'KeyU') return 'la captura de tecla no guardó la tecla del jugador 2';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const touch2 = body.querySelector('[data-blank-action2-touch="jump"]');
+        touch2.value = '';
+        touch2.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.getPlayer2Bindings().jump.touch !== '') return 'la pestaña no actualizó el control táctil del jugador 2';
+        const pad2 = body.querySelector('[data-blank-action2-pad="jump"]');
+        pad2.value = '2';
+        pad2.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.getPlayer2Bindings().jump.buttons.join(',') !== '2') return 'la pestaña no actualizó el mando del jugador 2';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const coopObj = body.querySelector('#blankCoopObject');
+        if (!coopObj) return 'falta el selector del objeto del jugador 2';
+        uiScene = uiGame.getScene().scenes[0];
+        if (coopObj.value !== uiScene.controlled2Id) return 'el selector no muestra el objeto del jugador 2';
+        coopObj.value = '';
+        coopObj.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.getScene().scenes[0].controlled2Id !== '') return 'el selector no permitió usar el modo automático';
+        Studio.prototype._renderBlankScene.call(studioFake, body);
+        const coopOff = body.querySelector('#blankCoopEnabled');
+        coopOff.checked = false;
+        coopOff.dispatchEvent(new Event('change', { bubbles: true }));
+        if (uiGame.isCoopEnabled()) return 'desactivar la casilla no apagó el cooperativo';
+      } finally {
+        body.remove();
+      }
+    }
+
+    // 5) Juego web exportado: mandos del jugador 2, botones táctiles y guardado de los dos.
+    const coopFx = webExportFixture();
+    coopFx.coop = true;
+    coopFx.actions2 = { ...defaultProjectActions2(), left: { keys: ['KeyJ'], buttons: [], touch: 'joystick' }, jump: { keys: ['KeyU'], buttons: [1], touch: 'button' } };
+    coopFx.blankScene.scenes[0].objects.push({ id: 'sprite_p2', name: 'Jugador 2', frame: 'meta', parentId: '', visible: true, order: 1, x: 2, y: 0, rotation: 0 });
+    coopFx.blankScene.scenes[0].controlled2Id = 'sprite_p2';
+    coopFx.blankScene.scenes[1].objects.push({ id: 'sprite_p2b', name: 'Jugador 2', frame: 'hero', parentId: '', visible: true, order: 1, x: 2, y: 1, rotation: 0 });
+    coopFx.blankScene.scenes[1].controlled2Id = 'sprite_p2b';
+    const coopReport = analyzeWebGameExport(coopFx, { builtinFrames: new Set() });
+    if (!coopReport.ok || coopReport.missing.length) return `el análisis rechazó el proyecto cooperativo: ${JSON.stringify(coopReport.missing)}`;
+    if (!coopReport.controls.includes('Jugador 2') || !coopReport.controls.includes('saltar U')) return `los controles exportados no describen al jugador 2: ${coopReport.controls}`;
+    const coopBuilt = buildWebGameExport(coopFx, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), persist: true });
+    if (!coopBuilt.ok) return 'el paquete cooperativo salió con referencias faltantes';
+    const coopJson = JSON.parse(coopBuilt.files.find((f) => f.path === 'game.json').data);
+    if (coopJson.coop !== true || !coopJson.actions2) return 'game.json no incluye el cooperativo ni los mandos del jugador 2';
+    if (coopJson.actions2.jump.keys.join(',') !== 'KeyU' || coopJson.actions2.jump.buttons.join(',') !== '1' || coopJson.actions2.jump.touch !== 'button') return 'game.json no conserva las acciones del jugador 2';
+    if (coopJson.actions2.left.touch !== 'joystick') return 'game.json no conserva los controles táctiles del jugador 2';
+    const coopIndex = coopBuilt.files.find((f) => f.path === 'index.html').data;
+    if (!coopIndex.includes('.export-stage.coop .export-jump')) return 'la página exportada no posiciona los botones táctiles de los dos jugadores';
+    const exportedCoop = normalizeExportedGameData(coopJson);
+    if (!exportedCoop.coop || !exportedCoop.actions2 || exportedCoop.actions2.jump.touch !== 'button') return 'normalizar el juego exportado perdió el cooperativo o sus mandos';
+    const coopScene1 = exportedCoop.scene.scenes.find((s) => s.id === 'scene_1');
+    if (!coopScene1 || coopScene1.controlled2Id !== 'sprite_p2') return 'el juego exportado perdió el objeto del jugador 2';
+    const makeExportEngine = () => {
+      const ecs = new ECS(64);
+      ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
+      ecs.defineComponent('sprite', { frame: ['u16', 0] });
+      const frames = { missing: { id: 1 } };
+      let nextId = 2;
+      const atlas = {
+        frames,
+        frameId: (name) => (frames[name] ? frames[name].id : frames.missing.id),
+        registerExternalFrames(image, specs) {
+          for (const spec of specs) if (!frames[spec.name]) frames[spec.name] = { id: nextId++ };
+          return { added: specs.length, updated: 0, names: specs.map((s) => s.name), pages: 1 };
+        },
+      };
+      const input = {
+        down: new Set(), blockGameInput: false,
+        touchMove: { active: false, id: -1, dx: 0, dy: 0 }, touchMove2: { active: false, id: -1, dx: 0, dy: 0 },
+        actions: null, actions2: null, coop: false,
+        setActionBindings(a, a2) { this.actions = a; if (a2 !== undefined) this.actions2 = a2; },
+        setActionBindings2(a2) { this.actions2 = a2; return a2; },
+        setCoop(v) { this.coop = !!v; return this.coop; },
+        moveVector() { return { x: 0, y: 0 }; }, isDown() { return false; }, clearClicks() {},
+      };
+      const engine = {
+        world: {}, ecs, atlas, seed: 1337, paused: false, simTime: 0,
+        camera: { x: 0, y: 0, zoom: 1.5, shakeX: 0, shakeY: 0 },
+        input,
+        renderer: { setOccluderCheck() {}, beginFrame() {}, drawBlankBackdrop() {}, drawParallaxLayers() {}, drawECSSprites() {}, drawBlankPlayerLabels() {}, endFrame() {}, refreshAtlas() {} },
+        addSystem() { return this; }, addFrameListener() {},
+        setPaused(v) { this.paused = !!v; },
+        setGame(game) { this.game = game; if (game && typeof game.setup === 'function') game.setup(this); },
+        spawnSprite(opts = {}) {
+          return ecs.create({
+            transform: { x: Math.round((opts.x ?? 0) * FP), y: Math.round((opts.y ?? 0) * FP), rot: opts.rot ?? 0 },
+            sprite: { frame: atlas.frameId(opts.frame || 'missing') },
+          });
+        },
+      };
+      return { engine, input };
+    };
+    const storage = memoryStorage();
+    const fe1 = makeExportEngine();
+    const c1 = createExportedGame({ data: exportedCoop, engine: fe1.engine, imageElements: { img_hero: { width: 2, height: 1 } }, storage });
+    if (!c1.started) return 'el juego exportado cooperativo no arrancó';
+    if (!c1.game.isCoopEnabled() || fe1.input.coop !== true) return 'el juego exportado no activó el cooperativo en el juego ni en la entrada';
+    if (!fe1.input.actions2 || fe1.input.actions2.jump.keys.join(',') !== 'KeyU') return 'la entrada del juego exportado no recibió los mandos del jugador 2';
+    const playingScene = c1.game.testSandbox.scene.scenes.find((s) => s.id === 'scene_1');
+    const playP1 = playingScene.controlledId;
+    const playP2 = playingScene.controlled2Id;
+    if (!playP2 || playP2 === playP1) return 'el juego exportado no trae dos jugadores en la escena inicial';
+    for (let i = 0; i < 30; i++) c1.game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false }, { x: 0, y: 1, jump: false });
+    const savedP1 = c1.game.testPosition(playP1);
+    const savedP2 = c1.game.testPosition(playP2);
+    if (!savedP1 || !savedP2 || savedP1.x <= 0 || savedP2.y <= 0) return 'el juego exportado no movió a los dos jugadores por separado';
+    if (!c1.save()) return 'el juego exportado cooperativo no guardó la partida';
+    c1.stop();
+    const fe2 = makeExportEngine();
+    const c2 = createExportedGame({ data: exportedCoop, engine: fe2.engine, imageElements: { img_hero: { width: 2, height: 1 } }, storage });
+    if (!c2.started) return 'el juego exportado cooperativo no reabrió la partida guardada';
+    const restoredP1 = c2.game.testPosition(playP1);
+    const restoredP2 = c2.game.testPosition(playP2);
+    if (!restoredP1 || Math.abs(restoredP1.x - savedP1.x) > 0.001) return 'al reabrir se perdió la posición del jugador 1';
+    if (!restoredP2 || Math.abs(restoredP2.x - savedP2.x) > 0.001 || Math.abs(restoredP2.y - savedP2.y) > 0.001) return 'al reabrir se perdió la posición del jugador 2';
+    c2.stop();
+    if (typeof document !== 'undefined') {
+      const calls = [];
+      const fakeInput = { virtualAction(action, down, player) { calls.push({ action, down, player }); return true; } };
+      const btn2 = createTouchJumpButton(document, fakeInput, { player: 2 });
+      if (!btn2 || btn2.id !== 'exportJump2' || !btn2.className.includes('second') || !btn2.textContent.includes('J2')) return 'el botón táctil del jugador 2 no se creó con su etiqueta';
+      btn2.dispatchEvent(new Event('pointerdown'));
+      btn2.dispatchEvent(new Event('pointerup'));
+      if (!calls.some((c) => c.action === 'jump' && c.down === true && c.player === 2) || !calls.some((c) => c.action === 'jump' && c.down === false && c.player === 2)) return 'el botón táctil del jugador 2 no activa su salto';
+    }
+    return true;
+  });
+
+  test('diálogos: ramas, retratos, condiciones, acciones, Studio y exportación', () => {
+    const makeDialogueLibrary = (options = {}) => ({
+      version: 1,
+      dialogues: [{
+        id: 'dlg_test',
+        name: 'Prueba de ramas',
+        startOnPlay: options.startOnPlay !== false,
+        nodes: [
+          { id: 'n_start', kind: 'start', x: 20, y: 20, next: 'n_line' },
+          { id: 'n_line', kind: 'line', x: 200, y: 20, speaker: 'Anciano', text: 'Hola viajero', portrait: 'hero', next: 'n_choice' },
+          {
+            id: 'n_choice', kind: 'choice', x: 420, y: 20, text: '¿Qué haces?',
+            options: [
+              {
+                id: 'opt_a', label: 'Comprar', next: 'n_cond',
+                condition: { variable: 'monedas', op: '>=', value: 2 },
+                actions: [{ type: 'add_var', variable: 'monedas', amount: -2 }, { type: 'set_var', variable: 'compro', value: 1 }],
+              },
+              {
+                id: 'opt_b', label: 'Charlar', next: 'n_action_b',
+                condition: null,
+                actions: [{ type: 'add_var', variable: 'charlas', amount: 1 }],
+              },
+            ],
+          },
+          {
+            id: 'n_action_b', kind: 'action', x: 640, y: 280,
+            actions: [{ type: 'set_var', variable: 'saludo', value: 1 }],
+            next: 'n_b',
+          },
+          { id: 'n_cond', kind: 'condition', x: 640, y: 20, variable: 'monedas', op: '>=', value: 3, then: 'n_rich', else: 'n_poor' },
+          { id: 'n_rich', kind: 'line', x: 860, y: -40, speaker: 'Anciano', text: 'Aún te queda oro', portrait: '', next: '' },
+          { id: 'n_poor', kind: 'line', x: 860, y: 120, speaker: 'Anciano', text: 'Casi sin oro', portrait: '', next: '' },
+          { id: 'n_b', kind: 'line', x: 860, y: 300, speaker: 'Anciano', text: 'Cuéntame más', portrait: '', next: '' },
+        ],
+      }],
+    });
+
+    // 1) Normalización y conversación de ejemplo con dos ramas.
+    const defaultConv = createDefaultDialogue(0);
+    const defaultSummary = dialogueSummary(defaultConv);
+    if (defaultSummary.nodes !== 5 || defaultSummary.lines !== 3 || defaultSummary.choices !== 1) return 'la conversación de ejemplo no trae inicio, línea, elección y dos ramas';
+    const defaultChoice = defaultConv.nodes.find((n) => n.kind === 'choice');
+    if (!defaultChoice || defaultChoice.options.length !== 2 || !defaultChoice.options[0].next || !defaultChoice.options[1].next) return 'la elección de ejemplo no tiene dos respuestas conectadas';
+    if (defaultChoice.options[0].next === defaultChoice.options[1].next) return 'las dos respuestas de ejemplo llevan a la misma rama';
+    let lib = normalizeDialogueLibrary({
+      dialogues: [
+        ...makeDialogueLibrary().dialogues,
+        { id: 'dlg_test', name: 'Otra', startOnPlay: true, nodes: [{ id: 'x', kind: 'line', text: 'Hola', next: 'no_existe' }, { id: 'y', kind: 'inventado' }] },
+      ],
+    });
+    if (lib.dialogues.length !== 2) return 'la biblioteca no conserva las conversaciones válidas';
+    if (lib.dialogues.filter((d) => d.startOnPlay).length !== 1 || !lib.dialogues[0].startOnPlay) return 'sólo una conversación debe iniciar al jugar';
+    if (lib.dialogues[1].id === lib.dialogues[0].id) return 'la normalización no evitó identificadores duplicados';
+    if (initialDialogueId(lib) !== 'dlg_test') return 'la conversación inicial no es la marcada como inicio';
+    const lineOnly = lib.dialogues[1].nodes.find((n) => n.kind === 'start');
+    if (!lineOnly || !lineOnly.next) return 'una conversación sin nodo de inicio no recibió uno';
+    if (lib.dialogues[1].nodes.some((n) => n.kind === 'line' && n.next !== '')) return 'la normalización no limpió una referencia inexistente';
+    if (!dialogueVariables(makeDialogueLibrary()).includes('monedas')) return 'las variables de los diálogos no se detectan';
+    const validCheck = validateDialogueLibrary(makeDialogueLibrary(), { scenes: [{ id: 'scene_1', name: 'Inicio' }] });
+    if (!validCheck.ok) return 'la validación rechazó un diálogo válido';
+    const badSceneLib = normalizeDialogueLibrary({
+      dialogues: [{ id: 'dlg_bad', name: 'Escena mala', nodes: [
+        { id: 's', kind: 'start', next: 'a' },
+        { id: 'a', kind: 'action', actions: [{ type: 'change_scene', scene: 'No existe' }], next: '' },
+      ] }],
+    });
+    const badCheck = validateDialogueLibrary(badSceneLib, { scenes: [{ id: 'scene_1', name: 'Inicio' }] });
+    if (badCheck.ok || !badCheck.issues.some((issue) => issue.severity === 'error')) return 'la validación no avisó de una escena inexistente';
+
+    // 2) Runtime: líneas, retrato, elecciones filtradas por variables y acciones.
+    const base = makeDialogueLibrary();
+    const vars = { monedas: 5, charlas: 0 };
+    const scenesCalled = [];
+    const host = {
+      getVariable: (name) => Number(vars[name]) || 0,
+      setVariable: (name, value) => { vars[name] = value; },
+      changeScene: (ref) => { scenesCalled.push(ref); return true; },
+    };
+    const rt = new DialogueRuntime(base, { host });
+    let st = rt.start();
+    if (!st.active || st.kind !== 'line' || st.speaker !== 'Anciano' || st.portrait !== 'hero' || st.text !== 'Hola viajero') return 'el diálogo no mostró la primera línea con su retrato';
+    st = rt.advance();
+    if (st.kind !== 'choice' || st.options.length !== 2 || st.options[0].label !== 'Comprar' || st.options[1].label !== 'Charlar') return 'las opciones de la elección no se muestran correctamente';
+    st = rt.choose(0);
+    if (vars.monedas !== 3 || vars.compro !== 1) return 'la acción de la opción elegida no actualizó las variables';
+    if (st.kind !== 'line' || st.text !== 'Aún te queda oro') return 'la condición no siguió la rama verdadera';
+    st = rt.advance();
+    if (st.active || !st.finished) return 'la conversación no terminó al acabar la rama';
+
+    const varsPoor = { monedas: 2 };
+    const rtPoor = new DialogueRuntime(base, { host: { getVariable: (n) => Number(varsPoor[n]) || 0, setVariable: (n, v) => { varsPoor[n] = v; } } });
+    rtPoor.start();
+    rtPoor.advance();
+    st = rtPoor.choose(0);
+    if (st.text !== 'Casi sin oro') return 'la condición no siguió la rama falsa';
+
+    const varsNoMoney = { monedas: 0 };
+    const rtNoMoney = new DialogueRuntime(base, { host: { getVariable: (n) => Number(varsNoMoney[n]) || 0, setVariable: (n, v) => { varsNoMoney[n] = v; } } });
+    rtNoMoney.start();
+    st = rtNoMoney.advance();
+    if (st.options.length !== 1 || st.options[0].label !== 'Charlar') return 'la condición de la respuesta no filtró las opciones';
+    varsNoMoney.monedas = 5;
+    st = rtNoMoney.refresh();
+    if (st.options.length !== 2) return 'actualizar las variables no volvió a calcular las opciones';
+    st = rtNoMoney.choose(1);
+    if (varsNoMoney.charlas !== 1 || varsNoMoney.saludo !== 1) return 'las acciones de la opción o del nodo de acción no se ejecutaron';
+    if (st.kind !== 'line' || st.text !== 'Cuéntame más') return 'la rama de charlar no llegó a su línea';
+
+    const sceneLib = normalizeDialogueLibrary({
+      dialogues: [{
+        id: 'dlg_scene', name: 'Ir a escena', startOnPlay: false,
+        nodes: [
+          { id: 's', kind: 'start', next: 'l' },
+          { id: 'l', kind: 'line', text: 'Vamos', speaker: '', portrait: '', next: 'a' },
+          { id: 'a', kind: 'action', actions: [{ type: 'change_scene', scene: 'Nivel 2' }], next: '' },
+        ],
+      }],
+    });
+    const sceneRt = new DialogueRuntime(sceneLib, { host });
+    sceneRt.start();
+    sceneRt.advance();
+    if (!scenesCalled.includes('Nivel 2')) return 'la acción de cambiar de escena no se ejecutó';
+
+    // 3) BlankGame: inicio al jugar, panel, interactuar para avanzar, variables
+    // compartidas con las reglas y movimiento congelado durante el diálogo.
+    const game = new BlankGame({ saveKey: 'probon.test.dialogues' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    const fake = blankExportFakeEngine();
+    fake.engine.atlas.frames.hero = { id: 77, w: 16, h: 16 };
+    let interactDown = false;
+    fake.engine.input.isDown = (action) => action === 'interact' && interactDown;
+    game.setup(fake.engine);
+    const hero = game.addSceneSprite('hero', { x: 2, y: 2 });
+    if (!hero) return 'no se añadió el sprite para la prueba de diálogos';
+    game.setRuleGraph({ nodes: [], edges: [], variables: { monedas: 5 } });
+    game.setDialogues(base);
+    if (game.getDialogues().dialogues[0].name !== 'Prueba de ramas') return 'BlankGame no conserva los diálogos del proyecto';
+    if (!game.startTest()) return 'no arrancó la prueba del juego para los diálogos';
+    st = game.getDialogueState();
+    if (!st.active || st.dialogueId !== 'dlg_test' || st.text !== 'Hola viajero') return 'la conversación inicial no arrancó al jugar';
+    interactDown = true;
+    game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    const frozen = game.testPosition(hero.id);
+    if (!frozen || Math.abs(frozen.x - 2) > 0.001) return 'el jugador se movió con el diálogo abierto';
+    st = game.getDialogueState();
+    if (st.kind !== 'choice' || st.options.length !== 2) return 'la acción de interactuar no avanzó la línea hasta la elección';
+    game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    if (game.getDialogueState().kind !== 'choice') return 'mantener interactuar no debe resolver una elección';
+    st = game.chooseDialogue(0);
+    if (st.kind !== 'line' || st.text !== 'Aún te queda oro') return 'la elección del jugador no siguió la rama condicionada';
+    if (game.testSandbox.rules.getVariable('monedas') !== 3) return 'las acciones del diálogo no compartieron las variables con las reglas del juego';
+    interactDown = false;
+    game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    interactDown = true;
+    game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    st = game.getDialogueState();
+    if (st.active || !st.finished) return 'interactuar no cerró la última línea del diálogo';
+    interactDown = false;
+    game.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    const moved = game.testPosition(hero.id);
+    if (!moved || moved.x <= 2) return 'el jugador no volvió a moverse al terminar el diálogo';
+    game.startDialogue('dlg_test');
+    if (!game.isDialogueActive()) return 'startDialogue no abrió una conversación';
+    game.closeDialogue();
+    if (game.getDialogueState().active) return 'closeDialogue no cerró la conversación';
+    game.stopTest();
+    if (game.getDialogueState().active) return 'detener la prueba dejó el diálogo activo';
+
+    // Guardar y restaurar los diálogos en el guardado de BlankGame.
+    const gameWithSaved = new BlankGame({ saveKey: 'probon.test.dialogues.save' });
+    gameWithSaved.saveManager = { load: () => ({ dialogues: base }), save: () => true, lastError: null };
+    gameWithSaved.setup(blankExportFakeEngine().engine);
+    if (gameWithSaved.getDialogues().dialogues[0].id !== 'dlg_test') return 'cargar una partida no restauró los diálogos guardados';
+
+    // 4) Panel de diálogo táctil y retrato.
+    if (typeof document !== 'undefined') {
+      let drawn = false;
+      const fakeCanvas = {
+        width: 96, height: 96,
+        getContext: () => ({ clearRect() {}, drawImage() { drawn = true; }, imageSmoothingEnabled: false }),
+      };
+      const fakeAtlas = { frames: { hero: { x: 0, y: 0, w: 16, h: 16 } }, frameCanvas: () => ({}) };
+      if (!drawDialoguePortrait(fakeCanvas, fakeAtlas, 'hero') || !drawn) return 'el retrato del diálogo no se dibujó desde el atlas';
+      if (drawDialoguePortrait(fakeCanvas, fakeAtlas, 'no_existe')) return 'un retrato inexistente no debe dibujarse';
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      try {
+        let advanced = 0;
+        let chosen = -1;
+        const panel = createDialoguePanel({
+          doc: document, container,
+          onAdvance: () => { advanced++; },
+          onChoose: (index) => { chosen = index; },
+        });
+        if (!panel) return 'no se creó el panel de diálogo';
+        panel.update({
+          active: true, dialogueId: 'dlg_test', dialogueName: 'Prueba', nodeId: 'n_line', kind: 'line',
+          speaker: 'Anciano', text: 'Hola viajero', portrait: '', options: [], step: 0,
+        });
+        if (panel.panel.classList.contains('hidden')) return 'el panel de diálogo no se mostró';
+        if (panel.panel.querySelector('[data-dialogue-text]').textContent !== 'Hola viajero') return 'el panel no mostró el texto de la línea';
+        const continueBtn = panel.panel.querySelector('[data-dialogue-continue]');
+        if (!continueBtn || continueBtn.classList.contains('hidden')) return 'el panel no mostró el botón Continuar';
+        continueBtn.click();
+        if (advanced !== 1) return 'el botón Continuar del panel no avanzó el diálogo';
+        panel.update({
+          active: true, dialogueId: 'dlg_test', dialogueName: 'Prueba', nodeId: 'n_choice', kind: 'choice',
+          speaker: '', text: '¿Qué haces?', portrait: '', step: 1,
+          options: [{ index: 0, label: 'Comprar' }, { index: 2, label: 'Charlar' }],
+        });
+        const choiceBtns = panel.panel.querySelectorAll('[data-dialogue-choice]');
+        if (choiceBtns.length !== 2) return 'el panel no mostró las opciones del diálogo';
+        choiceBtns[1].click();
+        if (chosen !== 2) return 'tocar una opción del panel no eligió su respuesta';
+        panel.update(null);
+        if (!panel.panel.classList.contains('hidden')) return 'el panel de diálogo no se ocultó al terminar';
+        panel.destroy();
+      } finally {
+        container.remove();
+      }
+    }
+
+    // 5) Proyecto .probon: guardar y aplicar diálogos.
+    const blankProject = Studio.prototype.newProjectContent.call({}, 'Diálogos', PROJECT_MODE_BLANK);
+    if (!blankProject.dialogues || !Array.isArray(blankProject.dialogues.dialogues) || blankProject.dialogues.dialogues.length !== 0) return 'el proyecto nuevo 2D no trae una biblioteca de diálogos vacía';
+    const projGame = new BlankGame({ saveKey: 'probon.test.dialogues.project' });
+    projGame.world = { autotileRules: {}, wangRules: {} };
+    projGame.engine = { input: { setActionBindings() {}, setActionBindings2() {}, setCoop() {} } };
+    projGame.applyScene(normalizeBlankScene({
+      scenes: [{ id: 'scene_1', name: 'Inicio', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 }, objects: [
+        { id: 'a', name: 'Héroe', frame: 'hero', x: 1, y: 1 },
+      ] }],
+      initialSceneId: 'scene_1', activeSceneId: 'scene_1',
+    }));
+    projGame.setDialogues(base);
+    const projStudio = {
+      projectName: 'Diálogos', projectId: 'p',
+      library: { get: () => ({ mode: PROJECT_MODE_BLANK }) },
+      _q: () => null, editor: null, mods: null, ui: null, diagnostics: null,
+      game: projGame, dialogueEditor: null,
+      graph: { getState: () => ({ nodes: [], edges: [], variables: {} }), setState() {} },
+      gallery: { toJSON: () => blankProject.pixel, fromJSON() {} },
+      shaderGraph: { getState: () => null, setState() {} },
+      aiBridge: { getState: () => null, applyState() {} },
+      engineCode: { getCode: () => '', setCode() {} },
+      engine: { seed: 1337 },
+      history: { seed() {} },
+      log() {}, onToast() {}, onLive() {}, onApplied() {}, showRight() {},
+    };
+    const builtProject = Studio.prototype.buildProject.call(projStudio);
+    if (!builtProject.dialogues || builtProject.dialogues.dialogues.length !== 1) return 'el proyecto .probon no guarda los diálogos';
+    if (builtProject.dialogues.dialogues[0].nodes.some((n) => n.kind === 'condition') !== true) return 'el proyecto .probon perdió los nodos de condición del diálogo';
+    const applyGame = new BlankGame({ saveKey: 'probon.test.dialogues.apply' });
+    applyGame.world = { autotileRules: {}, wangRules: {} };
+    applyGame.engine = { input: { setActionBindings() {}, setActionBindings2() {}, setCoop() {} } };
+    const applyStudio = { ...projStudio, game: applyGame, dialogueEditor: null };
+    const storedProject = {
+      ...blankProject, name: 'Diálogos',
+      dialogues: builtProject.dialogues,
+      blankScene: builtProject.blankScene,
+    };
+    Studio.prototype.applyProject.call(applyStudio, storedProject, { silent: true });
+    if (applyGame.getDialogues().dialogues.length !== 1 || applyGame.getDialogues().dialogues[0].name !== 'Prueba de ramas') return 'aplicar el proyecto no restauró los diálogos';
+    if (!applyGame.getDialogues().dialogues[0].nodes.some((n) => n.kind === 'choice' && n.options[0].condition?.variable === 'monedas')) return 'aplicar el proyecto perdió la condición de una respuesta';
+
+    // 6) Editor de diálogos en Studio: crear conversación con dos ramas,
+    // editar nodos, probar la vista previa con variables y guardar.
+    if (typeof document !== 'undefined') {
+      let external = emptyDialogueLibrary();
+      let changeCalls = 0;
+      let saveCalls = 0;
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      try {
+        const editor = new DialogueEditor({
+          engine: { atlas: { frames: { hero: { id: 1, x: 0, y: 0, w: 16, h: 16 }, meta: { id: 2, x: 16, y: 0, w: 16, h: 16 } } } },
+          getLibrary: () => external,
+          getFrames: () => ['hero', 'meta'],
+          getAtlas: () => null,
+          getVariables: () => ({ monedas: 0 }),
+          getScenes: () => [{ id: 'scene_1', name: 'Inicio' }, { id: 'scene_2', name: 'Nivel 2' }],
+          onChange: () => { changeCalls++; external = editor.getState(); },
+          onSave: () => { saveCalls++; return true; },
+          onToast: () => {},
+        });
+        editor.mount(host);
+        editor.open();
+        if (editor.root.querySelector('#dialogueEmpty').classList.contains('hidden')) return 'el editor vacío no muestra el aviso para crear una conversación';
+        editor.root.querySelector('#dialogueNew').click();
+        if (editor.library.dialogues.length !== 1) return 'Nueva no creó la conversación';
+        let conv = editor.library.dialogues[0];
+        if (dialogueSummary(conv).choices !== 1) return 'la conversación nueva no trae una elección';
+        const choice = conv.nodes.find((n) => n.kind === 'choice');
+        if (choice.options.length !== 2 || !choice.options[0].next || !choice.options[1].next || choice.options[0].next === choice.options[1].next) return 'la conversación nueva no tiene dos ramas distintas';
+        if (editor.root.querySelectorAll('.dialogue-node').length !== conv.nodes.length) return 'el lienzo no dibujó todos los nodos de la conversación';
+        if (!editor.root.querySelector('#dialogueTest') || !editor.root.querySelector('#dialogueSave')) return 'la barra superior no tiene Probar y Guardar';
+        if (!editor.root.querySelector('[data-dialogue-add="start"]') || !editor.root.querySelector('[data-dialogue-add="line"]') || !editor.root.querySelector('[data-dialogue-add="choice"]') || !editor.root.querySelector('[data-dialogue-add="condition"]') || !editor.root.querySelector('[data-dialogue-add="action"]')) return 'el lienzo no ofrece los cinco tipos de nodo';
+
+        const lineNode = conv.nodes.find((n) => n.kind === 'line');
+        const textInput = editor.root.querySelector(`[data-node-text="${lineNode.id}"]`);
+        if (!textInput) return 'el nodo de línea no tiene campo de texto';
+        textInput.value = 'Hola desde la prueba';
+        textInput.dispatchEvent(new Event('input', { bubbles: true }));
+        if (editor.getState().dialogues[0].nodes.find((n) => n.id === lineNode.id).text !== 'Hola desde la prueba') return 'editar el texto de la línea no actualizó la conversación';
+        const portraitSelect = editor.root.querySelector(`[data-node-portrait="${lineNode.id}"]`);
+        if (!portraitSelect || ![...portraitSelect.options].some((o) => o.value === 'hero')) return 'el nodo de línea no ofrece los retratos del atlas';
+        portraitSelect.value = 'hero';
+        portraitSelect.dispatchEvent(new Event('change', { bubbles: true }));
+        if (editor.getState().dialogues[0].nodes.find((n) => n.id === lineNode.id).portrait !== 'hero') return 'elegir el retrato no se guardó en el nodo';
+
+        const optionId = choice.options[0].id;
+        const optionLabel = editor.root.querySelector(`[data-option-label="${optionId}"]`);
+        if (!optionLabel) return 'la elección no muestra sus respuestas editables';
+        optionLabel.value = 'Comprar';
+        optionLabel.dispatchEvent(new Event('input', { bubbles: true }));
+        const condBox = editor.root.querySelector(`[data-option-cond="${optionId}"]`);
+        const condVar = condBox?.querySelector('[data-cond-variable]');
+        const condOp = condBox?.querySelector('[data-cond-op]');
+        const condVal = condBox?.querySelector('[data-cond-value]');
+        if (!condVar || !condOp || !condVal) return 'la respuesta no permite editar su condición';
+        condVar.value = 'monedas';
+        condVar.dispatchEvent(new Event('input', { bubbles: true }));
+        condOp.value = '>=';
+        condOp.dispatchEvent(new Event('change', { bubbles: true }));
+        condVal.value = '2';
+        condVal.dispatchEvent(new Event('input', { bubbles: true }));
+        let storedOpt = editor.getState().dialogues[0].nodes.find((n) => n.id === choice.id).options[0];
+        if (storedOpt.label !== 'Comprar') return 'editar la respuesta no actualizó su etiqueta';
+        if (!storedOpt.condition || storedOpt.condition.variable !== 'monedas' || storedOpt.condition.op !== '>=' || storedOpt.condition.value !== 2) return 'la condición de la respuesta no se guardó';
+        let optActionsBox = editor.root.querySelector(`[data-option-actions="${optionId}"]`);
+        optActionsBox.querySelector('.dialogue-add-action').click();
+        storedOpt = editor.getState().dialogues[0].nodes.find((n) => n.id === choice.id).options[0];
+        if (storedOpt.actions.length !== 1) return 'añadir una acción a la respuesta no la guardó';
+        optActionsBox = editor.root.querySelector(`[data-option-actions="${optionId}"]`);
+        const actionType = optActionsBox.querySelector('[data-action-type]');
+        actionType.value = 'add_var';
+        actionType.dispatchEvent(new Event('change', { bubbles: true }));
+        optActionsBox = editor.root.querySelector(`[data-option-actions="${optionId}"]`);
+        const actionVar = optActionsBox.querySelector('[data-action-variable]');
+        const actionVal = optActionsBox.querySelector('[data-action-value]');
+        actionVar.value = 'monedas';
+        actionVar.dispatchEvent(new Event('input', { bubbles: true }));
+        actionVal.value = '-2';
+        actionVal.dispatchEvent(new Event('input', { bubbles: true }));
+        storedOpt = editor.getState().dialogues[0].nodes.find((n) => n.id === choice.id).options[0];
+        if (!storedOpt.actions[0] || storedOpt.actions[0].type !== 'add_var' || storedOpt.actions[0].variable !== 'monedas' || storedOpt.actions[0].amount !== -2) return 'la acción de la respuesta no se guardó';
+
+        editor.root.querySelector('[data-dialogue-add="condition"]').click();
+        conv = editor.getState().dialogues[0];
+        const condNode = conv.nodes.find((n) => n.kind === 'condition');
+        if (!condNode) return 'el botón Condición no añadió el nodo';
+        if (!editor._connect(condNode.id, 'then', lineNode.id)) return 'no se pudo conectar la salida de la condición';
+        if (editor.getState().dialogues[0].nodes.find((n) => n.id === condNode.id).then !== lineNode.id) return 'la conexión de la condición no se guardó';
+        editor._disconnect(condNode.id, 'then');
+        if (editor.getState().dialogues[0].nodes.find((n) => n.id === condNode.id).then !== '') return 'cortar el cable de la condición no lo desconectó';
+
+        const startBox = editor.root.querySelector('#dialogueStartOnPlay');
+        startBox.checked = true;
+        startBox.dispatchEvent(new Event('change', { bubbles: true }));
+        if (editor.getState().dialogues[0].startOnPlay !== true) return 'marcar Iniciar al jugar no se guardó';
+        if (!editor.getState().dialogues.some((d) => d.startOnPlay)) return 'la conversación no queda marcada como inicial';
+
+        editor.root.querySelector('#dialogueTest').click();
+        if (!editor.previewActive) return 'Probar no inició la vista previa';
+        if (editor.previewText.textContent !== 'Hola desde la prueba') return `la vista previa no mostró la línea editada: ${editor.previewText.textContent}`;
+        if (editor.previewContinue.hidden) return 'la vista previa no permite avanzar la línea';
+        editor.previewContinue.click();
+        let previewChoices = editor.previewChoices.querySelectorAll('[data-preview-choice]');
+        if (previewChoices.length !== 1) return `la condición de la respuesta no filtró la vista previa: ${previewChoices.length}`;
+        const varInput = editor.root.querySelector('[data-dialogue-var="monedas"]');
+        if (!varInput) return 'la vista previa no ofrece editar la variable de prueba';
+        varInput.value = '5';
+        varInput.dispatchEvent(new Event('input', { bubbles: true }));
+        previewChoices = editor.previewChoices.querySelectorAll('[data-preview-choice]');
+        if (previewChoices.length !== 2) return 'cambiar la variable de prueba no actualizó las opciones visibles';
+        editor.previewChoices.querySelector('[data-preview-choice="0"]').click();
+        if (editor.previewVars.monedas !== 3) return `la acción elegida en la vista previa no actualizó la variable: ${editor.previewVars.monedas}`;
+        if (editor.previewText.textContent !== '¡Gracias! Nos vemos.') return `la vista previa no siguió la rama elegida: ${editor.previewText.textContent}`;
+        editor.previewContinue.click();
+        if (!editor.previewStatus.textContent.includes('Fin')) return 'la vista previa no indicó el final del diálogo';
+        editor.root.querySelector('#dialogueSave').click();
+        if (saveCalls !== 1) return 'Guardar del editor no guardó el proyecto';
+        if (changeCalls < 1 || external.dialogues.length !== 1) return 'los cambios del editor no se notificaron al proyecto';
+        editor.close();
+        if (editor.isOpen()) return 'el editor no se cerró';
+        external = emptyDialogueLibrary();
+      } finally {
+        host.remove();
+      }
+    }
+
+    // 7) Exportación web: game.json incluye los diálogos, el retrato viaja en
+    // el paquete y el runtime exportado los muestra e interactúa con ellos.
+    if (webGameRuntimeModules('blank').includes('core/dialogues.js') !== true) return 'el runtime exportado no incluye el módulo de diálogos';
+    if (webGameRuntimeModules('blank').includes('ui/dialogue-panel.js') !== true) return 'el runtime exportado no incluye el panel de diálogo';
+    const dialogueFx = webExportFixture();
+    dialogueFx.graph.variables = { monedas: 5 };
+    dialogueFx.dialogues = base;
+    const dialogueReport = analyzeWebGameExport(dialogueFx, { builtinFrames: new Set() });
+    if (!dialogueReport.ok) return `el análisis rechazó los diálogos válidos: ${JSON.stringify(dialogueReport.missing)}`;
+    if (dialogueReport.summary.dialogues !== 1) return 'el resumen de exportación no cuenta los diálogos';
+    if (dialogueReport.warnings.some((w) => w.code === 'dialogo-sin-inicio')) return 'un diálogo con inicio al jugar no debe avisar de que no inicia';
+    const noStartFx = webExportFixture();
+    noStartFx.dialogues = { version: 1, dialogues: [{ ...base.dialogues[0], startOnPlay: false }] };
+    const noStartReport = analyzeWebGameExport(noStartFx, { builtinFrames: new Set() });
+    if (!noStartReport.ok || !noStartReport.warnings.some((w) => w.code === 'dialogo-sin-inicio')) return 'la exportación no avisa cuando ningún diálogo inicia al jugar';
+    const badPortraitFx = webExportFixture();
+    badPortraitFx.dialogues = { version: 1, dialogues: [{ ...base.dialogues[0], nodes: base.dialogues[0].nodes.map((n) => (n.kind === 'line' ? { ...n, portrait: 'fantasma' } : n)) }] };
+    const badPortraitReport = analyzeWebGameExport(badPortraitFx, { builtinFrames: new Set() });
+    if (badPortraitReport.ok || !badPortraitReport.missing.some((m) => /retrato|sprite/.test(m.message))) return 'la exportación no avisó del retrato inexistente';
+    const dialogueBuilt = buildWebGameExport(dialogueFx, { moduleSources: webExportModuleStubs('blank'), builtinFrames: new Set(), persist: true });
+    if (!dialogueBuilt.ok) return `el paquete con diálogos salió con faltantes: ${JSON.stringify(dialogueBuilt.missing)}`;
+    const dialogueJson = JSON.parse(dialogueBuilt.files.find((f) => f.path === 'game.json').data);
+    if (!dialogueJson.dialogues || dialogueJson.dialogues.dialogues.length !== 1) return 'game.json no incluye los diálogos';
+    if (dialogueJson.dialogues.dialogues[0].nodes.some((n) => n.kind === 'line' && n.portrait === 'hero') !== true) return 'game.json perdió el retrato de la línea';
+    if (!dialogueBuilt.files.some((f) => f.path === 'runtime/core/dialogues.js') || !dialogueBuilt.files.some((f) => f.path === 'runtime/ui/dialogue-panel.js')) return 'el paquete no copió los módulos de diálogos';
+    const dialogueIndex = dialogueBuilt.files.find((f) => f.path === 'index.html').data;
+    if (!dialogueIndex.includes('.blank-dialogue-panel')) return 'la página exportada no incluye el panel de diálogo';
+    const exportedDialogue = normalizeExportedGameData(dialogueJson);
+    if (!exportedDialogue.dialogues || exportedDialogue.dialogues.dialogues[0].name !== 'Prueba de ramas') return 'normalizar el juego exportado perdió los diálogos';
+    const exportedOpt = exportedDialogue.dialogues.dialogues[0].nodes.find((n) => n.kind === 'choice').options[0];
+    if (!exportedOpt.condition || exportedOpt.condition.variable !== 'monedas' || exportedOpt.actions[0].type !== 'add_var') return 'el juego exportado perdió condiciones o acciones del diálogo';
+
+    const fe1 = blankExportFakeEngine();
+    fe1.engine.atlas.frames.hero = { id: 60, w: 16, h: 16 };
+    let exportedInteract = false;
+    fe1.engine.input.isDown = (action) => action === 'interact' && exportedInteract;
+    const dialogueStorage = memoryStorage();
+    const exportedController = createExportedGame({
+      data: exportedDialogue, engine: fe1.engine,
+      imageElements: { img_hero: { width: 2, height: 1 } }, storage: dialogueStorage, persist: true,
+    });
+    if (!exportedController.started) return 'el juego exportado con diálogos no arrancó';
+    st = exportedController.game.getDialogueState();
+    if (!st.active || st.text !== 'Hola viajero' || st.portrait !== 'hero') return 'el juego exportado no abrió la conversación inicial con su retrato';
+    exportedInteract = true;
+    exportedController.game.stepTestSandbox(1 / 60);
+    st = exportedController.game.getDialogueState();
+    if (st.kind !== 'choice' || st.options.length !== 2) return 'el juego exportado no avanzó con interactuar hasta las opciones';
+    exportedInteract = false;
+    st = exportedController.game.chooseDialogue(0);
+    if (st.kind !== 'line' || st.text !== 'Aún te queda oro') return 'el juego exportado no ejecutó las acciones y la condición de la rama';
+    exportedController.game.stepTestSandbox(1 / 60);
+    exportedInteract = true;
+    exportedController.game.stepTestSandbox(1 / 60);
+    st = exportedController.game.getDialogueState();
+    if (st.active || !st.finished) return 'el juego exportado no cerró el diálogo con interactuar';
+    exportedInteract = false;
+    if (!exportedController.save()) return 'el juego exportado con diálogos no guardó la partida';
+    exportedController.stop();
+    const fe2 = blankExportFakeEngine();
+    fe2.engine.atlas.frames.hero = { id: 60, w: 16, h: 16 };
+    const restoredController = createExportedGame({
+      data: exportedDialogue, engine: fe2.engine,
+      imageElements: { img_hero: { width: 2, height: 1 } }, storage: dialogueStorage, persist: true,
+    });
+    if (!restoredController.started) return 'el juego exportado no reabrió la partida con diálogos';
+    if (restoredController.game.getDialogueState().active) return 'al reabrir la partida guardada el diálogo inicial volvió a abrirse';
+    restoredController.stop();
     return true;
   });
 

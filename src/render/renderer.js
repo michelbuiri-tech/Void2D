@@ -1,4 +1,4 @@
-// Renderizador WebGL2 por lotes de Probon.
+// Renderizador WebGL2 por lotes de Void2D.
 // Un único draw call para todos los sprites y tiles, con shader de iluminación
 // 2D, mapas de normales, viento en vértices, HDR y post-procesado degradable.
 import { FP, cosTurn, sinTurn, rgbaToTint } from '../core/fixed.js';
@@ -199,7 +199,7 @@ function compile(gl, type, source) {
   if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
     const log = gl.getShaderInfoLog(sh);
     gl.deleteShader(sh);
-    throw new Error('Probon shader: ' + log);
+    throw new Error('Void2D shader: ' + log);
   }
   return sh;
 }
@@ -216,7 +216,7 @@ function makeProgram(gl, vsSource, fsSource) {
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
     const log = gl.getProgramInfoLog(prog);
     gl.deleteProgram(prog);
-    throw new Error('Probon program: ' + log);
+    throw new Error('Void2D program: ' + log);
   }
   return prog;
 }
@@ -252,7 +252,7 @@ export class Renderer {
       desynchronized: true,
     });
     if (!gl) {
-      throw new Error('Probon necesita WebGL2. Actualiza el navegador o activa la aceleración gráfica.');
+      throw new Error('Void2D necesita WebGL2. Actualiza el navegador o activa la aceleración gráfica.');
     }
     this.gl = gl;
     this.cssWidth = 1;
@@ -563,7 +563,7 @@ export class Renderer {
       gl.deleteFramebuffer(fbo);
       gl.deleteTexture(tex);
     }
-    throw new Error('Probon: no se pudo crear el render target');
+    throw new Error('Void2D: no se pudo crear el render target');
   }
 
   _disposeTarget(t) {
@@ -792,6 +792,74 @@ export class Renderer {
         this._quad(grid, tx, ty, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, grid.h * zoom, 0);
         this.visibleTileCount++;
       }
+    }
+  }
+
+  // Dibuja las capas de fondo parallax del proyecto 2D vacío detrás de los
+  // objetos. Cada capa referencia una imagen del atlas y se desplaza respecto
+  // a la cámara según speedX/speedY (0 = fija en pantalla, 1 = pegada al
+  // mundo). Con repetición cubre la pantalla en mosaico; la opacidad se aplica
+  // como alfa. Sin capas no dibuja nada y la escena conserva su fondo plano.
+  drawParallaxLayers(layers = []) {
+    const list = Array.isArray(layers) ? layers : [];
+    if (!list.length) return;
+    const cam = this.camera;
+    const zoom = cam.zoom;
+    const frames = this.atlas?.frames || null;
+    if (!frames) return;
+    const width = this.cssWidth;
+    const height = this.cssHeight;
+    const pxPerWorld = TILE_PX * zoom;
+    if (!(pxPerWorld > 0)) return;
+    for (let i = 0; i < list.length; i++) {
+      const layer = list[i];
+      if (!layer || typeof layer.image !== 'string' || !layer.image) continue;
+      const frame = frames[layer.image];
+      if (!frame || !(frame.w > 0) || !(frame.h > 0)) continue;
+      const opacity = Math.max(0, Math.min(1, Number.isFinite(Number(layer.opacity)) ? Number(layer.opacity) : 1));
+      if (opacity <= 0) continue;
+      const speedX = Number.isFinite(Number(layer.speedX)) ? Number(layer.speedX) : 0.5;
+      const speedY = Number.isFinite(Number(layer.speedY)) ? Number(layer.speedY) : 0.5;
+      const metaY = frame.h * zoom;
+      if (layer.repeat) {
+        const stepX = frame.w * zoom;
+        const stepY = frame.h * zoom;
+        if (!(stepX > 0) || !(stepY > 0)) continue;
+        // Centros del mosaico en pantalla: se desplazan con la cámara en
+        // proporción a speedX/speedY y se ajustan al periodo de la imagen.
+        const baseX = width / 2 - cam.x * speedX * pxPerWorld;
+        const baseY = height / 2 - cam.y * speedY * pxPerWorld;
+        const startX = ((baseX % stepX) + stepX) % stepX;
+        const startY = ((baseY % stepY) + stepY) % stepY;
+        for (let py = startY - stepY; py < height + stepY; py += stepY) {
+          const wy = cam.y + (py - height / 2) / pxPerWorld;
+          for (let px = startX - stepX; px < width + stepX; px += stepX) {
+            if (this.quadCount >= MAX_QUADS) return;
+            const wx = cam.x + (px - width / 2) / pxPerWorld;
+            this._quad(frame, wx, wy, 1, 0, 0, 0, 1, 1, 1, opacity, 0, 0, 0, 0, 1, metaY, 0);
+          }
+        }
+      } else {
+        this._quad(frame, cam.x * (1 - speedX), cam.y * (1 - speedY), 1, 0, 0, 0, 1, 1, 1, opacity, 0, 0, 0, 0, 1, metaY, 0);
+      }
+    }
+  }
+
+  // Dibuja la etiqueta J1/J2 sobre cada jugador local en cooperativo.
+  drawBlankPlayerLabels(labels = []) {
+    const list = Array.isArray(labels) ? labels : [];
+    if (!list.length) return;
+    const frames = this.atlas?.frames || null;
+    if (!frames) return;
+    const zoom = this.camera?.zoom || 1;
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i];
+      if (!item) continue;
+      const frame = frames[item.player === 2 ? 'blank_tag_j2' : 'blank_tag_j1'];
+      if (!frame) continue;
+      const wx = Number(item.x) || 0;
+      const wy = (Number(item.y) || 0) - 0.9;
+      this._quad(frame, wx, wy, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, frame.h * zoom, 0);
     }
   }
 

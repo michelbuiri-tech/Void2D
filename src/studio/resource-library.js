@@ -585,6 +585,19 @@ export function collectResourceUsages(library, id, context = {}) {
           label: `Escena «${sc.name || sc.id}» · objeto «${obj.name || obj.id}»${hit.frame ? ` (${hit.frame})` : ''}`,
         });
       }
+      for (const layer of Array.isArray(sc.backgroundLayers) ? sc.backgroundLayers : []) {
+        const hit = objectMatchesResource(item, { frame: layer?.image, imageResourceId: layer?.imageResourceId });
+        if (!hit) continue;
+        out.push({
+          kind: 'scene-layer',
+          sceneId: sc.id || '',
+          sceneName: sc.name || '',
+          objectId: layer.id || '',
+          objectName: layer.id || layer.image || '',
+          ...hit,
+          label: `Escena «${sc.name || sc.id}» · capa de fondo «${layer.id || layer.image || ''}»${hit.frame ? ` (${hit.frame})` : ''}`,
+        });
+      }
     }
     for (const prefab of Array.isArray(scene.prefabs) ? scene.prefabs : []) {
       for (const obj of Array.isArray(prefab.objects) ? prefab.objects : []) {
@@ -619,7 +632,7 @@ export function collectResourceUsages(library, id, context = {}) {
     }
   }
   if (item.type === 'script') {
-    if (item.scriptId === 'engine') out.push({ kind: 'engine', field: 'engineCode', label: 'Código del motor (ProbonScript)' });
+    if (item.scriptId === 'engine') out.push({ kind: 'engine', field: 'engineCode', label: 'Código del motor (VoidScript)' });
     if (item.scriptId === 'custom') out.push({ kind: 'mod', field: 'customMod', label: 'Mod personalizado del proyecto' });
   }
   return out;
@@ -647,6 +660,22 @@ export function replaceSceneResourceReferences(scene, oldItem, newItem) {
     ? (newItem.type === 'font' ? (newItem.fontId || newItem.id)
       : newItem.type === 'script' ? (newItem.scriptId || newItem.id) : newItem.id)
     : '';
+  if (oldItem.type === 'image') {
+    for (const sc of Array.isArray(scene.scenes) ? scene.scenes : []) {
+      for (const layer of Array.isArray(sc.backgroundLayers) ? sc.backgroundLayers : []) {
+        if (!layer || typeof layer !== 'object') continue;
+        if (Array.isArray(oldItem.frameNames) && oldItem.frameNames.includes(layer.image)) {
+          const nextFrame = newItem && newItem.type === 'image' ? remapImageFrame(oldItem, newItem, layer.image) : layer.image;
+          if (newItem && nextFrame && nextFrame !== layer.image) { layer.image = nextFrame; changed++; }
+        }
+        if (typeof layer.imageResourceId === 'string' && candidates.has(layer.imageResourceId)) {
+          if (newItem && newItem.type === 'image') layer.imageResourceId = newItem.id;
+          else delete layer.imageResourceId;
+          changed++;
+        }
+      }
+    }
+  }
   for (const objects of lists) {
     for (const obj of objects) {
       if (!obj || typeof obj !== 'object') continue;

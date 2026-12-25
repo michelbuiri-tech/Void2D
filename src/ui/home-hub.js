@@ -1,4 +1,4 @@
-// Inicio de Probon: pantalla sobria con iconos de línea y accesos directos a
+// Inicio de Void2D: pantalla sobria con iconos de línea y accesos directos a
 // cada parte del motor, sin menús escondidos ni que deslizar la página.
 import { icon } from './icons.js';
 import { normalizeSessionStats, formatStatValue } from '../core/session-stats.js';
@@ -50,18 +50,18 @@ export class HomeHub {
     const root = document.createElement('section');
     root.id = 'homeHub';
     root.className = 'home-hub hidden';
-    root.setAttribute('aria-label', 'Inicio de Probon');
+    root.setAttribute('aria-label', 'Inicio de Void2D');
     root.innerHTML = `
       <div class="hub-inner">
         <header class="hub-head">
           <div class="hub-logo">
-            <span class="hub-mark" aria-hidden="true">P</span>
-            <div class="hub-logo-copy"><strong>PROBON</strong><small>Motor 2D · editor visual · IA local</small></div>
+            <span class="hub-mark" aria-hidden="true"></span>
+            <div class="hub-logo-copy"><strong>Void2D</strong><small>Motor 2D · agujero negro</small></div>
           </div>
         </header>
         <button type="button" class="hub-play" id="hubPlay" data-focusable aria-label="Jugar">
           <span class="hub-play-icon" aria-hidden="true">${icon('play')}</span>
-          <span class="hub-play-copy"><b>Jugar</b><small>Entrar al mundo de Probon</small></span>
+          <span class="hub-play-copy"><b>Jugar</b><small>Entrar al mundo de Void2D</small></span>
         </button>
         <section class="hub-stats hidden" id="hubStats" aria-label="Estadísticas del proyecto">
           <header class="hub-stats-head">

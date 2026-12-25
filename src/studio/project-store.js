@@ -1,4 +1,4 @@
-// Guardado del proyecto de Probon Studio: assets, grafo, galería pixel, UI,
+// Guardado del proyecto de Void2D Studio: assets, grafo, galería pixel, UI,
 // datos y mods. Un clic guarda; exportar/importar archivo .probon.
 export const PROJECT_KEY = 'probon.project.v1';
 export const PROJECT_FORMAT = 'probon-project';
@@ -36,7 +36,7 @@ export class ProjectStore {
       const raw = this.storage.getItem(this.key);
       if (!raw) return null;
       const data = JSON.parse(raw);
-      if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Probon.');
+      if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Void2D.');
       this.lastError = null;
       return data;
     } catch (err) {
@@ -50,7 +50,7 @@ export class ProjectStore {
     try { this.storage.removeItem(this.key); } catch (err) { /* ignorar */ }
   }
 
-  download(project, filename = 'probon-project.probon') {
+  download(project, filename = 'void2d-project.probon') {
     try {
       const payload = { ...project, format: PROJECT_FORMAT, version: PROJECT_VERSION, savedAt: Date.now() };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -72,7 +72,7 @@ export class ProjectStore {
       reader.onload = () => {
         try {
           const data = JSON.parse(String(reader.result || ''));
-          if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Probon.');
+          if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Void2D.');
           resolve(data);
         } catch (err) { reject(err); }
       };

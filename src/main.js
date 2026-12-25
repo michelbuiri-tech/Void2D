@@ -1,4 +1,4 @@
-// Aplicación de Probon: conecta motor, juego de ejemplo, mods, audio, HUD,
+// Aplicación de Void2D: conecta motor, juego de ejemplo, mods, audio, HUD,
 // paneles, editor, ajustes, multijugador y accesibilidad.
 import { Engine } from './engine.js';
 import { SampleGame } from './game/sample.js';
@@ -43,6 +43,7 @@ import {
   appInstallSectionHtml, createPwaInstaller, isEmbeddedAndroidApp, mountAppInstallControls,
 } from './ui/app-install.js';
 import { syncForcedLandscape, initForcedLandscape, localPointer, localBottom, isForcedLandscape } from './ui/orientation.js';
+import { createDialoguePanel } from './ui/dialogue-panel.js';
 
 const $ = (id) => document.getElementById(id);
 const canvas = $('game');
@@ -84,6 +85,7 @@ let appInstallPanel = null;
 let gameReady = false;
 let blankTesting = false;
 let blankTestSession = null;
+let blankDialoguePanel = null;
 let suppressStudioReturn = false;
 let blankHudTimer = 0;
 let chatOpen = false;
@@ -926,7 +928,7 @@ async function importProjectFromChooser(file) {
 function exportProjectBackupFromChooser() {
   if (!projectLibrary) return false;
   const stamp = new Date().toISOString().slice(0, 10);
-  if (!projectLibrary.downloadBackup(`probon-backup-${stamp}.probonbackup`)) {
+  if (!projectLibrary.downloadBackup(`void2d-backup-${stamp}.probonbackup`)) {
     toast(`No se pudo exportar la copia de seguridad: ${projectLibrary.lastError || 'error desconocido'}`);
     return false;
   }
@@ -1044,7 +1046,9 @@ function playBlankScene() {
   engine.input.blockGameInput = false;
   engine.input.down.clear();
   engine.input.touchMove.active = false;
+  if (engine.input.touchMove2) engine.input.touchMove2.active = false;
   engine.input.clearClicks();
+  engine.input.virtualAction?.('jump', false, 2);
   app.classList.add('blank-testing');
   $('blankTestBar')?.classList.remove('hidden');
   syncPauseUi();
@@ -1065,14 +1069,18 @@ function exitBlankTest(reopenStudio = true) {
   blankTesting = false;
   app.classList.remove('blank-testing');
   $('blankTestBar')?.classList.add('hidden');
+  blankDialoguePanel?.hide();
   if (engine) {
     engine.input.down.clear();
     engine.input.touchMove.active = false;
+    if (engine.input.touchMove2) engine.input.touchMove2.active = false;
     engine.input.clearClicks();
     engine.input.virtualAction?.('jump', false);
+    engine.input.virtualAction?.('jump', false, 2);
     engine.setPaused(false);
     engine.input.blockGameInput = true;
   }
+  $('touchJump2')?.classList.add('hidden');
   if (reopenStudio && studio) {
     studio.rightTab = 'escena';
     studio.open();
@@ -1159,7 +1167,7 @@ function updateHud(state) {
   const caption = $('minimapCaption');
   if (caption) {
     caption.textContent = `${state.timeText} · ${state.weatherText}`;
-    caption.title = `Probon · seed ${state.seed}`;
+    caption.title = `Void2D · seed ${state.seed}`;
   }
   syncPauseUi();
   updateChatStatus();
@@ -1969,7 +1977,7 @@ function buildMultiplayer() {
   if (!ensureNet()) return;
   const defaultUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
   body.innerHTML = `
-    <p class="muted">Servidor autoritativo de Probon con varias partidas a la vez: cada sala tiene nombre, jugadores máximos y contraseña opcional, y mantiene su propio mundo, tiempo, clima y definiciones activas de colliders y joints. El servidor guarda en disco el mundo de cada sala (tiempo, clima, recursos retirados, edificaciones y definiciones activas) cada minuto y al cerrarse; al volver a crear una sala con el mismo nombre y contraseña se restaura su mundo en vez de empezar de cero. Elige una sala de la lista o crea una nueva; al salir se libera el puesto y la sala se cierra cuando queda vacía.</p>
+    <p class="muted">Servidor autoritativo de Void2D con varias partidas a la vez: cada sala tiene nombre, jugadores máximos y contraseña opcional, y mantiene su propio mundo, tiempo, clima y definiciones activas de colliders y joints. El servidor guarda en disco el mundo de cada sala (tiempo, clima, recursos retirados, edificaciones y definiciones activas) cada minuto y al cerrarse; al volver a crear una sala con el mismo nombre y contraseña se restaura su mundo en vez de empezar de cero. Elige una sala de la lista o crea una nueva; al salir se libera el puesto y la sala se cierra cuando queda vacía.</p>
     <div class="tool-row">
       <span id="netStatus" class="badge warn">${net.connected ? 'Conectado' : 'Sin conexión'}</span>
       <button type="button" class="btn ghost small" id="netClose" data-focusable>Desconectar</button>
@@ -2422,6 +2430,28 @@ function bindUi() {
     touchJump.addEventListener('lostpointercapture', releaseJump);
     window.addEventListener('blur', releaseJump);
   }
+  const touchJump2 = $('touchJump2');
+  if (touchJump2) {
+    const pressJump2 = (e) => {
+      if (!engine || !game?.testing) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { touchJump2.setPointerCapture?.(e.pointerId); } catch (err) { /* ignorar */ }
+      engine.input.virtualAction?.('jump', true, 2);
+      touchJump2.classList.add('active');
+      audio.ui('click');
+    };
+    const releaseJump2 = () => {
+      engine?.input?.virtualAction?.('jump', false, 2);
+      touchJump2.classList.remove('active');
+    };
+    touchJump2.addEventListener('pointerdown', pressJump2);
+    touchJump2.addEventListener('pointerup', releaseJump2);
+    touchJump2.addEventListener('pointercancel', releaseJump2);
+    touchJump2.addEventListener('lostpointercapture', releaseJump2);
+    window.addEventListener('blur', releaseJump2);
+  }
   $('colonyBody')?.addEventListener('click', (e) => {
     const btn = e.target.closest('button[data-col-action]');
     if (!btn || !game) return;
@@ -2578,7 +2608,7 @@ async function boot() {
     engine = new Engine(canvas, { seed: 1337, radius: 3, workers: 2 });
   } catch (err) {
     console.error(err);
-    setLoading(`No se pudo iniciar Probon: ${err.message}`, 100);
+    setLoading(`No se pudo iniciar Void2D: ${err.message}`, 100);
     const s = $('loadingStep');
     if (s) s.style.color = '#ffb0b0';
     return;
@@ -2593,6 +2623,16 @@ async function boot() {
     console.error(err);
     setLoading(`Error al crear el mundo: ${err.message}`, 100);
     return;
+  }
+  if (blankProject) {
+    blankDialoguePanel = createDialoguePanel({
+      doc: document,
+      engine,
+      getAtlas: () => engine?.atlas || null,
+      container: app || document.body,
+      onAdvance: () => { try { game?.advanceDialogue?.(); } catch (err) { /* ignorar */ } },
+      onChoose: (index) => { try { game?.chooseDialogue?.(index); } catch (err) { /* ignorar */ } },
+    });
   }
   // Estadísticas por proyecto: si hay partida guardada se continúa su sesión;
   // si empieza de cero, la sesión arranca a cero sin borrar el récord.
@@ -2754,10 +2794,21 @@ async function boot() {
         const showJump = !!game.testing && !!engine?.input?.touchButtonEnabled?.('jump');
         jumpBtn.classList.toggle('hidden', !showJump);
       }
+      const jumpBtn2 = $('touchJump2');
+      if (jumpBtn2) {
+        const coop = typeof game.isCoopEnabled === 'function' ? game.isCoopEnabled() : false;
+        const showJump2 = !!game.testing && coop && !!engine?.input?.touchButtonEnabled?.('jump', 2);
+        jumpBtn2.classList.toggle('hidden', !showJump2);
+      }
+      if (blankDialoguePanel) {
+        const canShow = !!game.testing && !studio?.isOpen() && !editor?.isOpen()
+          && !activeModal && !homeHub?.isOpen() && !projectChooser?.isOpen();
+        blankDialoguePanel.update(canShow ? game.getDialogueState() : null);
+      }
     }
   });
   handleViewportChange();
-  setLoading(blankProject ? 'Listo · escena 2D vacía' : 'Listo · colonia de Probon', 100);
+  setLoading(blankProject ? 'Listo · escena 2D vacía' : 'Listo · colonia de Void2D', 100);
   await frameWait();
   gameReady = true;
   updateHud(game.getHudState());

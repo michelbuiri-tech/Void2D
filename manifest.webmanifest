@@ -1,15 +1,15 @@
 {
   "id": "./",
-  "name": "Probon · Motor 2D",
-  "short_name": "Probon",
-  "description": "Motor 2D determinista con editor visual, rigging esquelético y juego de ejemplo.",
+  "name": "Void2D · Motor 2D",
+  "short_name": "Void2D",
+  "description": "Void2D: motor 2D determinista con editor visual, tema agujero negro y juego de ejemplo.",
   "lang": "es",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "landscape",
-  "background_color": "#050a13",
-  "theme_color": "#050a13",
+  "background_color": "#000000",
+  "theme_color": "#000000",
   "prefer_related_applications": false,
   "icons": [
     {

@@ -2,7 +2,7 @@
 // paquete web del juego (escenas, runtime y assets), lo mete en assets/www y
 // genera un proyecto con Activity WebView, manifiesto configurable, guion de
 // compilación de APK de prueba y AAB firmada con keystore externo, y flujo de
-// GitHub Actions. No es la app del editor de Probon.
+// GitHub Actions. No es la app del editor de Void2D.
 import { createZip } from './zip.js';
 
 export const ANDROID_PROJECT_FORMAT = 'probon-android-project';
@@ -206,7 +206,7 @@ import java.util.HashMap;
 
 // App Android del juego: un WebView sin conexión que sirve assets/www por
 // https://${host}/index.html, con almacenamiento local para recuperar la
-// partida al cerrar y volver a abrir. No es el editor de Probon.
+// partida al cerrar y volver a abrir. No es el editor de Void2D.
 public class MainActivity extends Activity {
   private static final String HOST = "${host}";
   private static final String START_URL = "https://${host}/index.html";
@@ -535,9 +535,9 @@ function buildAndroidWorkflow() {
 
 function buildAndroidReadme(config, meta) {
   const lines = [
-    `${config.appName} · juego Android de Probon`,
+    `${config.appName} · juego Android de Void2D`,
     '',
-    'Proyecto Android autónomo del juego, no la app del editor de Probon.',
+    'Proyecto Android autónomo del juego, no la app del editor de Void2D.',
     `Identificador: ${config.applicationId} (el editor usa com.probon.motor2d, así que se pueden instalar los dos a la vez).`,
     `Versión: ${config.versionName} (código ${config.versionCode}) · orientación: ${(ORIENTATION_BY_ID.get(config.orientation) || {}).label || config.orientation}.`,
     `Modo del juego: ${meta.mode === 'colony' ? 'colonia' : '2D con escenas'}.`,

@@ -1,4 +1,4 @@
-// Núcleo de Probon: orquesta ECS, mundo por chunks, render y sistemas de juego.
+// Núcleo de Void2D: orquesta ECS, mundo por chunks, render y sistemas de juego.
 // La simulación corre a 60 Hz fijos; la presentación se actualiza por frame.
 import { FP } from './core/fixed.js';
 import { ECS } from './core/ecs.js';
@@ -209,7 +209,7 @@ export class Engine {
   _fail(err) {
     this.lastError = String(err && err.stack ? err.stack : err);
     this.errorCount++;
-    console.error('Probon:', err);
+    console.error('Void2D:', err);
     if (this.errorCount <= 2) {
       // El error se expone a la interfaz; no se oculta el fallo.
       if (typeof window !== 'undefined') {

@@ -808,7 +808,7 @@ export class ShaderGraph {
     el.innerHTML = `
       <header class="shader-topbar">
         <div class="shader-brand">
-          <span class="shader-brand-mark">P</span>
+          <span class="shader-brand-mark" aria-hidden="true"></span>
           <div class="shader-brand-copy"><strong>SHADER GRAPH 2D</strong><small>canvas_item · nodos · material</small></div>
         </div>
         <label class="shader-name-field" for="shaderName"><span>Shader</span><input id="shaderName" type="text" maxlength="48" spellcheck="false" autocomplete="off" value="${String(this.graph.name).replace(/"/g, '&quot;')}"></label>

@@ -1,4 +1,4 @@
-// Editor integrado de Probon: escenas, datos, rigging, animación, UI,
+// Editor integrado de Void2D: escenas, datos, rigging, animación, UI,
 // partículas, física, scripting/mods, importación, consola, perfil e inspector.
 import { TILE_DEFS, Tile, isSolidTile } from '../core/worldgen.js';
 import {
@@ -39,20 +39,7 @@ import {
   pushConsoleHistory, resolveAudioChannel, saveConsoleHistory, splitConsoleArgs,
 } from './console-commands.js';
 
-const EDITOR_TABS = [
-  ['mapa', 'Mapa', 'map'],
-  ['datos', 'Datos', 'cube'],
-  ['rig', 'Rig', 'bone'],
-  ['anim', 'Animación', 'film'],
-  ['ui', 'UI', 'layout'],
-  ['particulas', 'Partículas', 'sparkle'],
-  ['fisica', 'Física', 'orbit'],
-  ['script', 'Script', 'code'],
-  ['importar', 'Importar', 'download'],
-  ['consola', 'Consola', 'terminal'],
-  ['perfil', 'Perfil', 'gauge'],
-  ['inspector', 'Inspector', 'search'],
-];
+import { EDITOR_TABS } from './tabs.js';
 
 const UI_ANCHORS = [
   ['top-left', 'Arriba izquierda'],
@@ -70,7 +57,7 @@ export const UI_LAYOUT_DEFAULT = JSON.stringify({
   nineSlice: { top: 16, right: 16, bottom: 16, left: 16 },
   props: { width: 220, height: 168 },
   children: [
-    { type: 'label', text: 'Panel 9-slice de Probon', bold: true, size: 12, font: true },
+    { type: 'label', text: 'Panel 9-slice de Void2D', bold: true, size: 12, font: true },
     { type: 'label', text: 'Arrastra este panel en la vista previa.', dim: true, font: true, maxWidth: 170 },
     { type: 'progress', label: 'Energía del motor', value: 0.78 },
     {
@@ -83,7 +70,7 @@ export const UI_LAYOUT_DEFAULT = JSON.stringify({
   ],
 }, null, 2);
 
-const CUSTOM_MOD_TEMPLATE = `// Mod personalizado de Probon · capa 1
+const CUSTOM_MOD_TEMPLATE = `// Mod personalizado de Void2D · capa 1
 // Este script añade una pequeña lógica de juego sin tocar el núcleo.
 on("tick", fn() {
   if (game.weather.kind == "storm") {
@@ -100,7 +87,7 @@ const PROFILE_TABS = {
   ui: 'Editor de UI declarativa: layouts, anclajes, fuentes SDF y temas del motor.',
   particulas: 'Editor de partículas: estallidos, colisiones y fuerzas.',
   fisica: 'Laboratorio de física: joints, motores, tela, cuerda y fluido.',
-  script: 'Scripting y mods por capas con ProbonScript, hot-reload y validación.',
+  script: 'Scripting y mods por capas con VoidScript, hot-reload y validación.',
   importar: 'Integración con Tiled, LDtk, reimportación real de PNG/atlas de Aseprite y TexturePacker, Spine y DragonBones.',
   consola: 'Consola en runtime y REPL del lenguaje de scripting.',
   perfil: 'Perfilador por sistema, memoria, sesión de rendimiento reproducible por dispositivo, estadísticas de sesión y récord.',
@@ -273,12 +260,15 @@ export class Editor {
       ? `${icon('sidebar')}<span class="btn-label">Ampliar</span>`
       : `${icon('eye')}<span class="btn-label">Ver mapa</span>`;
     btn.title = this.peek ? 'Ampliar el panel del editor (oculta el proyecto)' : 'Ver el proyecto mientras editas';
+    btn.setAttribute('aria-label', btn.title);
   }
 
   _syncPauseButton() {
     const btn = this.root?.querySelector('#editorPauseSim');
     if (!btn) return;
     const paused = !!this.engine?.paused;
+    btn.title = paused ? 'Reanudar' : 'Pausa';
+    btn.setAttribute('aria-label', btn.title);
     btn.innerHTML = paused
       ? `${icon('play')}<span class="btn-label">Seguir</span>`
       : `${icon('pause')}<span class="btn-label">Pausa</span>`;
@@ -290,10 +280,10 @@ export class Editor {
     el.style.zIndex = '7';
     el.style.pointerEvents = 'none';
     el.style.display = 'none';
-    el.style.border = '2px solid rgba(159,255,194,.9)';
-    el.style.boxShadow = '0 0 0 1px rgba(0,0,0,.55), inset 0 0 12px rgba(159,255,194,.18)';
+    el.style.border = '2px solid rgba(255,255,255,.9)';
+    el.style.boxShadow = '0 0 0 1px rgba(0,0,0,.55), inset 0 0 12px rgba(255,255,255,.18)';
     el.style.borderRadius = '3px';
-    el.style.background = 'rgba(159,255,194,.08)';
+    el.style.background = 'rgba(255,255,255,.08)';
     document.getElementById('app')?.appendChild(el);
     this.mapCursor = el;
   }
@@ -1577,7 +1567,7 @@ export class Editor {
     });
     field('#uiApplyPanel')?.addEventListener('click', applyControls);
     field('#uiThemeApply')?.addEventListener('click', () => {
-      const name = field('#uiTheme')?.value || 'bosque';
+      const name = field('#uiTheme')?.value || 'void';
       this.ui.applyTheme(name);
       this.onToast(`Tema aplicado: ${name}`);
       renderPreview();
@@ -1645,7 +1635,7 @@ export class Editor {
           <input type="range" id="sdfScale" min="10" max="72" step="1" value="16" style="flex:1">
           <span class="muted" id="sdfScaleVal">16 px</span>
         </div>
-        <div class="field-row"><label>Muestra</label><input type="text" id="sdfSample" value="Probon · texto nítido 0123456789" spellcheck="false" autocomplete="off"></div>
+        <div class="field-row"><label>Muestra</label><input type="text" id="sdfSample" value="Void2D · texto nítido 0123456789" spellcheck="false" autocomplete="off"></div>
         <canvas id="sdfPreview" class="sdf-preview"></canvas>
         <div id="sdfFontInfo" class="log-list" style="min-height:52px"></div>
         <p class="muted" id="sdfStatus"></p>
@@ -1684,7 +1674,7 @@ export class Editor {
       const dpr = this.ui.getDpr();
       const cssW = Math.max(240, Math.round(preview.clientWidth || 320));
       const font = this.ui.getSDFFont();
-      const text = sampleInput?.value || 'Probon · texto nítido 0123456789';
+      const text = sampleInput?.value || 'Void2D · texto nítido 0123456789';
       if (!font) {
         preview.width = Math.round(cssW * dpr);
         preview.height = Math.round(52 * dpr);
@@ -1944,11 +1934,11 @@ export class Editor {
         <div class="field-row"><label>Mod</label><select id="modSel">${mods.map((m) => `<option value="${m.id}"${m.id === this.currentModId ? ' selected' : ''}>${m.name} · capa ${m.layer}</option>`).join('')}</select></div>
         <div class="tool-row">
           <button type="button" class="btn ghost small" id="modNew" data-focusable>Nuevo mod personalizado</button>
-          <span class="muted" id="modInfo">${mod ? `${mod.file} · ${mod.enabled ? 'activo' : 'inactivo'} · ProbonScript` : 'Sin mods'}</span>
+          <span class="muted" id="modInfo">${mod ? `${mod.file} · ${mod.enabled ? 'activo' : 'inactivo'} · VoidScript` : 'Sin mods'}</span>
         </div>
       </div>
       <div class="editor-section">
-        <h3>ProbonScript</h3>
+        <h3>VoidScript</h3>
         <div class="code-debug-wrap">
           <div class="code-debug-gutter" id="scriptGutter" aria-label="Líneas del script: toca un número para marcar un punto de interrupción"></div>
           <textarea id="scriptCode" class="code-editor" style="min-height:230px" spellcheck="false" placeholder="// Edita el mod y aplica..."></textarea>
@@ -3475,7 +3465,7 @@ export class Editor {
             const nextEntry = typeof library.get === 'function' ? library.get(nextId) : null;
             ok(`Proyecto «${entry.name}» borrado; ahora está activo «${nextEntry ? nextEntry.name : nextId}».`);
           } else {
-            studio.projectName = 'Probon';
+            studio.projectName = 'Void2D';
             if (studio.history && typeof studio.history.seed === 'function') studio.history.seed('Sin proyectos');
             if (typeof studio.onLive === 'function') studio.onLive();
             ok(`Proyecto «${entry.name}» borrado; no quedan proyectos guardados.`);
@@ -3538,7 +3528,7 @@ export class Editor {
     const rawName = words.slice(1).join(' ').trim();
     const clean = rawName.replace(/[\\/:*?"<>|]+/g, '-').replace(/\s+/g, '-').slice(0, 60);
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
-    const file = `${(clean || `probon-${stamp}`).replace(/\.png$/i, '')}.png`;
+    const file = `${(clean || `void2d-${stamp}`).replace(/\.png$/i, '')}.png`;
     let done = false;
     const listener = () => {
       if (done) return;

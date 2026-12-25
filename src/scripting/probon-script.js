@@ -1,4 +1,4 @@
-// ProbonScript: lenguaje integrado, intérprete por árbol, tipado opcional,
+// VoidScript: lenguaje integrado, intérprete por árbol, tipado opcional,
 // REPL, hot-reload y errores con archivo/línea para mods.
 export class ScriptSyntaxError extends Error {
   constructor(message, line = 1, col = 1, file = 'mod') {
@@ -712,7 +712,7 @@ export class ScriptRuntime {
         this.errors.push(e);
         if (this.errors.length > 30) this.errors.shift();
         if (this.host.onError) this.host.onError(e);
-        else console.error('ProbonScript:', e.message);
+        else console.error('VoidScript:', e.message);
       } finally {
         this.currentLine = oldLine;
         this.frames = prevFrames;

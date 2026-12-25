@@ -22,7 +22,7 @@ export class ECS {
 
   defineComponent(name, fields) {
     if (this.components.has(name)) return this.components.get(name);
-    if (this.componentCount >= COMPONENT_LIMIT) throw new Error(`Probon ECS: máximo ${COMPONENT_LIMIT} componentes`);
+    if (this.componentCount >= COMPONENT_LIMIT) throw new Error(`Void2D ECS: máximo ${COMPONENT_LIMIT} componentes`);
     const bit = 1 << this.componentCount++;
     const specs = Object.entries(fields).map(([field, spec]) => {
       let type = 'i32';
@@ -82,7 +82,7 @@ export class ECS {
   }
 
   create(data = {}) {
-    if (this.freeCount <= 0) throw new Error('Probon ECS: sin entidades libres');
+    if (this.freeCount <= 0) throw new Error('Void2D ECS: sin entidades libres');
     const id = this.free[--this.freeCount];
     this.alive[id] = 1;
     this.masks[id] = 0;

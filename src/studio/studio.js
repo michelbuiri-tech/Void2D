@@ -1,5 +1,6 @@
-// Probon Studio: espacio de trabajo visual estilo Godot/Unity con grafo de
+// Void2D Studio: espacio de trabajo visual estilo Godot/Unity con grafo de
 // nodos, viewport vivo, copiloto de IA, galería pixel, optimizador y errores.
+import { EDITOR_TABS } from '../editor/tabs.js';
 import { NodeGraph, createDefaultGraph } from './node-graph.js';
 import { PixelGallery } from './pixel-gallery.js';
 import { ProbonAI } from './probon-ai.js';
@@ -10,6 +11,8 @@ import { defaultAutotileRules, normalizeAutotileRules } from '../core/autotile.j
 import { defaultWangRules, normalizeWangRules } from '../core/wang.js';
 import { isForcedLandscape } from '../ui/orientation.js';
 import { ShaderGraph } from './shader-graph.js';
+import { DialogueEditor } from './dialogue-editor.js';
+import { emptyDialogueLibrary } from '../core/dialogues.js';
 import { AIBridge } from './ai-bridge.js';
 import { EngineCode, ENGINE_CODE_TEMPLATE, ENGINE_CODE_FILE } from './engine-code.js';
 import { ScriptDebugPanel } from '../scripting/script-debug-ui.js';
@@ -43,11 +46,11 @@ import { UI_LAYOUT_DEFAULT } from '../editor/editor.js';
 import { createData } from '../game/data.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
 import { defaultBlankScene } from '../game/blank.js';
-import { buildSceneTree, objectSubtreeIds, normalizeSceneLibrary, findPrefabByRef, prefabRootPart, findPrefabCycle } from '../core/scene-tree.js';
+import { buildSceneTree, objectSubtreeIds, normalizeSceneLibrary, findPrefabByRef, prefabRootPart, findPrefabCycle, SCENE_LAYER_SPEED_MIN, SCENE_LAYER_SPEED_MAX } from '../core/scene-tree.js';
 import { CHARACTER_MODES, CHARACTER_MODE_LABELS } from '../core/character.js';
 import {
   PROJECT_ACTIONS, PROJECT_ACTION_LABELS, GAMEPAD_BUTTON_IDS,
-  actionKeyLabel, gamepadButtonLabel, defaultProjectActions,
+  actionKeyLabel, gamepadButtonLabel, defaultProjectActions, defaultProjectActions2,
 } from '../core/actions.js';
 import {
   normalizeProjectMode, PROJECT_MODE_BLANK, PROJECT_MODE_COLONY,
@@ -93,13 +96,6 @@ function exportSizeLabel(bytes) {
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
-
-const TOOL_TABS = [
-  ['mapa', 'Mapa'], ['datos', 'Datos'], ['rig', 'Rig'], ['anim', 'Animación'],
-  ['ui', 'UI'], ['particulas', 'Partículas'], ['fisica', 'Física'],
-  ['script', 'Script / Mods'], ['importar', 'Importar'], ['consola', 'Consola'],
-  ['perfil', 'Perfil'], ['inspector', 'Inspector'],
-];
 
 export class Studio {
   constructor(options = {}) {
@@ -150,7 +146,7 @@ export class Studio {
     this.viewportEl = null;
     this._vpKey = 'full';
     const activeEntry = this.projectId ? this.projects.find((p) => p.id === this.projectId) : null;
-    this.projectName = activeEntry?.name || 'Probon';
+    this.projectName = activeEntry?.name || 'Void2D';
     this.aiEnabled = true;
     this.aiMessages = [];
     this.consoleLog = [];
@@ -180,6 +176,26 @@ export class Studio {
       onBack: () => this.closeShader(),
       onHome: () => this.onHome?.(),
       onChange: (label, key) => this._recordHistory(label, 'shader', key),
+    });
+    this.dialogueEditor = new DialogueEditor({
+      engine: this.engine,
+      getLibrary: () => (this.isBlankProject() && typeof this.game?.getDialogues === 'function' ? this.game.getDialogues() : emptyDialogueLibrary()),
+      getFrames: () => this._dialogueFrameNames(),
+      getAtlas: () => this.engine?.atlas || null,
+      getVariables: () => this._dialogueGraphVariables(),
+      getScenes: () => this._dialogueSceneList(),
+      onToast: (m) => this.onToast(m),
+      onSave: () => this.saveAll(),
+      onBack: () => this.closeDialogues(),
+      onHome: () => this.onHome?.(),
+      onChange: (label, key) => {
+        if (typeof this.game?.setDialogues === 'function' && this.dialogueEditor) {
+          try { this.game.setDialogues(this.dialogueEditor.getState()); }
+          catch (err) { this.log?.(`No se pudieron aplicar los diálogos: ${err.message}`, 'err'); }
+        }
+        this._recordHistory(label, 'dialogos', key);
+        this.onLive?.();
+      },
     });
     this.ai = new ProbonAI({
       game: this.game, engine: this.engine, mods: this.mods, ui: this.ui,
@@ -268,12 +284,44 @@ export class Studio {
       wang: defaultWangRules(),
       mapPhysics: { version: 1, colliders: [], joints: [] },
       actions: defaultProjectActions(),
+      actions2: defaultProjectActions2(),
+      coop: false,
       resources: defaultResourceLibrary(),
       rig: null,
       blankScene: projectMode === PROJECT_MODE_BLANK ? defaultBlankScene() : null,
+      dialogues: projectMode === PROJECT_MODE_BLANK ? emptyDialogueLibrary() : null,
       learnGame: '',
       extensions: defaultProjectExtensions(),
     };
+  }
+
+  // Datos de apoyo del editor de diálogos: frames del atlas para los retratos,
+  // variables del grafo de reglas y escenas disponibles para las acciones.
+  _dialogueFrameNames() {
+    const atlas = this.engine?.atlas;
+    const available = atlas?.frames ? Object.keys(atlas.frames) : [];
+    const imported = this.editor?.getImportedFrameNames ? this.editor.getImportedFrameNames() : [];
+    const validImported = (Array.isArray(imported) ? imported : []).filter((name) => available.includes(name));
+    return validImported.length ? validImported : available.slice().sort();
+  }
+
+  _dialogueGraphVariables() {
+    try {
+      const state = this.graph?.getState?.();
+      const vars = state && state.variables && typeof state.variables === 'object' ? state.variables : {};
+      return { ...vars };
+    } catch (err) {
+      return {};
+    }
+  }
+
+  _dialogueSceneList() {
+    try {
+      if (typeof this.game?.getScenes === 'function') {
+        return this.game.getScenes().map((scene) => ({ id: scene.id, name: scene.name }));
+      }
+    } catch (err) { /* sin escenas */ }
+    return [];
   }
 
   // Aplica en silencio el proyecto activo de la biblioteca al arrancar: el
@@ -336,8 +384,8 @@ export class Studio {
     root.innerHTML = `
       <header class="studio-topbar">
         <div class="studio-brand">
-          <span class="brand-mark">P</span>
-          <div class="studio-brand-copy"><strong>PROBON STUDIO</strong><small>motor 2D · nodos · IA</small></div>
+          <span class="brand-mark" aria-hidden="true"></span>
+          <div class="studio-brand-copy"><strong>Void2D</strong><small>Studio</small></div>
         </div>
         <div class="studio-project">
           <label for="studioProjectName">Proyecto</label>
@@ -355,43 +403,41 @@ export class Studio {
           <button type="button" class="btn ghost" id="studioRedo" data-focusable title="Rehacer (Ctrl+Shift+Z)" disabled><span class="ico" aria-hidden="true">${icon('redo')}</span><span class="lbl">Rehacer</span></button>
           <button type="button" class="btn accent" id="studioSave" data-focusable><span class="ico" aria-hidden="true">${icon('save')}</span><span class="lbl">Guardar</span></button>
           <button type="button" class="btn ghost compact" id="studioExport" data-focusable title="Exportar proyecto (.probon)" aria-label="Exportar proyecto (.probon)"><span class="ico" aria-hidden="true">${icon('upload')}</span><span class="lbl">Proyecto</span></button>
-          <button type="button" class="btn ghost compact" id="studioExportGame" data-focusable title="Exportar juego web independiente" aria-label="Exportar juego web independiente"><span class="ico" aria-hidden="true">${icon('download')}</span><span class="lbl">Juego web</span></button>
+          <button type="button" class="btn ghost compact" id="studioExportGame" data-focusable title="Exportar juego web independiente" aria-label="Exportar juego web independiente"><span class="ico" aria-hidden="true">${icon('globe')}</span><span class="lbl">Juego web</span></button>
           <button type="button" class="btn ghost compact hidden" id="studioGuide" data-focusable title="Guía interactiva para aprender editando" aria-label="Abrir la guía interactiva"><span class="ico" aria-hidden="true">${icon('book')}</span><span class="lbl">Guía</span></button>
           <button type="button" class="btn ghost compact" id="studioLoad" data-focusable title="Cargar proyecto"><span class="ico" aria-hidden="true">${icon('folder')}</span><span class="lbl">Cargar</span></button>
           <button type="button" class="btn ghost compact" id="studioImport" data-focusable title="Importar .probon"><span class="ico" aria-hidden="true">${icon('download')}</span><span class="lbl">Importar</span></button>
           <button type="button" class="btn ghost compact" id="studioShader" data-focusable title="Shader Graph 2D"><span class="ico" aria-hidden="true">${icon('layers')}</span><span class="lbl">Shader 2D</span></button>
+          ${this.isBlankProject() ? `<button type="button" class="btn ghost compact" id="studioDialogues" data-focusable title="Editor de diálogos"><span class="ico" aria-hidden="true">${icon('chat')}</span><span class="lbl">Diálogos</span></button>` : ''}
           <button type="button" class="btn ghost compact" id="studioOptimize" data-focusable title="Optimizar 60 FPS"><span class="ico" aria-hidden="true">${icon('bolt')}</span><span class="lbl">Optimizar 60</span></button>
-          <select id="studioTools" aria-label="Abrir herramienta" title="Abrir herramienta del editor">
-            <option value="">Herramientas…</option>
-            ${TOOL_TABS.map(([id, name]) => `<option value="${id}">${name}</option>`).join('')}
-          </select>
-          <button type="button" class="btn accent" id="studioPlay" data-focusable><span class="ico" aria-hidden="true">${icon('play')}</span><span class="lbl">Jugar</span></button>
+          <button type="button" class="btn accent" id="studioPlay" data-focusable title="Jugar"><span class="ico" aria-hidden="true">${icon('play')}</span><span class="lbl">Jugar</span></button>
           <input type="file" id="studioProjectFile" accept=".probon,.json,application/json" hidden>
         </div>
       </header>
+      <nav id="studioTools" class="studio-tools" aria-label="Herramientas del editor">
+        ${EDITOR_TABS.map(([id, name, glyph]) => `<button type="button" data-tool="${id}" data-focusable title="Editor: ${name}" aria-label="Editor: ${name}">${icon(glyph)}<span>${name}</span></button>`).join('')}
+      </nav>
       <div class="studio-body">
-        <nav class="studio-mobile-dock" id="studioMobileDock" aria-label="Secciones del Studio">
-          ${this.isBlankProject()
-            ? `<button type="button" data-right="escena" data-focusable><span aria-hidden="true">${icon('layout')}</span><small>Escena</small></button>`
-            : `<button type="button" data-mobile-graph data-focusable><span aria-hidden="true">${icon('sitemap')}</span><small>Escena</small></button>`}
-          <button type="button" data-right="resources" data-focusable><span aria-hidden="true">${icon('folder')}</span><small>Recursos</small></button>
-          <button type="button" data-right="ia" data-focusable><span aria-hidden="true">${icon('cpu')}</span><small>IA</small></button>
-          <button type="button" data-right="inspector" data-focusable><span aria-hidden="true">${icon('search')}</span><small>Inspector</small></button>
-          <button type="button" data-right="gallery" data-focusable><span aria-hidden="true">${icon('image')}</span><small>Galería</small></button>
-          <button type="button" data-right="versions" data-focusable><span aria-hidden="true">${icon('clock')}</span><small>Versiones</small></button>
-          <button type="button" data-right="errors" data-focusable><span aria-hidden="true">${icon('alert')}</span><small>Errores</small></button>
-          <button type="button" data-right="optimizer" data-focusable><span aria-hidden="true">${icon('bolt')}</span><small>Optimizar</small></button>
-        </nav>
         <aside class="studio-dock studio-left" aria-label="Escena y nodos">
           <div class="studio-dock-head">
             <div><strong>ESCENA</strong><span class="muted" id="studioGraphInfo">nodos en vivo</span></div>
-            <span class="badge">Godot-like</span>
+            ${icon('sitemap')}
           </div>
           <div id="studioGraphHost" class="studio-graph-host"></div>
         </aside>
         <main class="studio-viewport" id="studioViewport">
-          <div class="studio-viewport-tag"><span class="studio-live-dot"></span> VIEWPORT · juego en tiempo real</div>
+          <div class="studio-viewport-tag"><span class="studio-live-dot"></span> En vivo</div>
           <div class="studio-viewport-corner" id="studioViewportInfo"></div>
+        </main>
+        <aside class="studio-dock studio-right" aria-label="Herramientas de Studio">
+          <nav class="studio-right-tabs" id="studioRightTabs" aria-label="Paneles del Studio">
+            <button type="button" data-mobile-graph data-focusable title="Alternar grafo de nodos" aria-label="Nodos">Nodos</button>
+            ${this._rightTabs().map(([id, name]) => `<button type="button" data-right="${id}" data-focusable>${name}</button>`).join('')}
+          </nav>
+          <div id="studioRightBody" class="studio-right-body"></div>
+        </aside>
+      </div>
+      <footer class="studio-bottom">
           <div class="studio-test-bar" id="studioTestBar" role="group" aria-label="Pruebas del juego">
             <select id="studioTestMode" data-focusable aria-label="Qué probar">
               ${this.isBlankProject()
@@ -400,20 +446,11 @@ export class Studio {
             </select>
             <button type="button" class="btn accent small" id="studioTestPlay" data-focusable>${icon('play')}<span>Probar</span></button>
             <button type="button" class="btn ghost small" id="studioTestPause" data-focusable disabled aria-pressed="false">${icon('pause')}<span>Pausar</span></button>
-            <button type="button" class="btn ghost small" id="studioTestStep" data-focusable disabled>Avanzar un paso</button>
+            <button type="button" class="btn ghost small" id="studioTestStep" data-focusable title="Avanzar un paso" disabled>${icon('step')}<span>Paso</span></button>
             <button type="button" class="btn ghost small" id="studioTestStop" data-focusable disabled>${icon('square')}<span>Detener</span></button>
             <span class="studio-test-status" id="studioTestStatus" role="status" aria-live="polite">Editando</span>
           </div>
-        </main>
-        <aside class="studio-dock studio-right" aria-label="Inspector, IA, galería y diagnóstico">
-          <nav class="studio-right-tabs" id="studioRightTabs" aria-label="Paneles del Studio">
-            ${this._rightTabs().map(([id, name]) => `<button type="button" data-right="${id}" data-focusable>${name}</button>`).join('')}
-          </nav>
-          <div id="studioRightBody" class="studio-right-body"></div>
-        </aside>
-      </div>
-      <footer class="studio-bottom">
-        <div class="studio-bottom-head"><strong>CONSOLA DEL STUDIO</strong><span class="muted" id="studioBottomInfo">acciones de IA, errores y optimizador</span></div>
+        <div class="studio-bottom-head">${icon('terminal')}<strong>Consola</strong></div>
         <div id="studioConsole" class="studio-console" role="log" aria-live="polite"></div>
       </footer>
     `;
@@ -427,6 +464,7 @@ export class Studio {
       if (vpBody) this._vpObserver.observe(vpBody);
     }
     this.shaderGraph.mount(root);
+    this.dialogueEditor.mount(root);
     this.graphHost = root.querySelector('#studioGraphHost');
     this.graph.mount(this.graphHost, { onSelect: (n) => this._onGraphSelect(n), onToast: (m) => this.onToast(m) });
     root.querySelector('#studioSave')?.addEventListener('click', () => this.saveAll());
@@ -440,6 +478,7 @@ export class Studio {
     root.querySelector('#studioImport')?.addEventListener('click', () => root.querySelector('#studioProjectFile')?.click());
     root.querySelector('#studioOptimize')?.addEventListener('click', () => { this.optimizeNow(); });
     root.querySelector('#studioShader')?.addEventListener('click', () => this.openShader());
+    root.querySelector('#studioDialogues')?.addEventListener('click', () => this.openDialogues());
     root.querySelector('#studioPlay')?.addEventListener('click', () => {
       if (this.isBlankProject() && typeof this.onPlay === 'function') this.onPlay();
       else this.close();
@@ -484,16 +523,18 @@ export class Studio {
       } catch (err) {
         this.onToast(`No se pudo importar el proyecto: ${err.message}`);
         this.log(`Importación fallida: ${err.message}`, 'err');
-        this.diagnostics?.capture(err, { source: 'proyecto', hint: 'Revisa que el archivo sea un .probon exportado por Probon Studio.' });
+        this.diagnostics?.capture(err, { source: 'proyecto', hint: 'Revisa que el archivo sea un .probon exportado por Void2D Studio.' });
       }
       file.value = '';
     });
-    root.querySelector('#studioTools')?.addEventListener('change', (e) => {
-      const tab = e.target.value;
-      e.target.value = '';
-      if (tab) this.openClassic(tab);
-    });
-    root.querySelector('#studioProjectName')?.addEventListener('input', (e) => { this.projectName = e.target.value || 'Probon'; });
+    for (const b of root.querySelectorAll('#studioTools [data-tool]')) {
+      b.addEventListener('click', () => this.openClassic(b.dataset.tool));
+    }
+    for (const b of root.querySelectorAll('.studio-top-actions button, .studio-test-bar button')) {
+      if (!b.title) b.title = b.textContent.trim();
+      if (!b.hasAttribute('aria-label')) b.setAttribute('aria-label', b.title);
+    }
+    root.querySelector('#studioProjectName')?.addEventListener('input', (e) => { this.projectName = e.target.value || 'Void2D'; });
     for (const b of root.querySelectorAll('[data-right]')) b.addEventListener('click', () => this.showRight(b.dataset.right));
     for (const b of root.querySelectorAll('[data-mobile-graph]')) b.addEventListener('click', () => this.showMobileGraph());
     this._refreshRightTabs();
@@ -503,12 +544,15 @@ export class Studio {
   open(options = {}) {
     if (this.openState) {
       if (this.shaderGraph?.isOpen()) this.closeShader();
+      if (this.dialogueEditor?.isOpen()) this.closeDialogues();
       if (options.tab) this.showRight(options.tab);
       return;
     }
     this.openState = true;
     this.shaderGraph?.close();
+    this.dialogueEditor?.close();
     this.root?.classList.remove('shader-mode');
+    this.root?.classList.remove('dialogue-mode');
     this.wasPaused = this.engine.paused;
     this.wasBlock = this.engine.input.blockGameInput;
     if (this.editor?.isOpen()) this.editor.close();
@@ -537,7 +581,8 @@ export class Studio {
     const canvas = this.engine?.canvas;
     if (!canvas || !this.root) return;
     let x = 0, y = 0, w = 0, h = 0;
-    const visible = this.openState && !this.root.classList.contains('hidden') && !this.root.classList.contains('shader-mode');
+    const visible = this.openState && !this.root.classList.contains('hidden')
+      && !this.root.classList.contains('shader-mode') && !this.root.classList.contains('dialogue-mode');
     if (visible && this.viewportEl) {
       const r = this.viewportEl.getBoundingClientRect();
       if (r.width >= 2 && r.height >= 2) {
@@ -564,6 +609,11 @@ export class Studio {
       canvas.style.top = `${y}px`;
       canvas.style.width = `${w}px`;
       canvas.style.height = `${h}px`;
+      // Los mandos táctiles pertenecen al área de juego, no al panel de edición.
+      const app = document.getElementById('app');
+      app?.style.setProperty('--view-left', `${x}px`);
+      app?.style.setProperty('--view-end', `${x + w}px`);
+      app?.style.setProperty('--view-bottom', `${y + h}px`);
     } else {
       canvas.style.left = '';
       canvas.style.top = '';
@@ -578,7 +628,9 @@ export class Studio {
     if (this.testSession?.active) this.stopTest();
     this.openState = false;
     this.shaderGraph?.close();
+    this.dialogueEditor?.close();
     this.root?.classList.remove('shader-mode');
+    this.root?.classList.remove('dialogue-mode');
     this.root?.classList.add('hidden');
     document.getElementById('app')?.classList.remove('studio-open');
     this.game.studioMode = false;
@@ -599,11 +651,36 @@ export class Studio {
   openShader() {
     if (!this.openState) this.open();
     if (!this.openState) return;
+    if (this.dialogueEditor?.isOpen()) this.closeDialogues();
     this.root?.classList.add('shader-mode');
     this.shaderGraph.open();
     this._fitViewport();
     this.onToast('Shader Graph 2D abierto: nodos canvas_item y vista previa sobre sprite.');
     this.audio?.ui('open');
+  }
+
+  openDialogues() {
+    if (!this.isBlankProject()) {
+      this.onToast('El editor de diálogos está disponible en proyectos 2D vacíos.');
+      return;
+    }
+    if (!this.openState) this.open();
+    if (!this.openState) return;
+    if (this.shaderGraph?.isOpen()) this.closeShader();
+    this.root?.classList.add('dialogue-mode');
+    this.dialogueEditor.open();
+    this._fitViewport();
+    this.onToast('Editor de diálogos abierto: ramas, retratos, condiciones y vista previa.');
+    this.audio?.ui('open');
+  }
+
+  closeDialogues() {
+    if (!this.dialogueEditor?.isOpen()) return;
+    this.dialogueEditor.close();
+    this.root?.classList.remove('dialogue-mode');
+    this._fitViewport();
+    this.onLive();
+    this.audio?.ui('close');
   }
 
   closeShader() {
@@ -621,6 +698,7 @@ export class Studio {
       b.classList.toggle('active', !this.mobileGraph && b.dataset.right === this.rightTab);
     }
     for (const b of this.root.querySelectorAll('[data-mobile-graph]')) {
+      b.setAttribute('aria-pressed', String(!!this.mobileGraph));
       b.classList.toggle('active', !!this.mobileGraph);
     }
     this._q('.studio-body')?.classList.toggle('show-graph', !!this.mobileGraph);
@@ -628,8 +706,7 @@ export class Studio {
 
   showMobileGraph() {
     if (!this.openState) return;
-    // «Escena» agranda el grafo; pulsado otra vez vuelve al taller con el
-    // proyecto, el grafo y el panel elegido (huesos, galería, IA…) a la vez.
+    // El grafo comparte el panel lateral en pantallas pequeñas.
     this.mobileGraph = !this.mobileGraph;
     this._refreshRightTabs();
     this.onLive();
@@ -813,7 +890,12 @@ export class Studio {
     if (pause) {
       pause.disabled = !active;
       const label = pause.querySelector('span');
-      if (label) label.textContent = paused ? 'Reanudar' : 'Pausar';
+      const action = paused ? 'Reanudar' : 'Pausar';
+      if (label && label.textContent !== action) {
+        pause.innerHTML = `${icon(paused ? 'play' : 'pause')}<span>${action}</span>`;
+        pause.title = action;
+        pause.setAttribute('aria-label', action);
+      }
       pause.setAttribute('aria-pressed', paused ? 'true' : 'false');
     }
     if (step) step.disabled = !active;
@@ -865,6 +947,7 @@ export class Studio {
     const initialId = normalized.initialSceneId;
     const active = scenes.find((s) => s.id === activeId) || scenes[0] || null;
     const activeObjects = Array.isArray(active?.objects) ? active.objects : [];
+    const backgroundLayers = Array.isArray(active?.backgroundLayers) ? active.backgroundLayers : [];
     const tree = active ? buildSceneTree(active) : [];
     if (!activeObjects.some((o) => o.id === this.blankSelectedObject)) {
       this.blankSelectedObject = active?.controlledId || activeObjects[0]?.id || '';
@@ -1086,8 +1169,10 @@ export class Studio {
     })() : '<p class="muted">Selecciona un objeto del árbol para editar su nombre, padre y transformación local.</p>';
 
     const actionBindings = typeof game.getActionBindings === 'function' ? game.getActionBindings() : defaultProjectActions();
-    const actionRows = PROJECT_ACTIONS.map((action) => {
-      const def = actionBindings[action] || { keys: [], buttons: [], touch: '' };
+    const actionBindings2 = typeof game.getPlayer2Bindings === 'function' ? game.getPlayer2Bindings() : defaultProjectActions2();
+    const coopEnabled = typeof game.isCoopEnabled === 'function' ? game.isCoopEnabled() : false;
+    const actionRowsHtml = (bindings, attrPrefix) => PROJECT_ACTIONS.map((action) => {
+      const def = bindings[action] || { keys: [], buttons: [], touch: '' };
       const label = PROJECT_ACTION_LABELS[action] || action;
       const keyText = def.keys && def.keys.length ? def.keys.map(actionKeyLabel).join(' + ') : 'Sin tecla';
       const padValue = def.buttons && def.buttons.length ? String(def.buttons[0]) : '';
@@ -1099,20 +1184,74 @@ export class Studio {
         ? [['button', 'Botón táctil'], ['', 'Sin control táctil']]
         : [['joystick', 'Joystick táctil'], ['', 'Sin control táctil']];
       const touchOptions = touchChoices.map(([value, text]) => `<option value="${value}"${(def.touch || '') === value ? ' selected' : ''}>${esc(text)}</option>`).join('');
-      return `<div class="blank-scene-row blank-action-row" data-blank-action-row="${esc(action)}">
+      return `<div class="blank-scene-row blank-action-row" data-${attrPrefix}-row="${esc(action)}">
         <div class="blank-scene-row-head"><strong>${esc(label)}</strong></div>
         <div class="tool-row">
-          <button type="button" class="btn ghost small" data-blank-action-key="${esc(action)}" data-focusable aria-label="Tecla para ${esc(label)}">${esc(keyText)}</button>
-          <select data-blank-action-pad="${esc(action)}" data-focusable aria-label="Mando para ${esc(label)}">${padOptions}</select>
-          <select data-blank-action-touch="${esc(action)}" data-focusable aria-label="Táctil para ${esc(label)}">${touchOptions}</select>
+          <button type="button" class="btn ghost small" data-${attrPrefix}-key="${esc(action)}" data-focusable aria-label="Tecla para ${esc(label)}">${esc(keyText)}</button>
+          <select data-${attrPrefix}-pad="${esc(action)}" data-focusable aria-label="Mando para ${esc(label)}">${padOptions}</select>
+          <select data-${attrPrefix}-touch="${esc(action)}" data-focusable aria-label="Táctil para ${esc(label)}">${touchOptions}</select>
         </div>
       </div>`;
     }).join('');
+    const actionRows = actionRowsHtml(actionBindings, 'blank-action');
+    const action2Rows = actionRowsHtml(actionBindings2, 'blank-action2');
+    const coopObjectOptions = activeObjects
+      .filter((o) => o.id !== controlled)
+      .map((o) => `<option value="${esc(o.id)}"${active?.controlled2Id === o.id ? ' selected' : ''}>${esc(o.name)}</option>`)
+      .join('');
+    const coopSectionHtml = `
+      <div class="studio-insp-section blank-scene-section" id="blankCoopSection">
+        <h3>Cooperativo local (2 jugadores)</h3>
+        <p class="muted">El jugador 1 usa las acciones del proyecto. Activa aquí el segundo jugador con sus propias acciones de movimiento y salto: ambos aparecen en la escena, chocan con los objetos sólidos y comparten cámara.</p>
+        <div class="field-row"><label for="blankCoopEnabled">Segundo jugador</label><input id="blankCoopEnabled" type="checkbox" ${coopEnabled ? 'checked' : ''} data-focusable></div>
+        <div class="field-row"><label for="blankCoopObject">Objeto del jugador 2</label>
+          <select id="blankCoopObject" data-focusable ${coopEnabled ? '' : 'disabled'}>
+            <option value="">Automático (segundo objeto visible)</option>${coopObjectOptions}
+          </select>
+        </div>
+        ${coopEnabled
+          ? `<h3>Acciones del jugador 2</h3><div class="blank-scene-list">${action2Rows}</div>`
+          : '<p class="muted">Activa el segundo jugador para editar sus teclas, mando y controles táctiles.</p>'}
+      </div>`;
     const actionsSectionHtml = `
       <div class="studio-insp-section blank-scene-section" id="blankActionsSection">
         <h3>Acciones del proyecto</h3>
         <p class="muted">Teclado, mando y control táctil para mover al personaje y saltar.</p>
         <div class="blank-scene-list">${actionRows}</div>
+      </div>`;
+
+    const layerRows = backgroundLayers.map((layer, index) => `
+      <div class="blank-scene-row blank-layer-row" data-blank-layer-row="${esc(layer.id)}">
+        <div class="blank-scene-row-head">
+          <strong>Capa ${index + 1}</strong>
+          <small>${esc(layer.image)} · ${layer.repeat ? 'repetir' : 'única'} · opacidad ${Number(layer.opacity).toFixed(2)}</small>
+        </div>
+        <div class="field-row"><label for="blankLayerImage_${index}">Imagen</label>
+          <select id="blankLayerImage_${index}" data-blank-layer-image="${esc(layer.id)}" data-focusable>${frameOptionsFor(layer.image)}</select>
+        </div>
+        <div class="blank-sprite-fields">
+          <label>Vel. X<input type="number" step="0.05" min="${SCENE_LAYER_SPEED_MIN}" max="${SCENE_LAYER_SPEED_MAX}" value="${Number(layer.speedX).toFixed(2)}" data-blank-layer-speed-x="${esc(layer.id)}" data-focusable aria-label="Velocidad horizontal de la capa ${index + 1}"></label>
+          <label>Vel. Y<input type="number" step="0.05" min="${SCENE_LAYER_SPEED_MIN}" max="${SCENE_LAYER_SPEED_MAX}" value="${Number(layer.speedY).toFixed(2)}" data-blank-layer-speed-y="${esc(layer.id)}" data-focusable aria-label="Velocidad vertical de la capa ${index + 1}"></label>
+          <label>Opacidad<input type="number" step="0.05" min="0" max="1" value="${Number(layer.opacity).toFixed(2)}" data-blank-layer-opacity="${esc(layer.id)}" data-focusable aria-label="Opacidad de la capa ${index + 1}"></label>
+        </div>
+        <div class="tool-row">
+          <label class="blank-layer-repeat"><input type="checkbox" data-blank-layer-repeat="${esc(layer.id)}" data-focusable ${layer.repeat ? 'checked' : ''}> Repetir</label>
+          <button type="button" class="btn ghost small" data-blank-layer-up="${esc(layer.id)}" data-focusable ${index === 0 ? 'disabled' : ''} aria-label="Subir capa ${index + 1}">↑</button>
+          <button type="button" class="btn ghost small" data-blank-layer-down="${esc(layer.id)}" data-focusable ${index === backgroundLayers.length - 1 ? 'disabled' : ''} aria-label="Bajar capa ${index + 1}">↓</button>
+          <button type="button" class="btn ghost small" data-blank-layer-remove="${esc(layer.id)}" data-focusable aria-label="Quitar capa ${index + 1}">${icon('trash')}<span>Quitar</span></button>
+        </div>
+      </div>`).join('');
+
+    const backgroundSectionHtml = `
+      <div class="studio-insp-section blank-scene-section" id="blankBackgroundSection">
+        <h3>Fondo por capas (${backgroundLayers.length})</h3>
+        <p class="muted">Capas opcionales detrás de los objetos. Velocidad 0 = fija en pantalla; 1 = pegada al mundo. Sin capas se conserva el fondo plano.</p>
+        <div class="blank-scene-list">${layerRows || '<p class="muted">Sin capas: la escena usa su fondo plano.</p>'}</div>
+        <div class="tool-row">
+          <button type="button" class="btn accent small" id="blankAddLayer" data-focusable ${frames.length ? '' : 'disabled'}>Añadir capa</button>
+          <button type="button" class="btn ghost small" id="blankLayerImport" data-focusable>Importar PNG</button>
+        </div>
+        <p class="muted">${frames.length ? 'Elige la imagen de cada capa y ajusta su desplazamiento respecto a la cámara.' : 'Importa una hoja PNG para tener imágenes con las que crear capas.'}</p>
       </div>`;
 
     body.innerHTML = `
@@ -1133,6 +1272,7 @@ export class Studio {
         <h3>Objetos de «${esc(active?.name || '')}» (${activeObjects.length})</h3>
         <div class="blank-tree-list">${objectRows || '<p class="muted">Aún no hay objetos. Importa una hoja PNG y coloca un sprite.</p>'}</div>
       </div>
+      ${backgroundSectionHtml}
       ${prefabSectionHtml}
       ${templateEditorHtml}
       <div class="studio-insp-section blank-scene-section">
@@ -1153,11 +1293,12 @@ export class Studio {
         ${selectedHtml}
       </div>
       ${actionsSectionHtml}
+      ${coopSectionHtml}
       <div class="studio-insp-section blank-scene-section">
         <div class="tool-row">
           <button type="button" class="btn accent" id="blankTestBtn" data-focusable ${canTest ? '' : 'disabled'}>${icon('play')}<span>Probar escena inicial</span></button>
         </div>
-        <p class="muted">Al probar se usa la escena inicial; mueve el objeto controlado con las acciones del proyecto (teclado, mando o control táctil). Puedes cambiar de escena desde ProbonScript con game.changeScene("Nombre") y volver sin duplicar entidades ni cámara.</p>
+        <p class="muted">Al probar se usa la escena inicial; mueve el objeto controlado con las acciones del proyecto (teclado, mando o control táctil). Puedes cambiar de escena desde VoidScript con game.changeScene("Nombre") y volver sin duplicar entidades ni cámara.</p>
       </div>
     `;
 
@@ -1232,6 +1373,70 @@ export class Studio {
         if (!game.removeScene(btn.dataset.blankSceneRemove)) { this.onToast('Debe quedar al menos una escena.'); return; }
         this.blankSelectedObject = '';
         this._blankTreeEdited('Escena borrada.', 'Escena: borrar escena');
+      });
+    }
+    const layerResourceId = (frame) => {
+      try { return this.resourceLibrary?.findImageByFrame?.(frame)?.id || ''; } catch (err) { return ''; }
+    };
+    body.querySelector('#blankAddLayer')?.addEventListener('click', () => {
+      const image = frames[0] || '';
+      if (!image) { this.onToast('Importa primero una hoja PNG.'); return; }
+      const created = game.addBackgroundLayer({ image, imageResourceId: layerResourceId(image) });
+      if (!created) { this.onToast('No se pudo añadir la capa de fondo.'); return; }
+      this._blankTreeEdited('Capa de fondo añadida.', 'Escena: añadir capa de fondo');
+    });
+    body.querySelector('#blankLayerImport')?.addEventListener('click', () => {
+      this.audio?.ui('click');
+      this.openClassic('importar');
+    });
+    for (const select of body.querySelectorAll('[data-blank-layer-image]')) {
+      select.addEventListener('change', () => {
+        const id = select.dataset.blankLayerImage;
+        if (!game.updateBackgroundLayer(id, { image: select.value, imageResourceId: layerResourceId(select.value) })) {
+          this.onToast('Esa imagen no está disponible en el atlas.');
+          this.refreshBlankScene();
+          return;
+        }
+        this._blankTreeEdited('Imagen de la capa actualizada.', 'Escena: editar capa de fondo');
+      });
+    }
+    const bindLayerNumber = (selectorAttr, field, label) => {
+      for (const input of body.querySelectorAll(`[${selectorAttr}]`)) {
+        input.addEventListener('change', () => {
+          const id = input.getAttribute(selectorAttr);
+          const value = parseFloat(input.value);
+          if (!Number.isFinite(value)) { this.refreshBlankScene(); return; }
+          if (!game.updateBackgroundLayer(id, { [field]: value })) { this.refreshBlankScene(); return; }
+          this._blankTreeEdited('', label);
+        });
+      }
+    };
+    bindLayerNumber('data-blank-layer-speed-x', 'speedX', 'Escena: editar capa de fondo');
+    bindLayerNumber('data-blank-layer-speed-y', 'speedY', 'Escena: editar capa de fondo');
+    bindLayerNumber('data-blank-layer-opacity', 'opacity', 'Escena: editar capa de fondo');
+    for (const check of body.querySelectorAll('[data-blank-layer-repeat]')) {
+      check.addEventListener('change', () => {
+        const id = check.dataset.blankLayerRepeat;
+        if (!game.updateBackgroundLayer(id, { repeat: check.checked })) { this.refreshBlankScene(); return; }
+        this._blankTreeEdited('', 'Escena: editar capa de fondo');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-layer-up]')) {
+      btn.addEventListener('click', () => {
+        if (!game.moveBackgroundLayer(btn.dataset.blankLayerUp, -1)) return;
+        this._blankTreeEdited('', 'Escena: reordenar capa de fondo');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-layer-down]')) {
+      btn.addEventListener('click', () => {
+        if (!game.moveBackgroundLayer(btn.dataset.blankLayerDown, 1)) return;
+        this._blankTreeEdited('', 'Escena: reordenar capa de fondo');
+      });
+    }
+    for (const btn of body.querySelectorAll('[data-blank-layer-remove]')) {
+      btn.addEventListener('click', () => {
+        if (!game.removeBackgroundLayer(btn.dataset.blankLayerRemove)) return;
+        this._blankTreeEdited('Capa de fondo quitada.', 'Escena: borrar capa de fondo');
       });
     }
     for (const btn of body.querySelectorAll('[data-blank-select]')) {
@@ -1536,6 +1741,74 @@ export class Studio {
         this._blankTreeEdited(`Control táctil de ${label} actualizado.`, 'Escena: acción táctil');
       });
     }
+
+    // Cooperativo local: activar el segundo jugador, elegir su objeto y editar
+    // sus propias acciones de movimiento y salto.
+    body.querySelector('#blankCoopEnabled')?.addEventListener('change', () => {
+      const check = body.querySelector('#blankCoopEnabled');
+      if (!check || typeof game.setCoopEnabled !== 'function') return;
+      game.setCoopEnabled(check.checked);
+      this._blankTreeEdited(check.checked ? 'Segundo jugador activado.' : 'Segundo jugador desactivado.', 'Escena: cooperativo local');
+    });
+    body.querySelector('#blankCoopObject')?.addEventListener('change', () => {
+      const select = body.querySelector('#blankCoopObject');
+      if (!select) return;
+      const ok = typeof game.setSecondControlledSprite === 'function' ? game.setSecondControlledSprite(select.value) : false;
+      if (!ok && select.value) {
+        this.onToast('Ese objeto no puede ser el jugador 2.');
+        this.refreshBlankScene();
+        return;
+      }
+      this._blankTreeEdited('Objeto del jugador 2 actualizado.', 'Escena: cooperativo local');
+    });
+    for (const btn of body.querySelectorAll('[data-blank-action2-key]')) {
+      btn.addEventListener('click', () => {
+        const action = btn.dataset.blankAction2Key;
+        const input = this.engine?.input;
+        if (!input || typeof input.captureKey !== 'function') {
+          this.onToast('La captura de teclado no está disponible.');
+          return;
+        }
+        const label = PROJECT_ACTION_LABELS[action] || action;
+        btn.textContent = 'Pulsa una tecla…';
+        input.captureKey((code) => {
+          if (this.engine?.input) this.engine.input.blockGameInput = true;
+          if (!code) { this.refreshBlankScene(); return; }
+          const next = typeof game.updatePlayer2Binding === 'function'
+            ? game.updatePlayer2Binding(action, { keys: [code] })
+            : null;
+          if (!next) {
+            this.onToast('No se pudo actualizar la acción del jugador 2.');
+            this.refreshBlankScene();
+            return;
+          }
+          this._blankTreeEdited(`Tecla de ${label} del jugador 2 actualizada.`, 'Escena: acción del jugador 2');
+        });
+      });
+    }
+    for (const select of body.querySelectorAll('[data-blank-action2-pad]')) {
+      select.addEventListener('change', () => {
+        const action = select.dataset.blankAction2Pad;
+        const buttons = select.value === '' ? [] : [Number(select.value)];
+        const label = PROJECT_ACTION_LABELS[action] || action;
+        const next = typeof game.updatePlayer2Binding === 'function'
+          ? game.updatePlayer2Binding(action, { buttons })
+          : null;
+        if (!next) { this.refreshBlankScene(); return; }
+        this._blankTreeEdited(`Mando de ${label} del jugador 2 actualizado.`, 'Escena: acción del jugador 2');
+      });
+    }
+    for (const select of body.querySelectorAll('[data-blank-action2-touch]')) {
+      select.addEventListener('change', () => {
+        const action = select.dataset.blankAction2Touch;
+        const label = PROJECT_ACTION_LABELS[action] || action;
+        const next = typeof game.updatePlayer2Binding === 'function'
+          ? game.updatePlayer2Binding(action, { touch: select.value })
+          : null;
+        if (!next) { this.refreshBlankScene(); return; }
+        this._blankTreeEdited(`Control táctil de ${label} del jugador 2 actualizado.`, 'Escena: acción del jugador 2');
+      });
+    }
   }
 
   _onGraphSelect(node) {
@@ -1721,8 +1994,11 @@ export class Studio {
       map: this._cloneJson(() => this._captureHistoryMap()),
       data: this._cloneJson(() => this.game.data),
       actions: this._cloneJson(() => (typeof this.game?.getActionBindings === 'function' ? this.game.getActionBindings() : null)),
+      actions2: this._cloneJson(() => (typeof this.game?.getPlayer2Bindings === 'function' ? this.game.getPlayer2Bindings() : null)),
+      coop: typeof this.game?.isCoopEnabled === 'function' ? this.game.isCoopEnabled() : false,
       resources: this._cloneJson(() => (this.resourceLibrary ? this.resourceLibrary.toJSON() : null)),
       blankScene: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getScene === 'function' ? this.game.getScene() : null)),
+      dialogues: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getDialogues === 'function' ? this.game.getDialogues() : null)),
       ui: this.editor ? {
         layout: this.editor.uiLayoutText,
         hudTargets: [...(this.editor.hudTargets || [])],
@@ -1861,6 +2137,14 @@ export class Studio {
       try { this.game.setActionBindings(snapshot.actions); }
       catch (err) { this.log(`No se pudieron restaurar las acciones: ${err.message}`, 'err'); }
     }
+    if (snapshot.actions2 && typeof this.game?.setPlayer2Bindings === 'function') {
+      try { this.game.setPlayer2Bindings(snapshot.actions2); }
+      catch (err) { this.log(`No se pudieron restaurar las acciones del jugador 2: ${err.message}`, 'err'); }
+    }
+    if (typeof snapshot.coop === 'boolean' && typeof this.game?.setCoopEnabled === 'function') {
+      try { this.game.setCoopEnabled(snapshot.coop, { ensurePlayer: false }); }
+      catch (err) { this.log(`No se pudo restaurar el cooperativo: ${err.message}`, 'err'); }
+    }
     if (snapshot.resources && typeof snapshot.resources === 'object') {
       this.resourceLibrary = new ResourceLibrary(snapshot.resources);
       if (this.openState && this.rightTab === 'resources') {
@@ -1871,6 +2155,14 @@ export class Studio {
     if (snapshot.blankScene && this.isBlankProject() && typeof this.game?.applyScene === 'function') {
       try { this.game.applyScene(snapshot.blankScene); }
       catch (err) { this.log(`No se pudo restaurar la escena 2D: ${err.message}`, 'err'); }
+    }
+    if (snapshot.dialogues && this.isBlankProject() && typeof this.game?.setDialogues === 'function') {
+      try {
+        this.game.setDialogues(snapshot.dialogues);
+        if (this.dialogueEditor?.isOpen()) this.dialogueEditor.setState(snapshot.dialogues);
+      } catch (err) {
+        this.log(`No se pudieron restaurar los diálogos: ${err.message}`, 'err');
+      }
     }
     if (snapshot.ui && this.editor) {
       const ui = snapshot.ui;
@@ -2498,7 +2790,7 @@ export class Studio {
 
   _renderAi(body) {
     if (!this.aiMessages.length) {
-      this.aiMessages.push({ role: 'assistant', text: 'Soy el copiloto IA local de Probon, conectado al grafo de nodos, al runtime y a la galería pixel. Puedo cambiar clima/hora, crear colonos o limos, dar ítems, añadir/conectar nodos, pintar sprites y optimizar para 60 FPS. Prueba: «pon tormenta», «pinta un árbol», «crea un colono», «optimiza 60 FPS».' });
+      this.aiMessages.push({ role: 'assistant', text: 'Soy el copiloto IA local de Void2D, conectado al grafo de nodos, al runtime y a la galería pixel. Puedo cambiar clima/hora, crear colonos o limos, dar ítems, añadir/conectar nodos, pintar sprites y optimizar para 60 FPS. Prueba: «pon tormenta», «pinta un árbol», «crea un colono», «optimiza 60 FPS».' });
     }
     body.innerHTML = `
       <div class="studio-ai-intro">
@@ -2541,12 +2833,12 @@ export class Studio {
       </div>
       <div id="aiBridgeLog" class="log-list" aria-live="polite"></div>
       <div class="studio-ai-intro" style="margin-top:10px">
-        <div class="studio-ai-title"><span class="studio-live-dot"></span> Código del motor · ProbonScript</div>
+        <div class="studio-ai-title"><span class="studio-live-dot"></span> Código del motor · VoidScript</div>
         <p class="muted">Escribe aquí el código que se ejecuta dentro del motor. FreeMilk y FreeBuff lo reciben dentro del prompt (rol «Programador del motor» o «Creador sin código») y pueden reemplazarlo con write_code o ejecutarlo con run_code; tú puedes hacerlo con «Ejecutar en el motor».</p>
       </div>
       <div class="code-debug-wrap">
         <div class="code-debug-gutter" id="engineCodeGutter" aria-label="Líneas del código: toca un número para marcar un punto de interrupción"></div>
-        <textarea id="engineCode" class="code-editor" style="min-height:150px" spellcheck="false" placeholder="// ProbonScript: game, engine, studio, on(&quot;tick&quot;, fn() { ... })"></textarea>
+        <textarea id="engineCode" class="code-editor" style="min-height:150px" spellcheck="false" placeholder="// VoidScript: game, engine, studio, on(&quot;tick&quot;, fn() { ... })"></textarea>
       </div>
       <div class="tool-row">
         <button type="button" class="btn accent small" id="engineCodeRun" data-focusable>Ejecutar en el motor</button>
@@ -2712,7 +3004,7 @@ export class Studio {
         setBridgeStatus(configured.length ? `Directo listo: ${configured.join(', ')}. El prompt manual siempre funciona.` : 'Directo sin configurar; el prompt manual funciona con FreeMilk, FreeBuff u otra IA.');
       }
     });
-    // Código del motor: ProbonScript que corre dentro del motor real.
+    // Código del motor: VoidScript que corre dentro del motor real.
     const codeTa = body.querySelector('#engineCode');
     const codeStatus = body.querySelector('#engineCodeStatus');
     if (codeTa) {
@@ -4028,7 +4320,7 @@ export class Studio {
         nodes.length ? `nodos: ${nodes.join(', ')}` : '',
       ].filter(Boolean).join(' · ') || 'sin puntos de extensión';
       const compatText = compat.compatible
-        ? `Compatible con Probon ${manifest.compatibility.probon} (app ${APP_VERSION})`
+        ? `Compatible con Void2D ${manifest.compatibility.probon} (app ${APP_VERSION})`
         : `No compatible: ${compat.reasons.join(' ')}`;
       return `<div class="ext-card${active ? ' active' : ''}" data-extension-card="${esc(manifest.id)}">
         <div class="ext-card-head"><strong>${esc(manifest.name)}</strong><span class="badge ${active ? 'good' : ''}">${active ? 'Activada' : 'Desactivada'}</span></div>
@@ -4148,7 +4440,7 @@ export class Studio {
       }
     }
     const project = {
-      name: this.projectName || 'Probon',
+      name: this.projectName || 'Void2D',
       mode,
       seed: this.engine.seed,
       data,
@@ -4166,6 +4458,8 @@ export class Studio {
       wang: JSON.parse(JSON.stringify(this.game.world.wangRules || defaultWangRules())),
       mapPhysics: this.editor?.getMapPhysicsState?.() || { version: 1, colliders: [], joints: [] },
       actions: typeof this.game?.getActionBindings === 'function' ? this.game.getActionBindings() : defaultProjectActions(),
+      actions2: typeof this.game?.getPlayer2Bindings === 'function' ? this.game.getPlayer2Bindings() : defaultProjectActions2(),
+      coop: typeof this.game?.isCoopEnabled === 'function' ? this.game.isCoopEnabled() : false,
       resources: resourcesJson,
       rig: this.editor?.rigLab?.toProjectJSON?.() || null,
       learnGame: this.learnGame || '',
@@ -4173,6 +4467,7 @@ export class Studio {
     };
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
+      project.dialogues = typeof this.game.getDialogues === 'function' ? this.game.getDialogues() : emptyDialogueLibrary();
       project.customMod = '';
     }
     return project;
@@ -4295,6 +4590,7 @@ export class Studio {
       rows.push(`<div class="stat-line"><span>Escenas incluidas</span><b>${s.scenes} de ${s.totalScenes}</b></div>`);
       rows.push(`<div class="stat-line"><span>Escena inicial</span><b>${esc(s.initialScene || '—')}</b></div>`);
       rows.push(`<div class="stat-line"><span>Reglas</span><b>${s.rules}</b></div>`);
+      rows.push(`<div class="stat-line"><span>Diálogos</span><b>${s.dialogues || 0}</b></div>`);
     }
     rows.push(`<div class="stat-line"><span>Recursos</span><b>${s.images} imagen(es) · ${s.frames} cuadros · ${s.scripts} script(s)</b></div>`);
     if (summary) summary.innerHTML = rows.join('');
@@ -4558,7 +4854,7 @@ export class Studio {
           <button type="button" class="icon-btn" id="iosExportClose" aria-label="Cerrar">✕</button>
         </header>
         <div class="web-export-body">
-          <p class="muted android-export-note">Genera un proyecto Xcode autónomo con el juego dentro de <code>ios/ProbonGame/www</code>, sin Studio ni servidor. Incluye compilación reproducible para el Simulador y los ajustes para firmar la distribución con tu cuenta de Apple.</p>
+          <p class="muted android-export-note">Genera un proyecto Xcode autónomo con el juego dentro de <code>ios/…/www</code>, sin Studio ni servidor. Incluye compilación reproducible para el Simulador y los ajustes para firmar la distribución con tu cuenta de Apple.</p>
           <div id="iosExportSummary"></div>
           <div class="android-export-form">
             <label class="android-export-field"><span>Nombre de la app</span><input id="iosExportAppName" type="text" maxlength="60" spellcheck="false" autocomplete="off"></label>
@@ -5023,9 +5319,25 @@ export class Studio {
         try { this.game.setActionBindings(project.actions); }
         catch (err) { this.log(`No se pudieron aplicar las acciones del proyecto: ${err.message}`, 'err'); }
       }
+      if (project.actions2 && typeof this.game?.setPlayer2Bindings === 'function') {
+        try { this.game.setPlayer2Bindings(project.actions2); }
+        catch (err) { this.log(`No se pudieron aplicar las acciones del jugador 2: ${err.message}`, 'err'); }
+      }
       if (blank && typeof this.game.applyScene === 'function') {
         const scene = project.blankScene || project.scene;
         this.game.applyScene(scene || defaultBlankScene());
+      }
+      if (blank && typeof this.game?.setDialogues === 'function') {
+        try { this.game.setDialogues(project.dialogues || emptyDialogueLibrary()); }
+        catch (err) { this.log(`No se pudieron aplicar los diálogos del proyecto: ${err.message}`, 'err'); }
+      }
+      if (blank && this.dialogueEditor) {
+        try { this.dialogueEditor.setState(project.dialogues || emptyDialogueLibrary()); }
+        catch (err) { this.log(`No se pudo cargar el editor de diálogos: ${err.message}`, 'err'); }
+      }
+      if (blank && typeof this.game?.setCoopEnabled === 'function') {
+        try { this.game.setCoopEnabled(!!project.coop, { ensurePlayer: false }); }
+        catch (err) { this.log(`No se pudo aplicar el cooperativo local: ${err.message}`, 'err'); }
       }
       if (project.mapPhysics && this.editor?.applyMapPhysicsState) {
         this.editor.applyMapPhysicsState(project.mapPhysics);

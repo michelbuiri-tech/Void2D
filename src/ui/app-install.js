@@ -1,4 +1,4 @@
-// Instalación de Probon como app: botón para instalar la PWA en la pantalla
+// Instalación de Void2D como app: botón para instalar la PWA en la pantalla
 // de inicio, enlace a la APK de Android que compila GitHub Actions, estado de
 // la versión y pasos/avisos para móvil (incluido el certificado que falte).
 export const APP_VERSION = '0.1.0';
@@ -77,13 +77,13 @@ export function appInstallState({
 export function installSteps(platform, standalone = false, embedded = false) {
   if (embedded) {
     return [
-      'Probon ya está abierta como app Android instalada.',
+      'Void2D ya está abierta como app Android instalada.',
       'Para actualizarla, descarga e instala la última APK desde Ajustes → App.',
     ];
   }
   if (standalone) {
     return [
-      'Probon ya está instalada en la pantalla de inicio.',
+      'Void2D ya está instalada en la pantalla de inicio.',
       'Si quieres reinstalarla, quita el icono anterior y repite los pasos.',
     ];
   }
@@ -92,7 +92,7 @@ export function installSteps(platform, standalone = false, embedded = false) {
       'Abre esta página en Safari.',
       'Toca el botón Compartir (cuadrado con flecha).',
       'Elige «Añadir a pantalla de inicio».',
-      'Pulsa «Añadir» y abre Probon desde su icono.',
+      'Pulsa «Añadir» y abre Void2D desde su icono.',
     ];
   }
   if (platform === 'android') {
@@ -100,13 +100,13 @@ export function installSteps(platform, standalone = false, embedded = false) {
       'Abre esta página en Chrome.',
       'Pulsa «Instalar app» si aparece, o abre el menú ⋮.',
       'Elige «Instalar app» o «Añadir a pantalla de inicio».',
-      'Confirma y abre Probon desde su icono.',
+      'Confirma y abre Void2D desde su icono.',
     ];
   }
   return [
-    'Abre Probon en Chrome o Edge.',
+    'Abre Void2D en Chrome o Edge.',
     'Pulsa el icono de instalar de la barra de direcciones o el menú del navegador.',
-    'Elige «Instalar Probon».',
+    'Elige «Instalar Void2D».',
     'Ábrela desde el icono de la app.',
   ];
 }
@@ -199,7 +199,7 @@ export function appInstallSectionHtml() {
   return `
     <section class="editor-section app-install" id="settingsApp">
       <h3>App</h3>
-      <p class="muted">Instala Probon en la pantalla de inicio como PWA o descarga la APK de Android que compila GitHub Actions.</p>
+      <p class="muted">Instala Void2D en la pantalla de inicio como PWA o descarga la APK de Android que compila GitHub Actions.</p>
       <div class="app-install-head">
         <span id="appInstallStatus" class="badge warn">Comprobando…</span>
         <span id="appVersionStatus" class="muted">Versión ${APP_VERSION}</span>
@@ -378,12 +378,12 @@ export function mountAppInstallControls(container, options = {}) {
     const outcome = String(res?.outcome || '');
     if (outcome === 'accepted') {
       state.showSteps = false;
-      onToast('Instalando Probon en la pantalla de inicio…');
+      onToast('Instalando Void2D en la pantalla de inicio…');
     } else if (outcome === 'dismissed') {
       onToast('Instalación cancelada.');
     } else {
       state.showSteps = true;
-      onToast('Sigue los pasos para añadir Probon a la pantalla de inicio.');
+      onToast('Sigue los pasos para añadir Void2D a la pantalla de inicio.');
     }
     render();
   };
@@ -391,13 +391,13 @@ export function mountAppInstallControls(container, options = {}) {
   const onInstallClick = () => {
     const env = computeEnv();
     if (env.installed) {
-      onToast(env.embedded ? 'Ya estás usando la app Android de Probon.' : 'Probon ya está instalada en la pantalla de inicio.');
+      onToast(env.embedded ? 'Ya estás usando la app Android de Void2D.' : 'Void2D ya está instalada en la pantalla de inicio.');
       return;
     }
     if (!env.canPrompt || !installer || typeof installer.prompt !== 'function') {
       state.showSteps = true;
       render();
-      onToast(env.mobile ? 'Sigue los pasos para añadir Probon a la pantalla de inicio.' : 'Usa el menú del navegador para instalar Probon.');
+      onToast(env.mobile ? 'Sigue los pasos para añadir Void2D a la pantalla de inicio.' : 'Usa el menú del navegador para instalar Void2D.');
       return;
     }
     let pending;

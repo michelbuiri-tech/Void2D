@@ -1,9 +1,9 @@
-// Iconos de línea de Probon (estilo Godot): trazo fino monocromo que hereda
-// el color del texto para el tema verde y negro.
+// Iconos de línea de Void2D: trazo monocromo que hereda el color del texto.
 const ICONS = {
   home: '<path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10.5V20h13v-9.5"/><path d="M10 20v-5h4v5"/>',
   play: '<path d="M8 5.5v13l11-6.5z"/>',
   pause: '<path d="M8 5v14M16 5v14"/>',
+  step: '<path d="M5 5v14l11-7zM19 5v14"/>',
   save: '<path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4"/><path d="M8 20v-6h8v6"/>',
   settings: '<circle cx="12" cy="12" r="3.2"/><path d="M12 3.5v2.2M12 18.3v2.2M3.5 12h2.2M18.3 12h2.2M6 6l1.6 1.6M16.4 16.4 18 18M18 6l-1.6 1.6M7.6 16.4 6 18"/>',
   globe: '<circle cx="12" cy="12" r="8.5"/><path d="M3.5 12h17M12 3.5c3 2.6 3 14.4 0 17M12 3.5c-3 2.6-3 14.4 0 17"/>',

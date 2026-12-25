@@ -131,7 +131,7 @@ export const CONSOLE_COMMANDS = [
     topics: ['jugador', 'vida', 'experiencia', 'nivel'],
   },
   { name: 'test', args: '[filtro]', desc: 'Ejecuta las pruebas del motor, todas o las que coincidan.', topics: ['pruebas', 'tests'] },
-  { name: 'eval', args: '<código>', desc: 'Ejecuta código ProbonScript o una expresión REPL (= ...).', topics: ['script', 'repl'] },
+  { name: 'eval', args: '<código>', desc: 'Ejecuta código VoidScript o una expresión REPL (= ...).', topics: ['script', 'repl'] },
   { name: 'pause', args: '', desc: 'Pausa la simulación.', topics: ['pausa'] },
   { name: 'resume', args: '', desc: 'Reanuda la simulación.', topics: ['pausa', 'seguir'] },
   {

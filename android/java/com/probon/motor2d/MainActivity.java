@@ -20,7 +20,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 
-// App Android de Probon: un WebView que sirve la misma app web empaquetada en
+// App Android de Void2D: un WebView que sirve la misma app web empaquetada en
 // assets/www a través de https://appassets.androidplatform.net (sin AndroidX).
 public class MainActivity extends Activity {
   private static final String HOST = "appassets.androidplatform.net";
@@ -33,7 +33,7 @@ public class MainActivity extends Activity {
     requestWindowFeature(Window.FEATURE_NO_TITLE);
     getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN, WindowManager.LayoutParams.FLAG_FULLSCREEN);
     webView = new WebView(this);
-    webView.setBackgroundColor(Color.parseColor("#050a13"));
+    webView.setBackgroundColor(Color.parseColor("#000000"));
     WebSettings settings = webView.getSettings();
     settings.setJavaScriptEnabled(true);
     settings.setDomStorageEnabled(true);
@@ -77,7 +77,7 @@ public class MainActivity extends Activity {
   }
 
   private static WebResourceResponse notFound() {
-    byte[] body = "404 · Probon".getBytes(StandardCharsets.UTF_8);
+    byte[] body = "404 · Void2D".getBytes(StandardCharsets.UTF_8);
     return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found", new HashMap<String, String>(), new ByteArrayInputStream(body));
   }
 

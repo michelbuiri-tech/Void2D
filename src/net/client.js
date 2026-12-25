@@ -1,4 +1,4 @@
-// Cliente multijugador de Probon: WebSocket autoritativo, interés espacial,
+// Cliente multijugador de Void2D: WebSocket autoritativo, interés espacial,
 // protocolo versionado y predicción/reconciliación del jugador local.
 import { FP, TURNS, normTurn, lerpTurn } from '../core/fixed.js';
 import {
@@ -254,7 +254,7 @@ export class NetClient {
       if (this.ws !== ws) return;
       // En una reconexión el cierre del socket programa el siguiente intento.
       if (this.reconnecting) return;
-      this.onStatus('Error de conexión. ¿Está el servidor Probon activo?', 'err');
+      this.onStatus('Error de conexión. ¿Está el servidor Void2D activo?', 'err');
     });
     ws.addEventListener('close', () => {
       if (this.ws !== ws) return;

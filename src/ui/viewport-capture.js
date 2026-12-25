@@ -114,7 +114,7 @@ export function captureFileName(rawName = '', date = new Date()) {
     .slice(0, 60);
   const d = date instanceof Date && Number.isFinite(date.getTime()) ? date : new Date();
   const stamp = d.toISOString().replace(/[:T]/g, '-').slice(0, 19);
-  const fallback = `probon-${stamp}`;
+  const fallback = `void2d-${stamp}`;
   const base = (clean || fallback).replace(/\.png$/i, '') || fallback;
   return `${base}.png`;
 }

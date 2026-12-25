@@ -1,4 +1,4 @@
-// Pantalla de proyectos de Probon: al entrar al motor se ve la lista de
+// Pantalla de proyectos de Void2D: al entrar al motor se ve la lista de
 // proyectos guardados en el dispositivo y se puede crear uno nuevo, abrir o
 // borrar otro, importar un .probon o ir a Inicio con el proyecto activo.
 import { icon } from './icons.js';
@@ -50,15 +50,14 @@ export class ProjectChooser {
     const root = document.createElement('section');
     root.id = 'projectChooser';
     root.className = 'project-chooser hidden';
-    root.setAttribute('aria-label', 'Proyectos de Probon');
+    root.setAttribute('aria-label', 'Proyectos de Void2D');
     root.innerHTML = `
       <div class="chooser-inner">
         <header class="chooser-head">
           <div class="hub-logo">
-            <span class="hub-mark" aria-hidden="true">P</span>
-            <div class="hub-logo-copy"><strong>PROBON</strong><small>Proyectos · motor 2D</small></div>
+            <span class="hub-mark" aria-hidden="true"></span>
+            <div class="hub-logo-copy"><strong>Void2D</strong><small>Motor de juegos 2D</small></div>
           </div>
-          <p class="chooser-lead">Crea un proyecto nuevo o abre uno de los guardados en este dispositivo.</p>
         </header>
         <form class="chooser-new" id="chooserNewForm" autocomplete="off">
           <label for="chooserNewName">Nuevo proyecto</label>
@@ -71,21 +70,21 @@ export class ProjectChooser {
             <button type="submit" class="btn accent chooser-create" id="chooserCreate" data-focusable><span class="ico" aria-hidden="true">${icon('plus')}</span><span>Crear</span></button>
           </div>
           <div class="chooser-learn" role="group" aria-label="Juegos completos para aprender">
-            <span class="chooser-learn-label">Juegos para aprender · completos y editables</span>
+            <span class="chooser-learn-label">Aprende con juegos editables</span>
             <div class="chooser-learn-cards">
-              <button type="button" class="chooser-learn-card" data-chooser-learn="platformer" data-focusable><strong>Juego de plataformas</strong><small>Saltos de Ámbar · inicio, dos niveles, victoria y reinicio</small></button>
-              <button type="button" class="chooser-learn-card" data-chooser-learn="puzzle" data-focusable><strong>Juego de puzles</strong><small>Cristales de Lunaria · inicio, dos niveles, victoria y reinicio</small></button>
+              <button type="button" class="chooser-learn-card" data-chooser-learn="platformer" data-focusable>${icon('layers')}<strong>Saltos de Ámbar</strong><small>Juego de plataformas</small></button>
+              <button type="button" class="chooser-learn-card" data-chooser-learn="puzzle" data-focusable>${icon('cube')}<strong>Cristales de Lunaria</strong><small>Juego de puzles</small></button>
             </div>
           </div>
         </form>
         <div class="chooser-list-wrap">
           <div class="chooser-list-head"><strong>Proyectos guardados</strong><span class="chooser-count" id="chooserCount"></span></div>
           <div class="chooser-list" id="chooserList" role="list"></div>
-          <p class="chooser-empty hidden" id="chooserEmpty">Aún no hay proyectos guardados. Escribe un nombre arriba y pulsa «Crear» para empezar.</p>
+          <p class="chooser-empty hidden" id="chooserEmpty">${icon('folder')}<strong>Aún no hay proyectos</strong><span>Crea uno o importa un archivo para empezar.</span></p>
         </div>
         <footer class="chooser-foot">
           <button type="button" class="hub-mini" id="chooserGuide" data-focusable aria-label="Guía interactiva para aprender editando"><span aria-hidden="true">${icon('book')}</span><b>Guía interactiva</b></button>
-          <button type="button" class="hub-mini" id="chooserImport" data-focusable aria-label="Importar archivo .probon"><span aria-hidden="true">${icon('download')}</span><b>Importar .probon</b></button>
+          <button type="button" class="hub-mini" id="chooserImport" data-focusable aria-label="Importar archivo .probon"><span aria-hidden="true">${icon('download')}</span><b>Importar proyecto</b></button>
           <button type="button" class="hub-mini" id="chooserExportBackup" data-focusable aria-label="Exportar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('save')}</span><b>Exportar copia</b></button>
           <button type="button" class="hub-mini" id="chooserImportBackup" data-focusable aria-label="Importar copia de seguridad de todos los proyectos"><span aria-hidden="true">${icon('upload')}</span><b>Importar copia</b></button>
           <button type="button" class="hub-mini" id="chooserHome" data-focusable aria-label="Ir a Inicio"><span aria-hidden="true">${icon('home')}</span><b>Ir a Inicio</b></button>

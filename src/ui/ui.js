@@ -6,6 +6,7 @@ import {
 import { localCenter } from './orientation.js';
 
 export const THEMES = {
+  void: { forest: '#ffffff', deep: '#404040', panel: '#111111', ink: '#fafafa' },
   bosque: { forest: '#43c08f', deep: '#0f6047', panel: '#081813', ink: '#e9f5ee' },
   ambar: { forest: '#f0b758', deep: '#8b5d22', panel: '#1b1307', ink: '#fff1d6' },
   oceano: { forest: '#67b7ff', deep: '#245e99', panel: '#07121f', ink: '#e7f3ff' },
@@ -33,7 +34,7 @@ function rounded(ctx, x, y, w, h, r) {
 
 export class UISystem {
   constructor() {
-    this.theme = 'bosque';
+    this.theme = 'void';
     this.mounted = new Map();
     this.nineCache = new Map();
     this.sdfFonts = new Map();
@@ -75,7 +76,7 @@ export class UISystem {
     this._fontAutoTried = true;
     try {
       const font = SDFFont.fromTypeface({
-        id: 'probon', name: 'Probon SDF', family: DEFAULT_SDF_FAMILY,
+        id: 'probon', name: 'Void2D SDF', family: DEFAULT_SDF_FAMILY,
         baseSize: 32, spread: 6, charset: DEFAULT_SDF_CHARSET,
       });
       font.auto = true;
@@ -377,7 +378,7 @@ export class UISystem {
     ctx.clearRect(0, 0, 96, 96);
     const grad = ctx.createLinearGradient(0, 0, 0, 96);
     grad.addColorStop(0, theme.panel);
-    grad.addColorStop(1, '#030b08');
+    grad.addColorStop(1, themeName === 'void' ? '#040404' : '#030b08');
     ctx.fillStyle = grad;
     rounded(ctx, 5, 5, 86, 86, 14);
     ctx.fill();
@@ -653,7 +654,7 @@ export class UISystem {
           font: node.font === true || node.font === 'default' ? undefined : String(node.font),
           size: node.size || 11,
           scale: node.scale ?? 1,
-          color: node.color || (node.accent ? '#041b13' : 'var(--ink)'),
+          color: node.color || (node.accent ? '#000000' : 'var(--ink)'),
           bold: !!node.bold,
           className: 'sdf-btn',
         });

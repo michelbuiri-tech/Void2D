@@ -1,4 +1,4 @@
-// Galería Pixel de Probon Studio: editor de sprites pixel art con capas
+// Galería Pixel de Void2D Studio: editor de sprites pixel art con capas
 // (visibilidad y opacidad), huesos con pesos por píxel, varios timelines
 // por sprite, vista previa de la animación y exportación PNG.
 import { localPointer } from '../ui/orientation.js';
@@ -937,7 +937,7 @@ export class PixelGallery {
           <button type="button" class="btn ghost small" id="pxExport" data-focusable>Exportar PNG</button>
           <button type="button" class="btn ghost small" id="pxExportAnim" data-focusable>Exportar timeline PNG</button>
         </div>
-        <p class="muted">Pinta en la rejilla; capas, huesos con pesos y timelines se guardan en el proyecto Probon.</p>
+        <p class="muted">Pinta en la rejilla; capas, huesos con pesos y timelines se guardan en el proyecto Void2D.</p>
       </div>
     `;
     const q = (sel) => container.querySelector(sel);
@@ -1354,7 +1354,7 @@ export class PixelGallery {
     if (!url) return;
     const a = document.createElement('a');
     a.href = url;
-    a.download = `probon-pixel-${this.current + 1}.png`;
+    a.download = `void2d-pixel-${this.current + 1}.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1368,7 +1368,7 @@ export class PixelGallery {
     const slug = String(timeline?.id || 'timeline').replace(/[^a-z0-9_]+/gi, '_');
     const a = document.createElement('a');
     a.href = url;
-    a.download = `probon-${slug}.png`;
+    a.download = `void2d-${slug}.png`;
     document.body.appendChild(a);
     a.click();
     a.remove();

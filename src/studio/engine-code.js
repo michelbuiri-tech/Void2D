@@ -1,4 +1,4 @@
-// Código del motor: editor y ejecutor de ProbonScript dentro de Probon.
+// Código del motor: editor y ejecutor de VoidScript dentro de Void2D.
 // El usuario escribe aquí el código que corre en el motor real con acceso a
 // game, engine, studio, editor, graph, gallery, optimizer, ui y audio.
 // Las IA vinculadas (FreeMilk, FreeBuff u otra) reciben este código en su
@@ -9,8 +9,8 @@ import { ScriptDebugSession, ScriptBreakpoints } from '../scripting/script-debug
 export const ENGINE_CODE_KEY = 'probon.engine.code';
 export const ENGINE_CODE_FILE = 'codigo-del-motor.pbs';
 
-export const ENGINE_CODE_TEMPLATE = `// Código del motor · ProbonScript
-// Se ejecuta dentro de Probon con game, engine, studio, editor, graph, gallery,
+export const ENGINE_CODE_TEMPLATE = `// Código del motor · VoidScript
+// Se ejecuta dentro de Void2D con game, engine, studio, editor, graph, gallery,
 // optimizer, ui, audio, mods, player(), toast(msg) y changeScene(nombre).
 // FreeMilk y FreeBuff reciben este texto en el prompt y pueden reemplazarlo o
 // ejecutarlo con el comando run_code.

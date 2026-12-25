@@ -1,4 +1,4 @@
-// Biblioteca de proyectos de Probon: guarda varios proyectos en el dispositivo,
+// Biblioteca de proyectos de Void2D: guarda varios proyectos en el dispositivo,
 // cada uno con su propio proyecto, partida y versiones. Antes había un solo
 // proyecto en 'probon.project.v1'; la primera vez se pasa a la lista sin
 // borrar el original, que se sigue usando como proyecto antiguo.
@@ -89,7 +89,7 @@ export class ProjectLibrary {
   _parseIndex(raw) {
     let data = null;
     try { data = JSON.parse(raw); } catch (err) { throw new Error('La lista de proyectos está dañada.'); }
-    if (!data || data.format !== PROJECTS_FORMAT) throw new Error('El archivo no es una lista de proyectos Probon.');
+    if (!data || data.format !== PROJECTS_FORMAT) throw new Error('El archivo no es una lista de proyectos Void2D.');
     const seen = new Set();
     const projects = [];
     for (const item of Array.isArray(data.projects) ? data.projects : []) {
@@ -155,7 +155,7 @@ export class ProjectLibrary {
     const savedAt = Number(legacy.savedAt) || Date.now();
     const entry = {
       id: LEGACY_PROJECT_ID,
-      name: cleanName(legacy.name) || 'Probon',
+      name: cleanName(legacy.name) || 'Void2D',
       createdAt: savedAt,
       savedAt,
       legacy: true,
@@ -411,7 +411,7 @@ export class ProjectLibrary {
   validateBackup(backup) {
     try {
       if (!isRecord(backup) || backup.format !== PROJECT_BACKUP_FORMAT || backup.version !== PROJECT_BACKUP_VERSION) {
-        throw new Error('El archivo no es una copia de seguridad completa de Probon.');
+        throw new Error('El archivo no es una copia de seguridad completa de Void2D.');
       }
       if (!Number.isFinite(Number(backup.savedAt)) || !Array.isArray(backup.projects)
         || !Number.isInteger(backup.projectCount) || backup.projectCount !== backup.projects.length
@@ -562,7 +562,7 @@ export class ProjectLibrary {
     }
   }
 
-  downloadBackup(filename = 'probon-backup.probonbackup') {
+  downloadBackup(filename = 'void2d-backup.probonbackup') {
     const backup = this.createBackup();
     if (!backup) return false;
     try {

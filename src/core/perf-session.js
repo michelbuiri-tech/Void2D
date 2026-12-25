@@ -256,7 +256,7 @@ export function normalizePerfReport(raw) {
     return { ok: false, error: 'El archivo no contiene un informe de rendimiento.', report: null };
   }
   if (raw.format !== PERF_SESSION_FORMAT) {
-    return { ok: false, error: 'El archivo no es un informe de rendimiento de Probon.', report: null };
+    return { ok: false, error: 'El archivo no es un informe de rendimiento de Void2D.', report: null };
   }
   const version = numOrNull(raw.version);
   if (version !== null && version > PERF_SESSION_VERSION) {

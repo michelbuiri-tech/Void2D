@@ -39,6 +39,16 @@ const DEFAULT_ACTIONS = {
   jump: { keys: ['Space'], buttons: [0], touch: 'button' },
 };
 
+// Segundo jugador local: teclas propias (IJKL + Enter) y controles táctiles
+// separados de los del jugador 1.
+const DEFAULT_PLAYER2_ACTIONS = {
+  left: { keys: ['KeyJ'], buttons: [], touch: 'joystick' },
+  right: { keys: ['KeyL'], buttons: [], touch: 'joystick' },
+  up: { keys: ['KeyI'], buttons: [], touch: 'joystick' },
+  down: { keys: ['KeyK'], buttons: [], touch: 'joystick' },
+  jump: { keys: ['Enter'], buttons: [], touch: 'button' },
+};
+
 function copyActionDef(def) {
   return {
     keys: Array.isArray(def.keys) ? def.keys.slice() : [],
@@ -50,6 +60,12 @@ function copyActionDef(def) {
 export function defaultProjectActions() {
   const out = {};
   for (const action of PROJECT_ACTIONS) out[action] = copyActionDef(DEFAULT_ACTIONS[action]);
+  return out;
+}
+
+export function defaultProjectActions2() {
+  const out = {};
+  for (const action of PROJECT_ACTIONS) out[action] = copyActionDef(DEFAULT_PLAYER2_ACTIONS[action]);
   return out;
 }
 
@@ -66,8 +82,9 @@ export function cleanGamepadButton(value) {
   return n;
 }
 
-export function normalizeActionBindings(raw) {
-  const out = defaultProjectActions();
+function normalizeActionSet(raw, defaults) {
+  const out = {};
+  for (const action of PROJECT_ACTIONS) out[action] = copyActionDef(defaults[action]);
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   for (const action of PROJECT_ACTIONS) {
     const src = raw[action];
@@ -97,6 +114,14 @@ export function normalizeActionBindings(raw) {
     }
   }
   return out;
+}
+
+export function normalizeActionBindings(raw) {
+  return normalizeActionSet(raw, DEFAULT_ACTIONS);
+}
+
+export function normalizePlayer2Bindings(raw) {
+  return normalizeActionSet(raw, DEFAULT_PLAYER2_ACTIONS);
 }
 
 export function actionKeyLabel(code) {

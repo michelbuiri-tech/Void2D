@@ -70,11 +70,11 @@ jobs:
           VERSION_CODE=$(node -p "require('./android/build/dist/probon-android.json').versionCode")
           CERT=$(node -p "require('./android/build/dist/probon-android.json').certificate")
           SHA=$(node -p "require('./android/build/dist/probon-android.json').certificateSha256 || ''")
-          BODY=$(printf 'APK Android de Probon generada por GitHub Actions.\n\nversion=%s\nversionCode=%s\ncertificate=%s\ncertificateSha256=%s\n' "$VERSION" "$VERSION_CODE" "$CERT" "$SHA")
+          BODY=$(printf 'APK Android de Void2D generada por GitHub Actions.\n\nversion=%s\nversionCode=%s\ncertificate=%s\ncertificateSha256=%s\n' "$VERSION" "$VERSION_CODE" "$CERT" "$SHA")
           if gh release view android-latest >/dev/null 2>&1; then
-            gh release edit android-latest --notes "$BODY"
+            gh release edit android-latest --title "Void2D · APK Android" --notes "$BODY"
           else
-            gh release create android-latest --title "Probon · APK Android" --notes "$BODY" --prerelease
+            gh release create android-latest --title "Void2D · APK Android" --notes "$BODY" --prerelease
           fi
           gh release upload android-latest android/build/dist/probon-android.apk android/build/dist/probon-android.json --clobber
           # Copia la APK y su informe a downloads/ para que la app las sirva desde su propio origen.

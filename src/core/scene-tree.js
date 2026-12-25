@@ -12,6 +12,9 @@ export const SCENE_BACKGROUND_DEFAULT = '#0b2033';
 export const SCENE_CAMERA_ZOOM_MIN = 0.5;
 export const SCENE_CAMERA_ZOOM_MAX = 4;
 export const SCENE_OBJECT_LIMIT = 256;
+export const SCENE_BACKGROUND_LAYERS_LIMIT = 16;
+export const SCENE_LAYER_SPEED_MIN = -8;
+export const SCENE_LAYER_SPEED_MAX = 8;
 export const PREFAB_LIMIT = 64;
 export const PREFAB_OVERRIDE_PROPS = ['name', 'frame', 'visible', 'x', 'y', 'rotation', 'parentId', 'order'];
 
@@ -59,9 +62,11 @@ export function defaultSceneDefinition(id = 'scene_1', name = 'Escena 1') {
     id: cleanId(id, 'scene', 1),
     name: cleanSceneName(name, 'Escena 1'),
     background: SCENE_BACKGROUND_DEFAULT,
+    backgroundLayers: [],
     camera: { x: 0, y: 0, zoom: 1.5 },
     objects: [],
     controlledId: '',
+    controlled2Id: '',
   };
 }
 
@@ -75,10 +80,51 @@ export function defaultSceneState() {
     activeSceneId: scene.id,
     name: scene.name,
     background: scene.background,
+    backgroundLayers: [],
     camera: { ...scene.camera },
     sprites: [],
     controlledId: '',
+    controlled2Id: '',
   };
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+// Capas de fondo opcionales de una escena: cada una referencia una imagen del
+// atlas, se desplaza respecto a la cámara con speedX/speedY (0 = fija en
+// pantalla, 1 = pegada al mundo), puede repetirse en mosaico y tiene opacidad.
+function normalizeBackgroundLayers(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  const usedIds = new Set();
+  for (let i = 0; i < raw.length && out.length < SCENE_BACKGROUND_LAYERS_LIMIT; i++) {
+    const src = raw[i];
+    if (!src || typeof src !== 'object') continue;
+    const image = cleanText(src.image ?? src.frame, 120);
+    if (!image) continue;
+    let id = cleanId(src.id, 'layer', out.length + 1);
+    if (usedIds.has(id)) {
+      let n = 2;
+      while (usedIds.has(`${id}_${n}`)) n++;
+      id = `${id}_${n}`;
+    }
+    usedIds.add(id);
+    const layer = {
+      id,
+      image,
+      speedX: clamp(round3(finite(src.speedX, 0.5), 0.5), SCENE_LAYER_SPEED_MIN, SCENE_LAYER_SPEED_MAX),
+      speedY: clamp(round3(finite(src.speedY, 0.5), 0.5), SCENE_LAYER_SPEED_MIN, SCENE_LAYER_SPEED_MAX),
+      repeat: !(src.repeat === false || src.repeat === 0 || src.repeat === 'false'),
+      opacity: clamp(round3(finite(src.opacity, 1), 1), 0, 1),
+    };
+    if (typeof src.imageResourceId === 'string' && src.imageResourceId.trim()) {
+      layer.imageResourceId = cleanText(src.imageResourceId, 120);
+    }
+    out.push(layer);
+  }
+  return out;
 }
 
 function normalizePrefabOverrides(raw) {
@@ -247,10 +293,14 @@ export function normalizeSceneDefinition(raw, fallbackId = 'scene_1', prefabCont
   let controlledId = '';
   if (controlledRaw && byId.has(controlledRaw)) controlledId = controlledRaw;
   else controlledId = ordered.find((o) => o.visible)?.id || ordered[0]?.id || '';
+  const controlled2Raw = cleanText(raw.controlled2Id, 60);
+  let controlled2Id = '';
+  if (controlled2Raw && controlled2Raw !== controlledId && byId.has(controlled2Raw)) controlled2Id = controlled2Raw;
   return {
     id,
     name: cleanSceneName(raw.name, base.name),
     background: cleanColor(raw.background),
+    backgroundLayers: normalizeBackgroundLayers(raw.backgroundLayers),
     camera: {
       x: round3(cam.x, 0),
       y: round3(cam.y, 0),
@@ -258,6 +308,7 @@ export function normalizeSceneDefinition(raw, fallbackId = 'scene_1', prefabCont
     },
     objects: ordered,
     controlledId,
+    controlled2Id,
   };
 }
 
@@ -364,6 +415,7 @@ export function rebuildSceneMirror(state) {
   if (!scenes.some((s) => s.id === state.initialSceneId)) state.initialSceneId = active.id;
   state.name = active.name;
   state.background = active.background;
+  state.backgroundLayers = Array.isArray(active.backgroundLayers) ? active.backgroundLayers : [];
   state.camera = { ...active.camera };
   state.sprites = resolveSceneRenderObjects(active);
   let controlled = active.controlledId;
@@ -373,6 +425,12 @@ export function rebuildSceneMirror(state) {
     active.controlledId = controlled;
   }
   state.controlledId = controlled;
+  let controlled2 = active.controlled2Id || '';
+  if (controlled2 && (controlled2 === controlled || !active.objects.some((o) => o.id === controlled2))) {
+    controlled2 = '';
+    active.controlled2Id = '';
+  }
+  state.controlled2Id = controlled2;
   return state;
 }
 
@@ -427,6 +485,7 @@ export function normalizeSceneLibrary(raw) {
           if (other.parentId === oldId) other.parentId = newId;
         }
         if (scene.controlledId === oldId) scene.controlledId = newId;
+        if (scene.controlled2Id === oldId) scene.controlled2Id = newId;
         obj.id = newId;
         usedObjects.add(newId);
       }
@@ -436,9 +495,11 @@ export function normalizeSceneLibrary(raw) {
       id: 'scene_1',
       name: raw.name,
       background: raw.background,
+      backgroundLayers: raw.backgroundLayers,
       camera: raw.camera,
       objects: raw.sprites,
       controlledId: raw.controlledId,
+      controlled2Id: raw.controlled2Id,
     }, 'scene_1', prefabContext)];
   }
   if (!scenes.length) scenes = [defaultSceneDefinition('scene_1', 'Escena 1')];
@@ -454,9 +515,11 @@ export function normalizeSceneLibrary(raw) {
     activeSceneId,
     name: '',
     background: SCENE_BACKGROUND_DEFAULT,
+    backgroundLayers: [],
     camera: { x: 0, y: 0, zoom: 1.5 },
     sprites: [],
     controlledId: '',
+    controlled2Id: '',
   });
 }
 

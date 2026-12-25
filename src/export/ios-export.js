@@ -385,7 +385,7 @@ function buildIosSchemeHandlerSwift() {
 import WebKit
 
 // Sirve los archivos del juego empaquetados en www/ mediante el esquema local
-// probon-game://game/, sin red ni servidor de Probon.
+// probon-game://game/, sin red ni servidor de Void2D.
 final class GameSchemeHandler: NSObject, WKURLSchemeHandler {
   static let scheme = "probon-game"
   private let rootName = "www"
@@ -873,9 +873,9 @@ function buildIosReadme(config, meta) {
   const safeArea = SAFE_AREA_BY_ID.get(config.safeAreas) || SAFE_AREA_BY_ID.get('respect');
   const signingStyle = SIGNING_STYLE_BY_ID.get(config.signingStyle) || SIGNING_STYLE_BY_ID.get('automatic');
   const lines = [
-    `${config.appName} · juego iOS de Probon`,
+    `${config.appName} · juego iOS de Void2D`,
     '',
-    'Proyecto Xcode autónomo del juego para iPhone e iPad, no la app del editor de Probon.',
+    'Proyecto Xcode autónomo del juego para iPhone e iPad, no la app del editor de Void2D.',
     `Bundle ID: ${config.bundleId}`,
     `Versión: ${config.versionName} (compilación ${config.buildNumber}) · orientación: ${orientation.label} · zonas seguras: ${safeArea.label}.`,
     `Modo del juego: ${meta.mode === 'colony' ? 'colonia' : '2D con escenas'}.`,

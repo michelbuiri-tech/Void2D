@@ -155,7 +155,7 @@ function buildDesktopPackageJson(config) {
     name: config.dataFolder,
     version: config.versionName,
     private: true,
-    description: `${config.appName} · juego de escritorio de Probon`,
+    description: `${config.appName} · juego de escritorio de Void2D`,
     main: 'main.js',
     author: config.appName,
     license: 'UNLICENSED',
@@ -780,9 +780,9 @@ function buildDesktopEntitlementsPlist() {
 
 function buildDesktopReadme(config, meta) {
   const lines = [
-    `${config.appName} · juego de escritorio de Probon (Windows, macOS y Linux)`,
+    `${config.appName} · juego de escritorio de Void2D (Windows, macOS y Linux)`,
     '',
-    'Aplicación Electron autónoma con ventana propia y recursos locales; no necesita tener Probon instalado ni un servidor.',
+    'Aplicación Electron autónoma con ventana propia y recursos locales; no necesita tener Void2D instalado ni un servidor.',
     `Identificador: ${config.appId} · versión: ${config.versionName} · ventana: ${config.windowWidth}×${config.windowHeight}.`,
     `Carpeta de datos del juego: ProbonGames/${config.dataFolder} dentro de los datos de usuario de cada sistema.`,
     '',
@@ -833,7 +833,7 @@ function buildDesktopReadme(config, meta) {
     '  build.mjs muestra el motivo, escribe desktop/dist/<plataforma>/<modo>/build-report.json y termina con error.',
     '  Los errores de electron-builder se muestran tal cual y se acompañan de un resumen en español.',
     '',
-    'Validación en cada sistema (sin instalar Probon):',
+    'Validación en cada sistema (sin instalar Void2D):',
     '  npm run verify comprueba recursos locales, persist activado, ventana propia, teclado, mando',
     '  (getGamepads/gamepadconnected) y carpeta de usuario en los tres perfiles.',
     '  Prueba manual en Windows, macOS y Linux: descomprime el paquete test o ejecuta npm start, confirma que',
@@ -844,7 +844,7 @@ function buildDesktopReadme(config, meta) {
     '    Linux:   ~/.config/ProbonGames/' + config.dataFolder,
     '  Ahí guarda Electron el localStorage del WebView con la partida (modo persist de game.json).',
     '',
-    'El juego es el proyecto exportado (modo ' + (meta.mode === 'colony' ? 'colonia' : '2D con escenas') + '); no incluye Studio, claves de IA ni el editor de Probon.',
+    'El juego es el proyecto exportado (modo ' + (meta.mode === 'colony' ? 'colonia' : '2D con escenas') + '); no incluye Studio, claves de IA ni el editor de Void2D.',
   ];
   return `${lines.join('\n')}\n`;
 }

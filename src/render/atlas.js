@@ -940,6 +940,24 @@ export function createAtlas() {
     c.fillRect(16, 0, 1, 32);
     c.fillRect(0, 16, 32, 1);
   });
+  // Etiquetas de los dos jugadores locales en cooperativo (J1 y J2).
+  const addPlayerTag = (name, text, accent) => add(name, 28, 14, 14, 7, (c) => {
+    c.clearRect(0, 0, 28, 14);
+    c.fillStyle = 'rgba(4, 17, 13, 0.86)';
+    c.fillRect(1, 1, 26, 12);
+    c.strokeStyle = accent;
+    c.lineWidth = 1;
+    c.strokeRect(1.5, 1.5, 25, 11);
+    if (typeof c.fillText === 'function') {
+      c.fillStyle = '#ffffff';
+      c.font = 'bold 9px ui-monospace, monospace';
+      c.textAlign = 'center';
+      c.textBaseline = 'middle';
+      c.fillText(text, 14, 7.5);
+    }
+  });
+  addPlayerTag('blank_tag_j1', 'J1', '#f2b758');
+  addPlayerTag('blank_tag_j2', 'J2', '#7bd3a0');
 
   // Fallback visible si falta un frame.
   add('missing', 16, 16, 0, 0, (c) => {
