@@ -6276,6 +6276,403 @@ export function runTests(engine = null, game = null) {
     return true;
   });
 
+  test('consola ampliada: proyectos, datos, mapa, física, rig, animación, UI, partículas, script, importar e inspector', () => {
+    for (const name of ['version', 'extension', 'stats', 'data', 'item', 'recipe', 'quest', 'enemy', 'building', 'theme', 'colonist', 'collider', 'joint', 'rig', 'anim', 'ui', 'particle', 'code', 'mod', 'diagnose', 'import']) {
+      if (!CONSOLE_COMMANDS.some((c) => c.name === name)) return `falta el comando ${name} en el catálogo`;
+    }
+    for (const name of ['scene', 'object', 'map', 'inspect', 'project', 'rig', 'ui', 'data', 'collider']) {
+      const lines = helpLines(name);
+      if (!lines.some((l) => l.includes('ej.:'))) return `la ayuda de ${name} no muestra ejemplos`;
+    }
+    if (!searchConsoleCommands('duplicar').some((c) => c.name === 'project')) return 'la búsqueda no encuentra project por «duplicar»';
+    const compCtx = { items: ['wood'], themes: ['void', 'bosque'] };
+    if (completeConsoleInput('ver', compCtx) !== 'version') return 'Tab no completó version';
+    if (completeConsoleInput('coll', compCtx) !== 'collider') return 'Tab no completó collider';
+    if (completeConsoleInput('collider add ci', compCtx) !== 'collider add circle') return 'Tab no completó la forma del collider';
+    if (completeConsoleInput('joint add rev', compCtx) !== 'joint add revolute') return 'Tab no completó el tipo de joint';
+    if (completeConsoleInput('part', compCtx) !== 'particle') return 'Tab no completó particle';
+    if (completeConsoleInput('anim machine s', compCtx) !== 'anim machine set') return 'Tab no completó anim machine set';
+    if (completeConsoleInput('ui a', compCtx) !== 'ui add') return 'Tab no completó ui add';
+
+    const logs = [];
+    const storage = memoryStorage();
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const baseProject = { name: 'Alfa', mode: 'blank', data: { items: { wood: { name: 'Madera', frame: 'item_wood' } }, recipes: {}, buildings: {}, enemies: {} } };
+    const alfa = lib.create(baseProject, { name: 'Alfa', mode: 'blank', active: true });
+    if (!alfa) return 'la biblioteca de prueba no creó el proyecto';
+
+    const game = new BlankGame({ saveKey: 'probon.test.console.extra' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    game.atlas = { frames: { hero: { id: 11 }, foe: { id: 12 } } };
+    game.world = new World(1337);
+    game.world.ensureChunk(0, 0);
+    const world = game.world;
+    const hero = game.addSceneSprite('hero', { x: 1, y: 2, name: 'Héroe' });
+    if (!hero) return 'no se pudo crear el objeto de escena de prueba';
+    const bursts = [];
+    game.engine = { camera: { x: 0, y: 0 }, particles: { burst: (x, y, options) => bursts.push({ x, y, options }) } };
+    game._createColonist = () => 42;
+    game.colonistIds = [];
+    game.colonistNames = new Map();
+
+    const ecs = new ECS(8);
+    ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0] });
+    ecs.defineComponent('health', { hp: ['i32', 10], maxHp: ['i32', 10] });
+    const entityId = ecs.create({ transform: { x: 1024, y: 2048 }, health: { hp: 8, maxHp: 10 } });
+    game.ecs = ecs;
+
+    const studioCalls = [];
+    const studio = {
+      projectName: 'Alfa',
+      projectVersions: [],
+      extensionState: defaultProjectExtensions(),
+      resourceLibrary: new ResourceLibrary(),
+      library: { storage },
+      exports: 0,
+      createVersion(name) {
+        const entry = { id: `ver_${this.projectVersions.length + 1}`, name: name || 'Versión', createdAt: Date.now(), summary: {} };
+        this.projectVersions.unshift(entry);
+        studioCalls.push('version:create');
+        return entry;
+      },
+      restoreVersion(id) { studioCalls.push(`version:restore:${id}`); return true; },
+      deleteVersion(id) { this.projectVersions = this.projectVersions.filter((v) => v.id !== id); studioCalls.push(`version:delete:${id}`); return true; },
+      previewVersion(id) { studioCalls.push(`version:preview:${id}`); return true; },
+      saveAll() { studioCalls.push('saveAll'); return true; },
+      exportProject() { studioCalls.push('export:project'); },
+      installExtensionExample() {
+        installLocalExtension(COUNTER_EXTENSION_MANIFEST, storage);
+        this.extensionState = enableProjectExtension(this.extensionState, COUNTER_EXTENSION_MANIFEST);
+        studioCalls.push('extension:install');
+        return COUNTER_EXTENSION_MANIFEST;
+      },
+      setExtensionActive(id, on) { studioCalls.push(`extension:${id}:${on}`); return true; },
+      exportLocalExtension(id) { studioCalls.push(`extension:export:${id}`); return { manifest: COUNTER_EXTENSION_MANIFEST, checksum: 'abcd1234' }; },
+      removeLocalExtension(id) { studioCalls.push(`extension:remove:${id}`); return true; },
+      installExtensionManifestText() { return null; },
+      confirmExtensionImport() { return null; },
+      addResource(raw) { const item = this.resourceLibrary.addItem(raw); studioCalls.push(`resource:add:${raw.type}`); return item; },
+      deleteResource(id) { const ok = this.resourceLibrary.removeItem(id); studioCalls.push(`resource:delete:${id}`); return ok; },
+      _refreshResourcesPanel() {},
+      refreshBlankScene() {},
+      _recordHistory() {},
+      engineCode: {
+        code: '',
+        getCode() { return this.code; },
+        setCode(v) { this.code = String(v); return { ok: true, lines: this.code.split('\n').length }; },
+        run(src) {
+          if (src) this.code = String(src);
+          if (this.code.includes('boom')) return { ok: false, error: { file: 'codigo-del-motor.pbs', line: 1, message: 'boom' } };
+          return { ok: true, value: '7', ms: 1, hooks: [] };
+        },
+        stop() { return true; },
+      },
+    };
+
+    const modState = { id: 'custom', name: 'Mod personalizado', layer: 1, enabled: true, source: 'on("tick", fn() {});', error: null };
+    const modsStub = {
+      list: () => [{ ...modState }],
+      get: (id) => (id === modState.id ? { ...modState } : null),
+      addCustom(source) { modState.source = String(source); return true; },
+      reload(id, source) {
+        if (id !== modState.id) return false;
+        if (source !== undefined && source !== null) modState.source = String(source);
+        if (modState.source.includes('ERROR')) { modState.error = 'fallo de sintaxis'; return false; }
+        modState.error = null;
+        return true;
+      },
+      setEnabled(id, enabled) { if (id !== modState.id) return false; modState.enabled = !!enabled; return true; },
+      removeMod(id) { return id === modState.id; },
+      emit() { return 1; },
+      getErrors: () => [],
+    };
+
+    const mp = new MapPhysics({ game, overlay: false, onToast() {}, onChange() {}, onUI() {} });
+    const rig = new RigLab({});
+    rig.bakeSheet = () => ({ grid: { prefix: 'brazo' }, frameCount: 4, columns: 4, rows: 1, fps: 12 });
+    rig._refreshAll = () => {};
+    rig.render = () => {};
+    const ui = new UISystem();
+    ui.applyTheme = function applyThemeStub(name) {
+      if (!this.getThemes().includes(name)) return false;
+      this.theme = name;
+      return true;
+    };
+    game._syncEntities = () => {};
+
+    const ed = Object.assign(Object.create(Editor.prototype), {
+      engine: {
+        ecs, camera: { x: 0, y: 0, z: 0 },
+        atlas: {
+          frames: { hero: { id: 11 }, foe: { id: 12 } },
+          frameId: (n) => (n === 'foe' ? 12 : 11),
+          registerExternalFrames: (img, frames) => ({ added: frames.length, updated: 0 }),
+        },
+        renderer: { refreshAtlas() {} },
+        stream: { primeSync() { return []; } },
+      },
+      game, world, mapPhysics: mp, rigLab: rig, mods: modsStub,
+      ui, audio: null, diagnostics: { selfCheck: () => [{ message: 'aviso de prueba' }] },
+      getStudio: () => studio, getLibrary: () => lib,
+      getStats: () => ({ session: { daysSurvived: 2 }, record: { daysSurvived: 5 } }),
+      onResetStats: () => ({ session: {}, record: {} }),
+      consoleLog: [], consoleHistory: [], consoleResults: [], lastConsoleResult: null,
+      uiLayoutText: UI_LAYOUT_DEFAULT, hudTargets: new Set(), atlasImports: [], readyGridSheets: new WeakSet(),
+      onToast() {}, onDataEdit() {}, onMapEdit() {}, onMapRulesEdit() {}, onUiEdit() {}, onAtlasEdit() {},
+      _refreshMapPhysicsUi() {}, _refreshImportAtlasUi() {}, _consoleStorage: () => null,
+      _consoleLoadImage: () => ({ width: 32, height: 32 }),
+      _applyRigSheet: (sheet) => ({ grid: sheet.grid }),
+    });
+    ed.applyUiHud = () => ed.hudTargets.size;
+    ed._syncSpriteAnimations = () => {};
+    ed._syncEntities = () => {};
+    const run = (line) => Editor.prototype.executeCommand.call(ed, line);
+    const lastLog = () => logs[logs.length - 1] || '';
+    const origLog = ed._log.bind(ed);
+    ed._log = (text, type) => { logs.push({ text: String(text), type }); origLog(text, type); };
+
+    // Proyectos: info con tamaño, duplicar, renombrar y exportar.
+    let res = run('project info Alfa');
+    if (!res.ok || !res.data?.info || res.data.info.name !== 'Alfa' || !(res.data.info.bytes > 0)) return 'project info no devolvió tamaño y datos del proyecto';
+    res = run('project duplicate Alfa Copia');
+    if (!res.ok || !res.changed?.project || !lib.list().some((p) => p.name === 'Copia')) return 'project duplicate no duplicó el proyecto';
+    res = run('project rename Copia Beta');
+    if (!res.ok || !lib.list().some((p) => p.name === 'Beta')) return 'project rename no renombró el proyecto';
+    res = run('project export');
+    if (!res.ok || !studioCalls.includes('export:project')) return 'project export no exportó el proyecto';
+
+    // Versiones, extensiones y estadísticas.
+    res = run('version create V1');
+    if (!res.ok || !res.changed?.version?.id || studio.projectVersions.length !== 1) return 'version create no creó la versión';
+    res = run('version list');
+    if (!res.ok || !(res.data?.list || []).some((v) => v.name === 'V1')) return 'version list no listó la versión';
+    res = run('version restore V1');
+    if (!res.ok || !studioCalls.includes(`version:restore:${studio.projectVersions[0].id}`)) return 'version restore no restauró la versión';
+    res = run('version delete V1');
+    if (!res.ok || studio.projectVersions.length !== 0) return 'version delete no borró la versión';
+    res = run('extension install ejemplo');
+    if (!res.ok || res.changed?.extension !== 'contador') return 'extension install ejemplo no instaló la extensión';
+    res = run('extension list');
+    if (!res.ok || !(res.data?.list || []).some((m) => m.id === 'contador')) return 'extension list no listó la extensión instalada';
+    res = run('extension activate contador off');
+    if (!res.ok || !studioCalls.includes('extension:contador:false')) return 'extension activate no cambió el estado';
+    res = run('extension export contador');
+    if (!res.ok || !studioCalls.includes('extension:export:contador')) return 'extension export no exportó';
+    res = run('extension remove contador');
+    if (!res.ok || !studioCalls.includes('extension:remove:contador')) return 'extension remove no quitó la extensión';
+    res = run('stats');
+    if (!res.ok || res.data?.record?.daysSurvived !== 5) return 'stats no mostró el récord';
+    res = run('stats reset');
+    if (!res.ok || res.changed?.stats !== 'reset') return 'stats reset no puso a cero las estadísticas';
+
+    // Datos: ítems, recetas, misiones, enemigos, edificios, temas y colonos.
+    res = run('item add cristal Cristal stack=50 hotbar=true');
+    if (!res.ok || game.data.items.cristal?.name !== 'Cristal' || game.data.items.cristal.stack !== 50 || game.data.items.cristal.hotbar !== true) return 'item add no creó el ítem';
+    res = run('item set cristal stack=10');
+    if (!res.ok || game.data.items.cristal.stack !== 10) return 'item set no cambió el ítem';
+    res = run('item list');
+    if (!res.ok || !(res.data?.list || []).includes('cristal')) return 'item list no listó el ítem';
+    res = run('item delete cristal');
+    if (!res.ok || game.data.items.cristal) return 'item delete no borró el ítem';
+    res = run('recipe add tablon2 plank wood:2 station=hand');
+    if (!res.ok || game.data.recipes.tablon2?.output !== 'plank' || game.data.recipes.tablon2.inputs.wood !== 2) return 'recipe add no creó la receta';
+    res = run('quest add mision1 Mi misión objectiveItem=wood objectiveCount=2 rewardItem=plank rewardCount=1');
+    if (!res.ok || !(game.data.quests || []).some((q) => q.id === 'mision1' && q.objectives[0]?.count === 2)) return 'quest add no creó la misión';
+    res = run('quest list');
+    if (!res.ok || !(res.data?.list || []).some((q) => q.id === 'mision1')) return 'quest list no listó la misión';
+    res = run('quest delete mision1');
+    if (!res.ok || (game.data.quests || []).some((q) => q.id === 'mision1')) return 'quest delete no borró la misión';
+    res = run('enemy add lobo Lobo hp=45 speed=1.8');
+    if (!res.ok || game.data.enemies.lobo?.hp !== 45 || game.data.enemies.lobo.speed !== 1.8) return 'enemy add no creó el enemigo';
+    res = run('building add cofre Cofre frame=storage');
+    if (!res.ok || game.data.buildings.cofre?.frame !== 'storage' || !game.data.buildings.cofre.collider) return 'building add no creó el edificio';
+    res = run('theme set bosque');
+    if (!res.ok || ed.ui.theme !== 'bosque') return 'theme set no aplicó el tema';
+    res = run('theme list');
+    if (!res.ok || !(res.data?.list || []).includes('bosque')) return 'theme list no listó los temas';
+    res = run('data get items wood');
+    if (!res.ok || res.data?.entry?.name !== 'Madera') return 'data get no devolvió el ítem';
+    res = run('data set items gema name=Gema stack=5');
+    if (!res.ok || game.data.items.gema?.name !== 'Gema') return 'data set no creó el ítem genérico';
+    res = run('data save');
+    if (!res.ok || !studioCalls.includes('saveAll')) return 'data save no guardó el proyecto';
+    res = run('colonist spawn 3 4');
+    if (!res.ok || res.changed?.colonist !== 42) return 'colonist spawn no creó el colono';
+    res = run('colonist rename 42 Mika');
+    if (!res.ok || game.colonistNames.get(42) !== 'Mika') return 'colonist rename no renombró al colono';
+
+    // Mapa: casilla, autotile, Wang y edificio.
+    res = run('map tile 2 3 agua');
+    if (!res.ok || world.getTile(2, 3) !== Tile.Water || res.changed?.map !== 'tile') return 'map tile no respondió con datos';
+    res = run('map info 2 3');
+    if (!res.ok || res.data?.tile?.tile !== Tile.Water || typeof res.data.tile.solid !== 'boolean') return 'map info no describió la casilla';
+    res = run('map autotile path tile=7 enabled=true connects=7,8');
+    if (!res.ok || world.autotileRules.path.tile !== 7 || !(world.autotileRules.path.connects || []).includes(8)) return 'map autotile no actualizó la regla';
+    res = run('map wang 3 2');
+    if (!res.ok || world.wangRules.baseTile !== 3 || world.wangRules.edgeTile !== 2 || !world.wangRules.enabled) return 'map wang no configuró la regla';
+    res = run('map wang off');
+    if (!res.ok || world.wangRules.enabled) return 'map wang off no desactivó la regla';
+    res = run('map building campfire 5 5');
+    if (res.ok || !res.message.includes('edificios')) return 'map building debió avisar en un proyecto 2D vacío';
+
+    // Colliders y joints de la física del mapa.
+    res = run('collider add circle 4 5 radius=0.8 use=sensor event=puerta');
+    if (!res.ok || mp.colliders.length !== 1 || res.changed?.collider !== 'col1') return 'collider add no creó el collider';
+    let col = mp.colliders[0];
+    if (col.use !== 'sensor' || col.event !== 'puerta' || col.radius !== 0.8 || col.target.tx !== 4 || col.target.ty !== 5) return 'collider add no guardó sus propiedades';
+    res = run('collider set col1 radius 1.2');
+    if (!res.ok || mp.colliders[0].radius !== 1.2) return 'collider set no cambió el radio';
+    res = run('collider set col1 ox 0.5');
+    if (!res.ok || mp.colliders[0].ox !== 0.5) return 'collider set no cambió el desplazamiento';
+    res = run('collider move col1 6 7');
+    if (!res.ok || mp.colliders[0].target.tx !== 6 || mp.colliders[0].target.ty !== 7) return 'collider move no movió el collider';
+    res = run('collider list');
+    if (!res.ok || !(res.data?.list || []).some((c) => c.id === 'col1')) return 'collider list no listó el collider';
+    res = run('collider delete col1');
+    if (!res.ok || mp.colliders.length !== 0) return 'collider delete no borró el collider';
+    res = run('joint add revolute 4 5 6 5 maxAngle=90 motorSpeed=1.4');
+    if (!res.ok || mp.joints.length !== 1 || res.changed?.joint !== 'jnt1') return 'joint add no creó el joint';
+    let jnt = mp.joints[0];
+    if (Math.abs(jnt.maxAngle - Math.PI / 2) > 0.01 || Math.abs(jnt.motorSpeed - 1.4) > 0.01) return 'joint add no aplicó sus propiedades';
+    res = run('joint set jnt1 enabled false');
+    if (!res.ok || mp.joints[0].enabled !== false) return 'joint set no desactivó el joint';
+    res = run('joint move jnt1 1 1 2 2');
+    if (!res.ok || mp.joints[0].a.tx !== 1 || mp.joints[0].b.ty !== 2) return 'joint move no movió el joint';
+    res = run('joint delete jnt1');
+    if (!res.ok || mp.joints.length !== 0) return 'joint delete no borró el joint';
+
+    // Rig y animación.
+    res = run('rig list');
+    if (!res.ok || !(res.data?.bones || []).some((b) => b.id === 'torso')) return 'rig list no listó los huesos';
+    res = run('rig bone add Brazo parent=torso x=10 y=0 rot=90 length=20');
+    if (!res.ok || !res.changed?.id) return 'rig bone add no creó el hueso';
+    const boneId = res.changed.id;
+    if (!rig.getSkeleton().bones.some((b) => b.id === boneId && b.name === 'Brazo')) return 'rig bone add no guardó el hueso';
+    res = run(`rig bone set ${boneId} x=12 rot=45`);
+    if (!res.ok || rig.getSkeleton().getBone(boneId).x !== 12 || Math.abs(rig.getSkeleton().getBone(boneId).rotation - Math.PI / 4) > 0.01) return 'rig bone set no cambió el hueso';
+    res = run(`rig bone delete ${boneId}`);
+    if (!res.ok || rig.getSkeleton().bones.some((b) => b.id === boneId)) return 'rig bone delete no borró el hueso';
+    res = run('rig joint add twoBone arm_upper,arm_fore,hand targetX=5 targetY=5');
+    if (!res.ok || !res.changed?.id) return 'rig joint add no creó la restricción IK';
+    const ikId = res.changed.id;
+    if (rig.getSkeleton().constraints.find((c) => c.id === ikId)?.targetX !== 5) return 'rig joint add no guardó el destino';
+    res = run(`rig joint delete ${ikId}`);
+    if (!res.ok || rig.getSkeleton().constraints.some((c) => c.id === ikId)) return 'rig joint delete no borró la restricción';
+    res = run('rig bake direcciones=4 prefijo=brazo');
+    if (!res.ok || res.changed?.bake?.prefix !== 'brazo') return 'rig bake no horneó la hoja';
+    res = run('anim machine set caminar {"states":[{"name":"idle","frames":["hero"]}],"transitions":[]}');
+    if (!res.ok || !game.getAnimationMachines().caminar) return 'anim machine set no guardó la máquina';
+    res = run('anim machine get caminar');
+    if (!res.ok || !res.data?.def?.states) return 'anim machine get no devolvió la máquina';
+    res = run('anim param move true');
+    if (!res.ok || game.animParameters.move !== true) return 'anim param no cambió el parámetro';
+    res = run('anim trigger jump');
+    if (!res.ok) return 'anim trigger falló';
+    res = run('anim machine delete caminar');
+    if (!res.ok || game.getAnimationMachines().caminar) return 'anim machine delete no borró la máquina';
+
+    // UI: estado, añadir nodo, editar, borrar, HUD y tema.
+    res = run('ui state');
+    if (!res.ok || res.data?.theme !== 'bosque' || !(res.data?.nodes > 0)) return 'ui state no devolvió el estado';
+    const beforeNodeCount = res.data.nodes;
+    res = run('ui add button Probar acción=hello');
+    if (!res.ok || !res.changed?.path) return 'ui add no añadió el botón';
+    const buttonPath = res.changed.path;
+    let layout = JSON.parse(ed.uiLayoutText);
+    let button = ed.ui.nodeAtPath(layout, buttonPath);
+    if (!button || button.type !== 'button' || button.text !== 'Probar' || button.action !== 'hello') return 'ui add no creó el botón correcto';
+    res = run('ui node 0.0 text=Hola visible=false');
+    if (!res.ok) return 'ui node no editó el nodo';
+    layout = JSON.parse(ed.uiLayoutText);
+    if (ed.ui.nodeAtPath(layout, '0.0')?.text !== 'Hola' || ed.ui.nodeAtPath(layout, '0.0')?.visible !== false) return 'ui node no guardó los cambios';
+    res = run(`ui delete ${buttonPath}`);
+    if (!res.ok) return 'ui delete no borró el nodo';
+    res = run('ui hud diario on');
+    if (!res.ok || !ed.hudTargets.has('questPanel')) return 'ui hud no activó el panel del diario';
+    res = run('ui hud crafteo on');
+    if (!res.ok || !ed.hudTargets.has('craftPanel')) return 'ui hud no activó el panel de crafteo';
+    res = run('ui theme bosque');
+    if (!res.ok || ed.ui.theme !== 'bosque') return 'ui theme no aplicó el tema';
+
+    // Partículas: lista, crear, editar, duplicar, lanzar y borrar.
+    res = run('particle add Fuego count=40 frame=fx_fire color=#ff5500');
+    if (!res.ok || !res.changed?.particle) return 'particle add no creó el preajuste';
+    const presetId = res.changed.particle;
+    const fire = game.getParticlePresets().find((p) => p.id === presetId);
+    if (!fire || fire.name !== 'Fuego' || fire.count !== 40 || fire.frame !== 'fx_fire' || fire.color !== '#ff5500') return 'particle add no guardó el preajuste';
+    res = run(`particle set ${presetId} count=60`);
+    if (!res.ok || game.getParticlePresets().find((p) => p.id === presetId)?.count !== 60) return 'particle set no cambió el preajuste';
+    res = run(`particle duplicate ${presetId} Copia`);
+    if (!res.ok || !res.changed?.particle) return 'particle duplicate no duplicó';
+    const copyId = res.changed.particle;
+    res = run(`particle emit ${presetId} 3 4`);
+    if (!res.ok || bursts[0]?.x !== 3 || bursts[0]?.y !== 4) return 'particle emit no lanzó las partículas';
+    res = run(`particle delete ${copyId}`);
+    if (!res.ok || game.getParticlePresets().some((p) => p.id === copyId)) return 'particle delete no borró el preajuste';
+    res = run('particle list');
+    if (!res.ok || !(res.data?.list || []).some((p) => p.id === presetId)) return 'particle list no listó los preajustes';
+
+    // Código del motor, mods y diagnóstico.
+    res = run('code set game.addItem("berry", 5);');
+    if (!res.ok || studio.engineCode.code !== 'game.addItem("berry", 5);') return 'code set no conservó las comillas del código';
+    res = run('code get');
+    if (!res.ok || !res.data?.code?.includes('berry')) return 'code get no leyó el código';
+    res = run('code run');
+    if (!res.ok || res.data?.value !== '7') return 'code run no devolvió el resultado';
+    res = run('code run boom');
+    if (res.ok || !String(res.message).includes('boom')) return 'code run no informó del error';
+    res = run('code stop');
+    if (!res.ok) return 'code stop falló';
+    res = run('mod list');
+    if (!res.ok || !(res.data?.list || []).some((m) => m.id === 'custom')) return 'mod list no listó los mods';
+    res = run('mod new on("tick", fn() { game.addItem("berry", 1); });');
+    if (!res.ok || !modState.source.includes('berry')) return 'mod new no creó el mod';
+    res = run('mod set custom on("tick", fn() { game.addItem("wood", 1); });');
+    if (!res.ok || !modState.source.includes('wood')) return 'mod set no actualizó el mod';
+    res = run('mod test custom');
+    if (!res.ok) return 'mod test no probó el mod';
+    res = run('mod disable custom');
+    if (!res.ok || modState.enabled !== false) return 'mod disable no desactivó el mod';
+    res = run('mod errors');
+    if (!res.ok || !Array.isArray(res.data?.errors)) return 'mod errors no devolvió la lista';
+    res = run('mod delete custom');
+    if (!res.ok) return 'mod delete no borró el mod';
+    res = run('diagnose');
+    if (!res.ok || (res.data?.issues || []).length !== 1) return 'diagnose no devolvió las incidencias';
+
+    // Importar: tilemap, imagen, sonido, hoja por cuadrícula y borrado.
+    res = run('import tilemap tiled {"width":2,"height":1,"layers":[{"type":"tilelayer","name":"suelo","data":[3,7],"width":2,"height":1}]}');
+    if (!res.ok || !String(res.message).includes('Tiled')) return 'import tilemap no importó el mapa Tiled';
+    res = run('import image logo data:image/png;base64,AAAA');
+    if (!res.ok || !res.changed?.resource) return 'import image no añadió la imagen';
+    const resId = res.changed.resource;
+    res = run('import sound ping data:audio/wav;base64,AAAA');
+    if (!res.ok) return 'import sound no añadió el sonido';
+    res = run('import list');
+    if (!res.ok || !(res.data?.resources || []).some((r) => r.id === resId)) return 'import list no listó los recursos';
+    res = run('import sheet hero 2 2 data=data:image/png;base64,AAAA');
+    if (!res.ok || res.changed?.sheet !== 'hero' || res.changed?.frames !== 4) return 'import sheet no importó la cuadrícula';
+    if (!(ed.atlasImports || []).some((r) => r.name === 'grid:hero')) return 'import sheet no guardó la hoja en el proyecto';
+    res = run(`import delete ${resId}`);
+    if (!res.ok || studio.resourceLibrary.items.some((r) => r.id === resId)) return 'import delete no borró el recurso';
+    res = run('import delete grid:hero');
+    if (!res.ok || (ed.atlasImports || []).some((r) => r.name === 'grid:hero')) return 'import delete no quitó la hoja importada';
+
+    // Inspector: objeto de escena con propiedades y componentes ext, y entidad ECS.
+    res = run('inspect Héroe');
+    if (!res.ok || res.data?.kind !== 'object' || res.data?.name !== 'Héroe') return 'inspect no describió el objeto de escena';
+    res = run('inspect set Héroe visible false');
+    if (!res.ok || game.getScene().scenes[0].objects.find((o) => o.id === hero.id)?.visible !== false) return 'inspect set no ocultó el objeto';
+    res = run('inspect set Héroe ext.contador.valor 7');
+    if (!res.ok || game.getScene().scenes[0].objects.find((o) => o.id === hero.id)?.ext?.contador?.valor !== 7) return 'inspect set no cambió el componente ext del objeto';
+    res = run(`inspect ${entityId}`);
+    if (!res.ok || res.data?.kind !== 'entity') return 'inspect no describió la entidad ECS';
+    res = run(`inspect set ${entityId} vida 5`);
+    if (!res.ok || ecs.components.get('health').hp[entityId] !== 5) return 'inspect set no cambió la vida de la entidad';
+    if (lastLog().type !== 'ok') return 'la última orden debe terminar en ok';
+    return true;
+  });
+
   test('render: capas vacías y sprites sin entidades no dibujan quads', () => {
     const r = Object.create(Renderer.prototype);
     r.camera = { x: 0, y: 0, zoom: 1 };

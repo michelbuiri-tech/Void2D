@@ -3179,6 +3179,11 @@ async function boot() {
       status: () => fetch('/api/planner').then((res) => res.json()).catch(() => null),
     },
     profile: () => ({ recommended: detectMobileProfile(deviceInfoSafe()), applied: mobileProfileApplied }),
+    console: {
+      run: (line) => (editor ? editor.executeCommand(line) : null),
+      last: () => (editor ? editor.lastConsoleResult : null),
+      results: () => (editor && Array.isArray(editor.consoleResults) ? editor.consoleResults.slice(-30) : []),
+    },
   };
   engine.addFrameListener((e, dt) => {
     if (engine.skipRender) return;

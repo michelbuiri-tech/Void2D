@@ -47,6 +47,12 @@ import {
 } from './console-commands.js';
 
 import { EDITOR_TABS } from './tabs.js';
+import {
+  animAction, codeAction, colliderAction, colonistAction, dataAction, diagnoseAction,
+  extensionAction, importAction, inspectorAction, jointAction, mapAutotile, mapBuilding,
+  mapInfo, mapWang, modAction, particleAction, rigAction, statsAction, themeAction,
+  uiAction, versionAction,
+} from './console-actions.js';
 
 const UI_ANCHORS = [
   ['top-left', 'Arriba izquierda'],
@@ -206,6 +212,8 @@ export class Editor {
     this.consoleHistory = loadConsoleHistory(this._consoleStorage());
     this.consoleIndex = null;
     this.consoleConfirm = null;
+    this.lastConsoleResult = null;
+    this.consoleResults = [];
     this.consoleMuted = false;
     this.consoleMuteVolume = null;
     this.fpsMeasure = null;
@@ -3315,30 +3323,71 @@ export class Editor {
   executeCommand(line) {
     this._log(`> ${line}`, '');
     const trimmed = String(line || '').trim();
-    if (!trimmed) return;
+    if (!trimmed) return null;
+    const result = { ok: true, command: '', line: trimmed, message: '', data: null, changed: null, ts: Date.now() };
+    const finish = () => {
+      this.lastConsoleResult = result;
+      if (!Array.isArray(this.consoleResults)) this.consoleResults = [];
+      this.consoleResults.push(result);
+      if (this.consoleResults.length > 80) this.consoleResults.shift();
+      result.ts = Date.now();
+      return result;
+    };
     // La confirmación de borrado (project delete) solo vale para la misma línea.
     if (this.consoleConfirm && this.consoleConfirm.line !== trimmed) this.consoleConfirm = null;
     if (trimmed.startsWith('=')) {
+      result.command = 'eval';
       if (!this.mods || typeof this.mods.runREPL !== 'function') {
-        this._log('El REPL no está disponible en este proyecto 2D vacío.', 'err');
-        return;
+        result.ok = false;
+        result.message = 'El REPL no está disponible en este proyecto 2D vacío.';
+        this._log(result.message, 'err');
+        return finish();
       }
       try {
         const v = this.mods.runREPL(trimmed.slice(1));
-        this._log(`= ${fmt(v)}`, 'ok');
-      } catch (err) { this._log(err.message, 'err'); }
-      return;
+        result.message = `= ${fmt(v)}`;
+        result.data = { value: v };
+        this._log(result.message, 'ok');
+      } catch (err) {
+        result.ok = false;
+        result.message = err.message;
+        this._log(err.message, 'err');
+      }
+      return finish();
     }
     const parts = trimmed.split(/\s+/);
     const words = splitConsoleArgs(trimmed);
     const cmd = (parts[0] || '').toLowerCase();
+    result.command = cmd;
     const arg = (i, def = '') => parts[i] ?? def;
     const rest = (start) => parts.slice(start).join(' ');
     const player = () => this.game._entityTile(this.game.playerId);
-    const ok = (t) => this._log(t, 'ok');
-    const err = (t) => this._log(t, 'err');
+    const setResult = (type, t, data) => {
+      const text = String(t ?? '');
+      result.message = text;
+      if (type === 'ok') {
+        result.ok = true;
+        if (data && typeof data === 'object') {
+          result.data = data;
+          if (data.changed !== undefined) result.changed = data.changed;
+        }
+      } else {
+        result.ok = false;
+        if (data && typeof data === 'object') result.data = data;
+      }
+    };
+    const ok = (t, data) => { setResult('ok', t, data); this._log(t, 'ok'); };
+    const err = (t, data) => { setResult('err', t, data); this._log(t, 'err'); };
     const usage = (name) => commandUsage(name) || `Uso de ${name}`;
-    switch (cmd) {
+    const actionCtx = {
+      editor: this, game: this.game, engine: this.engine, ui: this.ui, mods: this.mods,
+      get studio() { return typeof this.editor.getStudio === 'function' ? this.editor.getStudio() : null; },
+      get library() { return typeof this.editor.getLibrary === 'function' ? this.editor.getLibrary() : null; },
+      words, line: trimmed, cmd, ok, err, usage,
+      parts, rawRest: (start) => parts.slice(start).join(' '),
+    };
+    try {
+      switch (cmd) {
       case 'help': {
         const q = rest(1).trim();
         for (const l of helpLines(q)) ok(l);
@@ -3441,7 +3490,7 @@ export class Editor {
       case 'save':
         ok(this.game.save() ? 'Partida guardada.' : 'No se pudo guardar.'); break;
       case 'project':
-        this._consoleProject(words, ok, err, trimmed);
+        this._consoleProject(words, ok, err, trimmed, actionCtx);
         break;
       case 'undo':
       case 'redo':
@@ -3487,17 +3536,21 @@ export class Editor {
         break;
       }
       case 'inspect': {
-        const id = parseInt(arg(1, String(this.game.playerId)), 10);
-        if (!this.engine.ecs.alive[id]) { err(`Entidad ${id} no está viva.`); break; }
-        this.inspectedId = id;
-        ok(`Entidad ${id}: ${this.describeEntity(id)}`);
+        if (words.length <= 1) {
+          const id = parseInt(String(this.game.playerId), 10);
+          if (!this.engine.ecs.alive[id]) { err(`Entidad ${id} no está viva.`); break; }
+          this.inspectedId = id;
+          inspectorAction({ ...actionCtx, words: ['inspect', String(id)] });
+          break;
+        }
+        inspectorAction(actionCtx);
         break;
       }
       case 'ent':
         this._consoleEnt(words, ok, err);
         break;
       case 'map':
-        this._consoleMap(words, ok, err);
+        this._consoleMap(words, ok, err, actionCtx);
         break;
       case 'player':
         this._consolePlayer(words, ok, err);
@@ -3604,10 +3657,102 @@ export class Editor {
         try { ok(fmt(this.mods.runREPL(code))); } catch (e) { err(e.message); }
         break;
       }
+      case 'version':
+        versionAction(actionCtx);
+        break;
+      case 'extension':
+      case 'extensiones':
+        extensionAction(actionCtx);
+        break;
+      case 'stats':
+        statsAction(actionCtx);
+        break;
+      case 'data':
+        dataAction(actionCtx);
+        break;
+      case 'item':
+      case 'items':
+        dataAction(actionCtx, 'items');
+        break;
+      case 'recipe':
+      case 'recipes':
+      case 'receta':
+      case 'recetas':
+        dataAction(actionCtx, 'recipes');
+        break;
+      case 'quest':
+      case 'quests':
+      case 'mision':
+      case 'misiones':
+        dataAction(actionCtx, 'quests');
+        break;
+      case 'enemy':
+      case 'enemies':
+      case 'enemigo':
+      case 'enemigos':
+        dataAction(actionCtx, 'enemies');
+        break;
+      case 'building':
+      case 'buildings':
+      case 'edificio':
+      case 'edificios':
+        dataAction(actionCtx, 'buildings');
+        break;
+      case 'theme':
+      case 'tema':
+        themeAction(actionCtx);
+        break;
+      case 'colonist':
+      case 'colono':
+      case 'colonos':
+        colonistAction(actionCtx);
+        break;
+      case 'collider':
+      case 'colliders':
+        colliderAction(actionCtx);
+        break;
+      case 'joint':
+      case 'joints':
+        jointAction(actionCtx);
+        break;
+      case 'rig':
+        rigAction(actionCtx);
+        break;
+      case 'anim':
+      case 'animacion':
+        animAction(actionCtx);
+        break;
+      case 'ui':
+        uiAction(actionCtx);
+        break;
+      case 'particle':
+      case 'particula':
+      case 'particulas':
+        particleAction(actionCtx);
+        break;
+      case 'code':
+      case 'codigo':
+        codeAction(actionCtx);
+        break;
+      case 'mod':
+        modAction(actionCtx);
+        break;
+      case 'diagnose':
+      case 'diagnostico':
+        diagnoseAction(actionCtx);
+        break;
+      case 'import':
+      case 'importar':
+        importAction(actionCtx);
+        break;
       default:
         err(`Comando desconocido: ${cmd}. Escribe 'help' para buscar comandos.`);
+      }
+    } catch (e) {
+      err(`Error en «${cmd}»: ${e?.message || e}`);
     }
-    this.game._hudDirty = true;
+    if (this.game) this.game._hudDirty = true;
+    return finish();
   }
 
   // ---------- Consola: escenas, objetos, diálogos, capas y exportación (2D) ----------
@@ -3640,7 +3785,7 @@ export class Editor {
       const scene = this.game.addScene(rest);
       if (!scene) { err('No se pudo crear la escena.'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Escena «${scene.name}» creada y activa.`);
+      ok(`Escena «${scene.name}» creada y activa.`, { changed: { scene: scene.id, action: 'create' } });
       return;
     }
     if (sub === 'open') {
@@ -3649,7 +3794,7 @@ export class Editor {
       if (!target) { err(`No hay ninguna escena «${rest}». Usa scene list.`); return; }
       if (!this.game.changeScene(target.id)) { err('No se pudo abrir la escena.'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Escena «${target.name}» activa.`);
+      ok(`Escena «${target.name}» activa.`, { changed: { scene: target.id, action: 'open' } });
       return;
     }
     if (sub === 'rename') {
@@ -3659,7 +3804,7 @@ export class Editor {
       if (!target) { err(`No hay ninguna escena «${words[2]}».`); return; }
       if (!this.game.renameScene(target.id, name)) { err('No se pudo renombrar la escena.'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Escena «${target.name}» renombrada a «${name}».`);
+      ok(`Escena «${target.name}» renombrada a «${name}».`, { changed: { scene: target.id, action: 'rename', name } });
       return;
     }
     if (sub === 'delete') {
@@ -3668,7 +3813,7 @@ export class Editor {
       if (!target) { err(`No hay ninguna escena «${rest}».`); return; }
       if (!this.game.removeScene(target.id)) { err('No se pudo borrar (debe quedar al menos una escena).'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Escena «${target.name}» borrada.`);
+      ok(`Escena «${target.name}» borrada.`, { changed: { scene: target.id, action: 'delete' } });
       return;
     }
     err(`Uso: ${commandUsage('scene')}`);
@@ -3719,7 +3864,7 @@ export class Editor {
       const created = this.game.addSceneSprite(frame, options);
       if (!created) { err(`No se pudo crear el objeto con el frame «${frame}».`); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Objeto «${created.name}» [${created.id}] creado en (${created.x}, ${created.y}).`);
+      ok(`Objeto «${created.name}» [${created.id}] creado en (${created.x}, ${created.y}).`, { changed: { object: created.id, action: 'create', frame } });
       return;
     }
     if (sub === 'move') {
@@ -3730,7 +3875,7 @@ export class Editor {
       const updated = this.game.updateSceneSprite(obj.id, { x, y });
       if (!updated) { err('No se pudo mover el objeto.'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Objeto «${updated.name}» movido a (${updated.x}, ${updated.y}).`);
+      ok(`Objeto «${updated.name}» movido a (${updated.x}, ${updated.y}).`, { changed: { object: updated.id, action: 'move', x: updated.x, y: updated.y } });
       return;
     }
     if (sub === 'set') {
@@ -3754,8 +3899,9 @@ export class Editor {
       }
       const updated = this.game.updateSceneSprite(obj.id, patch);
       if (!updated) { err('No se pudo actualizar el objeto (revisa el frame).'); return; }
+      const changedValue = Object.values(patch).map((v) => (v && typeof v === 'object' ? v.solid : v))[0];
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Objeto «${updated.name}» actualizado (${prop}).`);
+      ok(`Objeto «${updated.name}» actualizado (${prop}).`, { changed: { object: updated.id, action: 'set', prop, value: changedValue } });
       return;
     }
     if (sub === 'duplicate' || sub === 'duplicar') {
@@ -3764,7 +3910,7 @@ export class Editor {
       const copy = this.game.duplicateSceneSprite(obj.id);
       if (!copy) { err('No se pudo duplicar el objeto.'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Objeto duplicado como «${copy.name}» [${copy.id}].`);
+      ok(`Objeto duplicado como «${copy.name}» [${copy.id}].`, { changed: { object: copy.id, action: 'duplicate', from: obj.id } });
       return;
     }
     if (sub === 'delete' || sub === 'borrar') {
@@ -3772,7 +3918,7 @@ export class Editor {
       if (!obj) { err(`Uso: ${commandUsage('object')}`); return; }
       if (!this.game.removeSceneSprite(obj.id)) { err('No se pudo borrar el objeto.'); return; }
       this.getStudio?.()?.refreshBlankScene?.();
-      ok(`Objeto «${obj.name}» borrado.`);
+      ok(`Objeto «${obj.name}» borrado.`, { changed: { object: obj.id, action: 'delete' } });
       return;
     }
     err(`Uso: ${commandUsage('object')}`);
@@ -3812,7 +3958,7 @@ export class Editor {
       const dialogue = createDefaultDialogue(list.length, id);
       dialogue.name = name;
       apply([...list, dialogue]);
-      ok(`Conversación «${name}» creada [${dialogue.id}].`);
+      ok(`Conversación «${name}» creada [${dialogue.id}].`, { changed: { dialogue: dialogue.id, action: 'create' } });
       return;
     }
     if (sub === 'add') {
@@ -3830,14 +3976,14 @@ export class Editor {
       nodes.push(createDialogueNode('line', newId, 300, 120 + n * 90, { speaker: 'Hablante', text }));
       if (last) last.next = newId;
       apply([...list]);
-      ok(`Línea ${newId} añadida a «${dialogue.name}».`);
+      ok(`Línea ${newId} añadida a «${dialogue.name}».`, { changed: { dialogue: dialogue.id, action: 'add', node: newId } });
       return;
     }
     if (sub === 'delete' || sub === 'borrar') {
       const dialogue = findDialogue(words.slice(2).join(' ').trim());
       if (!dialogue) { err(`Uso: ${commandUsage('dialogue')}`); return; }
       apply(list.filter((d) => d.id !== dialogue.id));
-      ok(`Conversación «${dialogue.name}» borrada.`);
+      ok(`Conversación «${dialogue.name}» borrada.`, { changed: { dialogue: dialogue.id, action: 'delete' } });
       return;
     }
     err(`Uso: ${commandUsage('dialogue')}`);
@@ -3858,7 +4004,7 @@ export class Editor {
       if (!layerNames.includes(layer)) { err(`Uso: ${commandUsage('layer')}`); return; }
       const count = world.clearLayer ? world.clearLayer(layer) : 0;
       this.game._worldChanged?.();
-      ok(`Capa ${layer} limpia (${count} casillas).`);
+      ok(`Capa ${layer} limpia (${count} casillas).`, { changed: { layer, action: 'clear', count } });
       return;
     }
     if (sub === 'set' || sub === 'pintar') {
@@ -3880,7 +4026,7 @@ export class Editor {
       if (!world.setLayerTile(layer, x, y, value)) { err('No se pudo pintar la casilla.'); return; }
       this.game._worldChanged?.();
       this.game._hudDirty = true;
-      ok(`Capa ${layer}: (${x}, ${y}) = ${value === null ? 'borrada' : value}.`);
+      ok(`Capa ${layer}: (${x}, ${y}) = ${value === null ? 'borrada' : value}.`, { changed: { layer, action: 'set', x, y, value } });
       return;
     }
     err(`Uso: ${commandUsage('layer')}`);
@@ -3893,7 +4039,7 @@ export class Editor {
     if (sub === 'project' || sub === 'proyecto') {
       if (typeof studio.exportProject !== 'function') { err('Exportar proyecto no está disponible.'); return; }
       studio.exportProject();
-      ok('Proyecto .probon exportado.');
+      ok('Proyecto .probon exportado.', { changed: { export: 'probon' } });
       return;
     }
     if (sub === 'web') {
@@ -3907,25 +4053,25 @@ export class Editor {
       }
       if (typeof studio.openWebGameExport !== 'function') { err('La exportación web no está disponible.'); return; }
       studio.openWebGameExport();
-      ok('Exportación de juego web abierta: elige el formato y descarga.');
+      ok('Exportación de juego web abierta: elige el formato y descarga.', { changed: { export: 'web' } });
       return;
     }
     if (sub === 'android') {
       if (typeof studio.openAndroidGameExport !== 'function') { err('La exportación Android no está disponible.'); return; }
       studio.openAndroidGameExport();
-      ok('Exportación Android abierta.');
+      ok('Exportación Android abierta.', { changed: { export: 'android' } });
       return;
     }
     if (sub === 'ios') {
       if (typeof studio.openIosGameExport !== 'function') { err('La exportación iOS no está disponible.'); return; }
       studio.openIosGameExport();
-      ok('Exportación iOS abierta.');
+      ok('Exportación iOS abierta.', { changed: { export: 'ios' } });
       return;
     }
     if (sub === 'desktop' || sub === 'escritorio') {
       if (typeof studio.openDesktopGameExport !== 'function') { err('La exportación de escritorio no está disponible.'); return; }
       studio.openDesktopGameExport();
-      ok('Exportación de escritorio abierta.');
+      ok('Exportación de escritorio abierta.', { changed: { export: 'desktop' } });
       return;
     }
     err(`Uso: ${commandUsage('export')}`);
@@ -3967,7 +4113,7 @@ export class Editor {
   }
 
   // ---------- Consola: proyectos, historial, pestañas y capturas ----------
-  _consoleProject(words, ok, err, line = '') {
+  _consoleProject(words, ok, err, line = '', ctx = null) {
     const library = this.getLibrary ? this.getLibrary() : null;
     const studio = this.getStudio ? this.getStudio() : null;
     if (!library || typeof library.list !== 'function') { err('La biblioteca de proyectos no está disponible.'); return; }
@@ -4037,6 +4183,86 @@ export class Editor {
         return;
       }
       err('Studio no está disponible para guardar el proyecto.');
+      return;
+    }
+    if (sub === 'duplicate' || sub === 'duplicar') {
+      if (!nameArg) { err(`Falta el nombre. Uso: ${commandUsage('project')}`); return; }
+      let entry = findProject(nameArg);
+      let copyName = '';
+      if (!entry) {
+        const tokens = words.slice(2);
+        for (let cut = tokens.length - 1; cut >= 1; cut--) {
+          const candidate = tokens.slice(0, cut).join(' ').trim();
+          const found = findProject(candidate);
+          if (found) { entry = found; copyName = tokens.slice(cut).join(' ').trim(); break; }
+        }
+      }
+      if (!entry) { err(`No hay ningún proyecto «${nameArg}». Usa project list.`); return; }
+      const content = library.load(entry.id);
+      if (!content) { err(library.lastError || 'No se pudo cargar el proyecto.'); return; }
+      const finalName = copyName || `${entry.name} copia`;
+      const clone = { ...JSON.parse(JSON.stringify(content)), name: finalName };
+      const created = library.create(clone, { name: finalName, active: false, mode: clone.mode });
+      if (!created) { err(library.lastError || 'No se pudo duplicar el proyecto.'); return; }
+      ok(`Proyecto «${entry.name}» duplicado como «${created.name}».`, { changed: { project: created.id, action: 'duplicate', from: entry.id } });
+      return;
+    }
+    if (sub === 'rename' || sub === 'renombrar') {
+      if (!nameArg) { err(`Falta el nombre. Uso: ${commandUsage('project')}`); return; }
+      const tokens = words.slice(2);
+      let entry = null;
+      let newName = '';
+      for (let cut = tokens.length - 1; cut >= 1; cut--) {
+        const candidate = tokens.slice(0, cut).join(' ').trim();
+        const found = findProject(candidate);
+        if (found) { entry = found; newName = tokens.slice(cut).join(' ').trim(); break; }
+      }
+      if (!entry) { err(`No hay ningún proyecto «${nameArg}». Usa project list.`); return; }
+      if (!newName) { err(`Falta el nuevo nombre. Uso: ${commandUsage('project')}`); return; }
+      const content = library.load(entry.id);
+      if (!content) { err(library.lastError || 'No se pudo cargar el proyecto.'); return; }
+      content.name = newName;
+      const saved = library.save(entry.id, content);
+      if (!saved) { err(library.lastError || 'No se pudo renombrar el proyecto.'); return; }
+      if (studio && library.activeId() === entry.id) studio.projectName = newName;
+      ok(`Proyecto «${entry.name}» renombrado a «${newName}».`, { changed: { project: entry.id, action: 'rename', name: newName } });
+      return;
+    }
+    if (sub === 'info') {
+      const entry = nameArg ? findProject(nameArg) : (library.list().find((p) => p.active) || library.list()[0]);
+      if (!entry) { err(nameArg ? `No hay ningún proyecto «${nameArg}». Usa project list.` : 'No hay proyectos guardados.'); return; }
+      const content = library.load(entry.id);
+      if (!content) { err(library.lastError || 'No se pudo leer el proyecto.'); return; }
+      let bytes = 0;
+      try { bytes = JSON.stringify(content).length; } catch (e) { bytes = 0; }
+      let versions = 0;
+      try {
+        const vkey = typeof library.versionsKey === 'function' ? library.versionsKey(entry.id) : '';
+        const raw = vkey && library.storage ? library.storage.getItem(vkey) : null;
+        const parsed = raw ? JSON.parse(raw) : null;
+        versions = Array.isArray(parsed) ? parsed.length : (Array.isArray(parsed?.versions) ? parsed.versions.length : 0);
+      } catch (e) { versions = 0; }
+      const data = content.data || {};
+      const info = {
+        id: entry.id, name: entry.name, mode: entry.mode || content.mode || 'colony', active: !!entry.active,
+        bytes, savedAt: entry.savedAt, versions,
+        items: Object.keys(data.items || {}).length, recipes: Object.keys(data.recipes || {}).length,
+        scenes: Array.isArray(content.blankScene?.scenes) ? content.blankScene.scenes.length : 0,
+        objects: content.blankScene && Array.isArray(content.blankScene.scenes)
+          ? content.blankScene.scenes.reduce((n, s) => n + (Array.isArray(s.objects) ? s.objects.length : 0), 0) : 0,
+      };
+      if (!nameArg && entry.active && studio && Array.isArray(studio.projectVersions)) info.versions = studio.projectVersions.length;
+      let stats = null;
+      try { stats = typeof this.getStats === 'function' ? this.getStats() : null; } catch (e) { stats = null; }
+      if (stats) info.stats = stats;
+      const sizeText = bytes > 1024 * 1024 ? `${(bytes / (1024 * 1024)).toFixed(2)} MB` : bytes > 1024 ? `${(bytes / 1024).toFixed(1)} KB` : `${bytes} B`;
+      ok(`Proyecto «${entry.name}» [${entry.id}] · ${info.mode} · ${sizeText} · ${info.items} ítems · ${info.recipes} recetas · ${info.scenes} escenas · ${info.objects} objetos · ${info.versions} versión(es)${stats ? ` · récord: días ${stats.record?.daysSurvived ?? 0}` : ''}.`, { info });
+      return;
+    }
+    if (sub === 'export' || sub === 'exportar') {
+      if (!studio || typeof studio.exportProject !== 'function') { err('Studio no está disponible para exportar el proyecto.'); return; }
+      studio.exportProject();
+      ok('Proyecto .probon exportado.', { changed: { export: 'probon' } });
       return;
     }
     if (sub === 'delete') {
@@ -4491,10 +4717,16 @@ export class Editor {
   }
 
   // ---------- Consola: mapa ----------
-  _consoleMap(words, ok, err) {
+  _consoleMap(words, ok, err, ctx = null) {
     const world = this.game && this.game.world;
     if (!world || typeof world.setTile !== 'function') { err('El mundo del juego no está listo.'); return; }
     const sub = String(words[1] || '').toLowerCase();
+    if (ctx) {
+      if (sub === 'info' || sub === 'casilla') { mapInfo(ctx, words[2], words[3]); return; }
+      if (sub === 'autotile' || sub === 'autotiling') { mapAutotile(ctx, words.slice(2)); return; }
+      if (sub === 'wang') { mapWang(ctx, words.slice(2)); return; }
+      if (sub === 'building' || sub === 'edificio') { mapBuilding(ctx, words.slice(2)); return; }
+    }
     const intArg = (v) => {
       const n = Number(String(v ?? '').replace(',', '.'));
       return Number.isFinite(n) ? Math.round(n) : NaN;
@@ -4514,7 +4746,7 @@ export class Editor {
       loadChunk(tx, ty);
       this.game._hudDirty = true;
       this.onMapEdit?.({ tool: 'console', tx, ty, action: 'tile' });
-      ok(`Tile (${tx},${ty}) = ${tileName(id)}.`);
+      ok(`Tile (${tx},${ty}) = ${tileName(id)}.`, { changed: { map: 'tile', tx, ty, tile: id } });
       return;
     }
     if (sub === 'erase') {
@@ -4527,7 +4759,7 @@ export class Editor {
       this.game._hudDirty = true;
       this.onMapEdit?.({ tool: 'console', tx, ty, action: 'erase' });
       const got = typeof world.getTile === 'function' ? world.getTile(tx, ty) : -1;
-      ok(`Casilla (${tx},${ty}) regenerada: ${got >= 0 ? tileName(got) : 'terreno procedural'}.`);
+      ok(`Casilla (${tx},${ty}) regenerada: ${got >= 0 ? tileName(got) : 'terreno procedural'}.`, { changed: { map: 'erase', tx, ty, tile: got } });
       return;
     }
     if (sub === 'fill') {
@@ -4544,7 +4776,7 @@ export class Editor {
       loadChunk(xa, ya);
       this.game._hudDirty = true;
       this.onMapEdit?.({ tool: 'console', tx: xa, ty: ya, action: 'fill' });
-      ok(`Rellenadas ${count} casillas (${xa},${ya})–(${xb},${yb}) con ${tileName(id)}.`);
+      ok(`Rellenadas ${count} casillas (${xa},${ya})–(${xb},${yb}) con ${tileName(id)}.`, { changed: { map: 'fill', from: [xa, ya], to: [xb, yb], tile: id, count } });
       return;
     }
     err(`Uso: ${commandUsage('map')}`);

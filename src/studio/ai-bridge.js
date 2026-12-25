@@ -500,6 +500,20 @@ const COMMAND_DEFS = {
       return { ok: true, message: 'volviendo al juego.' };
     },
   },
+  console: {
+    summary: 'Ejecuta una orden de la consola del editor (proyectos, datos, mapa, como scene/object/map/layer, rig, anim, ui, particle, collider, joint, import, code, mod...) y devuelve su resultado estructurado.',
+    args: { line: 'orden completa de la consola, ej.: "item add cristal Cristal stack=99" o "object add hero 2 3 Héroe"' },
+    example: { command: 'console', args: { line: 'item set wood name=Madera stack=999' } },
+    run(bridge, a) {
+      const line = text(a.line ?? a.command ?? a.text, 400);
+      if (!line) return { ok: false, message: 'console necesita args.line con la orden.' };
+      const editor = bridge.studio?.editor || bridge.editor || null;
+      if (!editor || typeof editor.executeCommand !== 'function') return { ok: false, message: 'La consola del editor no está disponible.' };
+      const res = editor.executeCommand(line);
+      if (!res) return { ok: false, message: 'La orden estaba vacía.' };
+      return { ok: res.ok !== false, message: res.message || '', data: res.data || null, changed: res.changed || null };
+    },
+  },
 };
 
 export const AI_ROLES = {
@@ -507,37 +521,37 @@ export const AI_ROLES = {
     name: 'Creador sin código',
     summary: 'Crea ítems, recetas, misiones, mapa, UI, shaders y pruebas desde órdenes.',
     prompt: 'Eres el creador de juegos de Void2D. Traduce cada orden en cambios reales del juego usando los comandos permitidos; no pidas al usuario programar.',
-    commands: Object.keys(COMMAND_DEFS),
+    commands: [...Object.keys(COMMAND_DEFS)],
   },
   programador: {
     name: 'Programador del motor',
     summary: 'Escribe y ejecuta código VoidScript dentro del motor.',
     prompt: 'Eres el programador del motor 2D Void2D. Escribes código VoidScript que se ejecuta dentro del motor real (game, engine, studio) y usas write_code y run_code para guardarlo y ejecutarlo.',
-    commands: ['write_code', 'run_code', 'run_tests', 'diagnose', 'optimize', 'save', 'play'],
+    commands: ['write_code', 'run_code', 'run_tests', 'diagnose', 'optimize', 'save', 'play', 'console'],
   },
   director: {
     name: 'Director de juego',
     summary: 'Ítems, recetas, misiones, clima, colonos y enemigos.',
     prompt: 'Eres el director de diseño de Void2D. Crea y equilibra contenido jugable: ítems, recetas, misiones, clima, colonos y enemigos.',
-    commands: ['create_item', 'create_recipe', 'create_quest', 'give_item', 'set_weather', 'set_time', 'create_colonist', 'spawn_enemy', 'spawn_object', 'move_object', 'set_object', 'delete_object', 'save', 'play'],
+    commands: ['create_item', 'create_recipe', 'create_quest', 'give_item', 'set_weather', 'set_time', 'create_colonist', 'spawn_enemy', 'spawn_object', 'move_object', 'set_object', 'delete_object', 'save', 'play', 'console'],
   },
   artista: {
     name: 'Artista 2D',
     summary: 'Galería pixel, tema de UI, calidad y Shader Graph.',
     prompt: 'Eres el artista 2D de Void2D. Pinta sprites en la galería pixel, ajusta el tema visual, la calidad de render y las plantillas de Shader Graph.',
-    commands: ['paint_sprite', 'set_shader', 'set_theme', 'set_quality', 'save', 'play'],
+    commands: ['paint_sprite', 'set_shader', 'set_theme', 'set_quality', 'save', 'play', 'console'],
   },
   arquitecto: {
     name: 'Arquitecto de mundo',
     summary: 'Tiles, autotiling, Wang y edificios.',
     prompt: 'Eres el arquitecto de mundo de Void2D. Pinta terrenos, configura autotiling y Wang de dos bordes y coloca edificios jugables.',
-    commands: ['set_tile', 'set_autotile', 'set_wang', 'place_building', 'create_colonist', 'spawn_object', 'move_object', 'set_object', 'delete_object', 'save', 'play'],
+    commands: ['set_tile', 'set_autotile', 'set_wang', 'place_building', 'create_colonist', 'spawn_object', 'move_object', 'set_object', 'delete_object', 'save', 'play', 'console'],
   },
   probador: {
     name: 'Probador y optimizador',
     summary: 'Pruebas, diagnóstico y optimización a 60 FPS.',
     prompt: 'Eres el probador de Void2D. Ejecuta pruebas, localiza incidencias y aplica el optimizador para mantener 60 FPS.',
-    commands: ['run_tests', 'diagnose', 'optimize', 'save', 'play'],
+    commands: ['run_tests', 'diagnose', 'optimize', 'save', 'play', 'console'],
   },
 };
 
@@ -772,8 +786,12 @@ export class AIBridge {
       }
       try {
         const res = def.run(this, cmd.args || {});
-        if (res && typeof res === 'object') results.push({ command: name, ok: res.ok !== false, message: res.message || '' });
-        else if (typeof res === 'string') results.push({ command: name, ok: true, message: res });
+        if (res && typeof res === 'object') {
+          const entry = { command: name, ok: res.ok !== false, message: res.message || '' };
+          if (res.data !== undefined) entry.data = res.data;
+          if (res.changed !== undefined) entry.changed = res.changed;
+          results.push(entry);
+        } else if (typeof res === 'string') results.push({ command: name, ok: true, message: res });
         else results.push({ command: name, ok: true, message: '' });
       } catch (err) {
         results.push({ command: name, ok: false, message: err?.message || String(err) });

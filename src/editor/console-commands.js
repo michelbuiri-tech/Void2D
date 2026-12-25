@@ -96,15 +96,135 @@ export const CONSOLE_COMMANDS = [
       'project open <nombre>',
       'project save',
       'project delete <nombre>',
+      'project duplicate <nombre> [nuevo nombre]',
+      'project rename <nombre> <nuevo nombre>',
+      'project info [nombre]',
+      'project export',
     ],
-    desc: 'Lista, crea, abre, guarda o borra proyectos guardados (delete pide confirmación).',
-    topics: ['proyectos', 'biblioteca', 'guardar', 'borrar', 'crear'],
+    desc: 'Lista, crea, abre, guarda, duplica, renombra, informa, exporta o borra proyectos guardados (delete pide confirmación).',
+    example: 'project duplicate MiJuego Copia',
+    topics: ['proyectos', 'biblioteca', 'guardar', 'borrar', 'crear', 'duplicar', 'renombrar', 'tamaño'],
+  },
+  {
+    name: 'version',
+    usages: [
+      'version list',
+      'version create [nombre]',
+      'version restore <id|nombre>',
+      'version preview <id|nombre>',
+      'version delete <id|nombre>',
+    ],
+    desc: 'Lista, crea, restaura, previsualiza o borra versiones visuales del proyecto.',
+    example: 'version create Antes del jefe',
+    topics: ['versiones', 'copias', 'restaurar', 'proyecto'],
+  },
+  {
+    name: 'extension',
+    usages: [
+      'extension list',
+      'extension install <ejemplo|json>',
+      'extension confirm',
+      'extension export <id>',
+      'extension activate <id> [on|off]',
+      'extension remove <id>',
+    ],
+    desc: 'Lista, instala, confirma, exporta (.probon-ext), activa o quita extensiones locales.',
+    example: 'extension install ejemplo',
+    topics: ['extensiones', 'instalar', 'exportar', 'proyecto'],
+  },
+  { name: 'stats', args: '[reset]', desc: 'Muestra las estadísticas de sesión y el récord del proyecto, o las pone a cero con reset.', example: 'stats', topics: ['estadísticas', 'récord', 'proyecto'] },
+  {
+    name: 'data',
+    usages: [
+      'data list [items|recipes|quests|buildings|enemies|biomes|dialogues|themes]',
+      'data get <tipo> <id>',
+      'data set <tipo> <id> <clave=valor...|json>',
+      'data delete <tipo> <id>',
+      'data save',
+    ],
+    desc: 'Consulta, crea, edita o borra datos del juego (ítems, recetas, misiones, edificios, enemigos, biomas, diálogos, temas) y los guarda.',
+    example: 'data set items cristal name=Cristal stack=99',
+    topics: ['datos', 'catálogo', 'ítems', 'recetas', 'misiones', 'guardar'],
+  },
+  {
+    name: 'item',
+    usages: [
+      'item list',
+      'item add <id> <nombre> [clave=valor...]',
+      'item set <id> <clave=valor...>',
+      'item delete <id>',
+    ],
+    desc: 'Lista, crea, edita o borra ítems del juego (name, frame, stack, hotbar, food, damage, tool, buildable...).',
+    example: 'item add espada_cristal Espada de cristal stack=1 hotbar=true damage=22',
+    topics: ['datos', 'ítems', 'objetos', 'catálogo'],
+  },
+  {
+    name: 'recipe',
+    usages: [
+      'recipe list',
+      'recipe add <id> <salida> <ingrediente:cantidad,...> [station=hand|workbench|campfire]',
+      'recipe set <id> <clave=valor...>',
+      'recipe delete <id>',
+    ],
+    desc: 'Lista, crea, edita o borra recetas de crafteo.',
+    example: 'recipe add espada_cristal espada_cristal madera:2,cristal:3 station=workbench',
+    topics: ['datos', 'recetas', 'crafteo'],
+  },
+  {
+    name: 'quest',
+    usages: [
+      'quest list',
+      'quest add <id> <título> [title=...] [objectiveItem=item] [objectiveCount=n] [rewardItem=item] [rewardCount=n] [desc=...]',
+      'quest set <id> <clave=valor...>',
+      'quest delete <id>',
+    ],
+    desc: 'Lista, crea, edita o borra misiones con objetivo y recompensa.',
+    example: 'quest add cristal La espada objectiveItem=cristal objectiveCount=3 rewardItem=espada_cristal',
+    topics: ['datos', 'misiones', 'objetivos', 'recompensas'],
+  },
+  {
+    name: 'enemy',
+    usages: [
+      'enemy list',
+      'enemy add <id> <nombre> [hp=30] [speed=1.1] [damage=6] [radius=0.28]',
+      'enemy set <id> <clave=valor...>',
+      'enemy delete <id>',
+    ],
+    desc: 'Lista, crea, edita o borra enemigos del catálogo.',
+    example: 'enemy add lobo Lobo hp=45 speed=1.8 damage=9',
+    topics: ['datos', 'enemigos', 'limos', 'catálogo'],
+  },
+  {
+    name: 'building',
+    usages: [
+      'building list',
+      'building add <id> <nombre> [frame=workbench] [clave=valor...]',
+      'building set <id> <clave=valor...>',
+      'building delete <id>',
+    ],
+    desc: 'Lista, crea, edita o borra edificios del catálogo.',
+    example: 'building add cofre Cofre frame=storage',
+    topics: ['datos', 'edificios', 'catálogo'],
+  },
+  { name: 'theme', usages: ['theme list', 'theme set <nombre>'], desc: 'Lista los temas visuales del motor o aplica uno.', example: 'theme set bosque', topics: ['ui', 'tema', 'datos'] },
+  {
+    name: 'colonist',
+    usages: ['colonist list', 'colonist spawn [x y]', 'colonist rename <id> <nombre>'],
+    desc: 'Lista, crea o renombra colonos de la colonia.',
+    example: 'colonist spawn 4 6',
+    topics: ['colonos', 'datos', 'colonia'],
   },
   { name: 'seed', args: '', desc: 'Muestra la semilla y los chunks cargados.', topics: ['mundo', 'semilla'] },
   { name: 'profile', args: '', desc: 'Muestra FPS, frame medio/p95, memoria, drawCalls y sistemas.', topics: ['perfil', 'rendimiento'] },
   { name: 'fps', args: '[segundos]', desc: 'Mide FPS durante N segundos (1..30) o muestra los actuales.', topics: ['rendimiento', 'medir'] },
   { name: 'loadtest', args: '[salas] [segundos]', desc: 'Prueba de carga del servidor: salas simuladas a 60 Hz con clientes, joints y snapshots (frame medio, p95, memoria y salas activas).', topics: ['carga', 'rendimiento', 'servidor', 'multijugador', 'salas'] },
-  { name: 'inspect', args: '[id]', desc: 'Muestra los componentes ECS de una entidad.', topics: ['entidad', 'ecs', 'inspector'] },
+  {
+    name: 'inspect',
+    usages: ['inspect <id|objeto>', 'inspect set <id|objeto> <propiedad> <valor>'],
+    desc: 'Consulta o cambia componentes de una entidad ECS o propiedades y componentes ext de un objeto de la escena 2D.',
+    example: 'inspect set Héroe visible=false',
+    topics: ['entidad', 'ecs', 'inspector', 'objeto', 'componentes'],
+  },
   {
     name: 'ent',
     usages: [
@@ -116,6 +236,7 @@ export const CONSOLE_COMMANDS = [
     ],
     desc: 'Lista, crea, quita, consulta o cambia entidades ECS (ej.: ent list colono, ent set 14 vida 80).',
     topics: ['entidades', 'ecs', 'colono', 'limo', 'spawn'],
+    example: 'ent set 14 vida 80',
   },
   {
     name: 'map',
@@ -123,9 +244,148 @@ export const CONSOLE_COMMANDS = [
       'map tile <x> <y> <tile>',
       'map erase <x> <y>',
       'map fill <x1 y1 x2 y2> <tile>',
+      'map info <x> <y>',
+      'map autotile <grupo> [tile=0..10] [enabled=true|false] [connects=7,8]',
+      'map wang <base> <borde> [enabled=true|false] | map wang off',
+      'map building <id> [x y]',
     ],
-    desc: 'Pinta un tile, borra al procedural o rellena un área (ej.: map tile 4 6 agua).',
-    topics: ['mapa', 'tiles', 'pintar', 'terreno'],
+    desc: 'Pinta un tile, borra al procedural, rellena un área, consulta una casilla, edita autotiling/Wang o coloca un edificio (ej.: map tile 4 6 agua).',
+    example: 'map info 4 6',
+    topics: ['mapa', 'tiles', 'pintar', 'terreno', 'autotile', 'wang', 'edificio'],
+  },
+  {
+    name: 'collider',
+    usages: [
+      'collider list',
+      'collider add <circle|box|polygon> [x y] [use=solid|sensor|zone] [radius=0.5] [w=1] [h=1] [event=...] [effect=impulse|brake|damage|heal] [power=3]',
+      'collider set <id> <use|event|effect|power|radius|w|h|angle|ox|oy|enabled> <valor>',
+      'collider move <id> <x> <y>',
+      'collider delete <id>',
+    ],
+    desc: 'Lista, añade, mueve, edita o borra colliders de la física del mapa (sólido, sensor o zona de efecto).',
+    example: 'collider add circle 4 5 radius=0.8 use=sensor event=puerta1',
+    topics: ['mapa', 'física', 'colliders', 'sensor', 'zona'],
+  },
+  {
+    name: 'joint',
+    usages: [
+      'joint list',
+      'joint add <revolute|prismatic|distance> <x1> <y1> <x2> <y2> [clave=valor...]',
+      'joint set <id> <minAngle|maxAngle|motorSpeed|motorTorque|motorForce|damping|stiffness|impulse|restLength|minDistance|maxDistance|enabled> <valor>',
+      'joint move <id> <x1> <y1> <x2> <y2>',
+      'joint delete <id>',
+    ],
+    desc: 'Lista, añade, mueve, edita o borra joints (revolute, prismático, distancia) de la física del mapa.',
+    example: 'joint add revolute 4 5 6 5 maxAngle=90 motorSpeed=1.4',
+    topics: ['mapa', 'física', 'joints', 'puerta', 'motor'],
+  },
+  {
+    name: 'rig',
+    usages: [
+      'rig list',
+      'rig bone add <nombre> [parent=id] [x=0] [y=0] [rot=0] [length=24]',
+      'rig bone set <id> <clave=valor...>',
+      'rig bone delete <id>',
+      'rig joint add <twoBone|ccdik|fabrik> <huesos separados por coma> [targetX=0] [targetY=0] [mix=1]',
+      'rig joint set <id> <clave=valor...>',
+      'rig joint delete <id>',
+      'rig bake [clip=nombre] [direcciones=1|4] [prefijo=nombre]',
+      'rig export',
+      'rig import <json>',
+    ],
+    desc: 'Crea y edita huesos y articulaciones IK del esqueleto, hornea la hoja de sprites o importa/exporta el esqueleto.',
+    example: 'rig bone add Brazo parent=torso x=48 y=12 rot=120 length=28',
+    topics: ['rig', 'huesos', 'esqueleto', 'ik', 'hornear', 'animación'],
+  },
+  {
+    name: 'anim',
+    usages: [
+      'anim list',
+      'anim machine list',
+      'anim machine set <nombre> <json>',
+      'anim machine get <nombre>',
+      'anim machine delete <nombre>',
+      'anim param <nombre> <valor>',
+      'anim trigger <nombre>',
+      'anim state <objeto>',
+    ],
+    desc: 'Lista clips y máquinas de animación, crea o borra máquinas por JSON, cambia parámetros o dispara triggers y lee el estado de un objeto.',
+    example: 'anim param move true',
+    topics: ['animación', 'máquinas', 'estados', 'parámetros', 'disparadores'],
+  },
+  {
+    name: 'ui',
+    usages: [
+      'ui state',
+      'ui layout',
+      'ui set <json>',
+      'ui add <label|button|progress|row|image> <texto>',
+      'ui node <ruta> <clave=valor...>',
+      'ui delete <ruta>',
+      'ui hud [diario|crafteo] [on|off]',
+      'ui theme <nombre>',
+    ],
+    desc: 'Lee el estado de la UI, añade o edita nodos del layout por ruta (ej.: 0.1), activa el HUD en diario/crafteo o cambia el tema.',
+    example: 'ui add button Probar acción=hello',
+    topics: ['ui', 'interfaz', 'hud', 'botones', 'layout', 'tema'],
+  },
+  {
+    name: 'particle',
+    usages: [
+      'particle list',
+      'particle add <nombre> [count=28] [speed=4.2] [life=0.9] [gravity=2.2] [size=8] [spread=180] [color=#ffd27d] [frame=fx_spark]',
+      'particle set <id|nombre> <clave=valor...>',
+      'particle duplicate <id|nombre> [nombre]',
+      'particle delete <id|nombre>',
+      'particle emit <id|nombre> [x y]',
+    ],
+    desc: 'Lista, crea, edita, duplica, borra o lanza preajustes de partículas al mundo.',
+    example: 'particle add Fuego count=40 frame=fx_fire color=#ff5500',
+    topics: ['partículas', 'preajustes', 'efectos', 'lanzar'],
+  },
+  {
+    name: 'code',
+    usages: [
+      'code get',
+      'code set <código VoidScript>',
+      'code run [código VoidScript]',
+      'code stop',
+    ],
+    desc: 'Lee o escribe el Código del motor (VoidScript), lo ejecuta dentro del motor o detiene sus eventos.',
+    example: 'code run game.setTimeOfDay(0.9);',
+    topics: ['script', 'código', 'motor', 'voidscript', 'ejecutar'],
+  },
+  {
+    name: 'mod',
+    usages: [
+      'mod list',
+      'mod new [código VoidScript]',
+      'mod get <id>',
+      'mod set <id> <código VoidScript>',
+      'mod enable <id>',
+      'mod disable <id>',
+      'mod delete <id>',
+      'mod test <id>',
+      'mod errors',
+    ],
+    desc: 'Lista, crea, edita, activa, desactiva, borra o prueba mods por capas y muestra sus errores.',
+    example: 'mod new on("tick", fn() { game.playerEnergy = 100; });',
+    topics: ['mods', 'script', 'editor', 'errores'],
+  },
+  { name: 'diagnose', args: '', desc: 'Ejecuta la autocomprobación del localizador de errores y muestra las incidencias.', example: 'diagnose', topics: ['diagnóstico', 'errores', 'motor'] },
+  {
+    name: 'import',
+    usages: [
+      'import list',
+      'import sheet <prefijo> <columnas> <filas> [margen=0] [separacion=0] [data=<recurso|dataURL>]',
+      'import image <nombre> <dataURL>',
+      'import sound <nombre> <dataURL>',
+      'import tilemap <tiled|ldtk> <json>',
+      'import delete <id|nombre>',
+    ],
+    desc: 'Lista lo importado, importa hojas por cuadrícula, imágenes, sonidos o tilemaps Tiled/LDtk, o borra un recurso importado.',
+    example: 'import sheet hero 4 4 data=rec_1',
+    topics: ['importar', 'hoja', 'cuadrícula', 'imagen', 'sonido', 'tilemap', 'recurso'],
   },
   {
     name: 'layer',
@@ -136,6 +396,7 @@ export const CONSOLE_COMMANDS = [
       'layer list',
     ],
     desc: 'Pinta o limpia las capas del mapa: decorado y techo (0..255) o colisión (1 bloquea, 0 desbloquea).',
+    example: 'layer set decor 2 3 15',
     topics: ['capas', 'mapa', 'decorado', 'techo', 'colisión', 'collider'],
   },
   {
@@ -148,6 +409,7 @@ export const CONSOLE_COMMANDS = [
       'scene delete <id|nombre>',
     ],
     desc: 'Lista, crea, abre, renombra o borra escenas del proyecto 2D.',
+    example: 'scene create Nivel 2',
     topics: ['escenas', 'escena', 'nivel', '2d'],
   },
   {
@@ -162,6 +424,7 @@ export const CONSOLE_COMMANDS = [
       'object delete <objeto>',
     ],
     desc: 'Lista, crea, mueve, edita, duplica o borra objetos de la escena 2D activa.',
+    example: 'object add hero 2 3 Héroe',
     topics: ['objetos', 'objeto', 'sprite', 'escena', '2d'],
   },
   {
@@ -174,6 +437,7 @@ export const CONSOLE_COMMANDS = [
       'dialogue delete <id|nombre>',
     ],
     desc: 'Lista, crea, añade líneas o borra conversaciones del proyecto 2D.',
+    example: 'dialogue add dlg_1 Hola viajero',
     topics: ['diálogos', 'diálogo', 'conversación', 'escena'],
   },
   {
@@ -187,6 +451,7 @@ export const CONSOLE_COMMANDS = [
       'export desktop',
     ],
     desc: 'Descarga el proyecto .probon u abre la exportación de juego web, Android, iOS o escritorio (web download descarga el ZIP).',
+    example: 'export project',
     topics: ['exportar', 'exportación', 'proyecto', 'web', 'android', 'ios', 'escritorio'],
   },
   {
@@ -238,7 +503,7 @@ export function commandUsage(name) {
   const c = findCommand(name);
   if (!c) return '';
   const uses = commandUsages(c.name);
-  return `${uses.join(' · ')} — ${c.desc}`;
+  return `${uses.join(' · ')} — ${c.desc}${c.example ? ` · ej.: ${c.example}` : ''}`;
 }
 
 // Búsqueda de ayuda por nombre, uso, descripción o tema.
@@ -246,7 +511,7 @@ export function searchConsoleCommands(query) {
   const q = String(query || '').trim().toLowerCase();
   if (!q) return CONSOLE_COMMANDS.slice();
   return CONSOLE_COMMANDS.filter((c) => {
-    const text = `${c.name} ${(c.aliases || []).join(' ')} ${c.args || ''} ${(c.usages || []).join(' ')} ${c.desc} ${(c.topics || []).join(' ')}`.toLowerCase();
+    const text = `${c.name} ${(c.aliases || []).join(' ')} ${c.args || ''} ${(c.usages || []).join(' ')} ${c.desc} ${c.example || ''} ${(c.topics || []).join(' ')}`.toLowerCase();
     return text.includes(q);
   });
 }
@@ -258,7 +523,10 @@ export function helpLines(query = '') {
   const out = [];
   for (const c of list) {
     const uses = commandUsages(c.name);
-    for (let i = 0; i < uses.length; i++) out.push(i === 0 ? `${uses[i]} — ${c.desc}` : uses[i]);
+    for (let i = 0; i < uses.length; i++) {
+      const example = i === 0 && c.example ? ` · ej.: ${c.example}` : '';
+      out.push(i === 0 ? `${uses[i]} — ${c.desc}${example}` : uses[i]);
+    }
   }
   return out;
 }
@@ -305,10 +573,74 @@ function completionOptions(tokens, context = {}) {
   }
   if (cmd === 'physics') return count <= 2 ? ['status', 'test', 'stop'] : [];
   if (cmd === 'project') {
-    if (count === 2) return ['list', 'new', 'open', 'save', 'delete'];
-    if (count === 3 && (tokens[1] === 'open' || tokens[1] === 'delete')) return ctx.projects || [];
+    if (count === 2) return ['list', 'new', 'open', 'save', 'delete', 'duplicate', 'rename', 'info', 'export'];
+    if (count === 3 && ['open', 'delete', 'duplicate', 'rename', 'info'].includes(tokens[1])) return ctx.projects || [];
     return [];
   }
+  if (cmd === 'version') {
+    if (count === 2) return ['list', 'create', 'restore', 'preview', 'delete'];
+    return [];
+  }
+  if (cmd === 'extension') {
+    if (count === 2) return ['list', 'install', 'confirm', 'export', 'activate', 'remove'];
+    return [];
+  }
+  if (cmd === 'data') {
+    if (count === 2) return ['list', 'get', 'set', 'delete', 'save'];
+    if (count === 3 && ['list', 'get', 'set', 'delete'].includes(tokens[1])) return ['items', 'recipes', 'quests', 'buildings', 'enemies', 'biomes', 'dialogues', 'themes'];
+    return [];
+  }
+  if (['item', 'recipe', 'quest', 'enemy', 'building'].includes(cmd)) {
+    if (count === 2) return ['list', 'add', 'set', 'delete'];
+    if (count === 3 && tokens[1] === 'delete') return ctx.items || [];
+    return [];
+  }
+  if (cmd === 'theme') return count <= 2 ? ['list', 'set'] : (tokens[1] === 'set' ? (ctx.themes || []) : []);
+  if (cmd === 'colonist') return count <= 2 ? ['list', 'spawn', 'rename'] : [];
+  if (cmd === 'collider') {
+    if (count === 2) return ['list', 'add', 'set', 'move', 'delete'];
+    if (tokens[1] === 'add' && count === 3) return ['circle', 'box', 'polygon'];
+    return [];
+  }
+  if (cmd === 'joint') {
+    if (count === 2) return ['list', 'add', 'set', 'move', 'delete'];
+    if (tokens[1] === 'add' && count === 3) return ['revolute', 'prismatic', 'distance'];
+    return [];
+  }
+  if (cmd === 'rig') {
+    if (count === 2) return ['list', 'bone', 'joint', 'bake', 'export', 'import'];
+    if (tokens[1] === 'bone') return count === 3 ? ['add', 'set', 'delete'] : [];
+    if (tokens[1] === 'joint') return count === 3 ? ['add', 'set', 'delete'] : (count === 4 && tokens[2] === 'add' ? ['twoBone', 'ccdik', 'fabrik'] : []);
+    return [];
+  }
+  if (cmd === 'anim') {
+    if (count === 2) return ['list', 'machine', 'param', 'trigger', 'state'];
+    if (tokens[1] === 'machine') return count === 3 ? ['list', 'set', 'get', 'delete'] : [];
+    return [];
+  }
+  if (cmd === 'ui') {
+    if (count === 2) return ['state', 'layout', 'set', 'add', 'node', 'delete', 'hud', 'theme'];
+    if (tokens[1] === 'add' && count === 3) return ['label', 'button', 'progress', 'row', 'image'];
+    if (tokens[1] === 'hud') return count === 3 ? ['diario', 'crafteo', 'list'] : ['on', 'off'];
+    if (tokens[1] === 'theme') return ctx.themes || [];
+    return [];
+  }
+  if (cmd === 'particle') {
+    if (count === 2) return ['list', 'add', 'set', 'duplicate', 'delete', 'emit'];
+    if (tokens[1] === 'add' && count === 4) return ['fx_spark', 'fx_smoke', 'fx_fire', 'fx_leaf', 'fx_snow', 'fx_rain'];
+    return [];
+  }
+  if (cmd === 'code') return count <= 2 ? ['get', 'set', 'run', 'stop'] : [];
+  if (cmd === 'mod') {
+    if (count === 2) return ['list', 'new', 'get', 'set', 'enable', 'disable', 'delete', 'test', 'errors'];
+    return [];
+  }
+  if (cmd === 'import') {
+    if (count === 2) return ['list', 'sheet', 'image', 'sound', 'tilemap', 'delete'];
+    if (tokens[1] === 'tilemap' && count === 3) return ['tiled', 'ldtk'];
+    return [];
+  }
+  if (cmd === 'inspect') return count <= 2 ? ['get', 'set'] : [];
   if (cmd === 'tab') return count <= 2 ? CONSOLE_TAB_IDS : [];
   if (cmd === 'ent') {
     if (count === 2) return ['list', 'spawn', 'remove', 'get', 'set'];
@@ -321,10 +653,11 @@ function completionOptions(tokens, context = {}) {
     return [];
   }
   if (cmd === 'map') {
-    if (count === 2) return ['tile', 'erase', 'fill'];
+    if (count === 2) return ['tile', 'erase', 'fill', 'info', 'autotile', 'wang', 'building'];
     const sub = String(tokens[1] || '').toLowerCase();
     if (sub === 'tile' && count === 5) return TILE_SUGGESTIONS;
     if (sub === 'fill' && count === 7) return TILE_SUGGESTIONS;
+    if (sub === 'autotile' && count === 3) return ['grass', 'forest', 'path', 'water', 'wall'];
     return [];
   }
   if (cmd === 'layer' || cmd === 'layers' || cmd === 'capa' || cmd === 'capas') {
