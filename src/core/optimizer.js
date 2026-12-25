@@ -1,3 +1,24 @@
+// Perfiles de rendimiento por tipo de móvil: el optimizador elige uno según la
+// memoria y los núcleos del dispositivo y aplica calidad, luces, chunks y
+// partículas de una vez.
+export const MOBILE_PROFILES = Object.freeze({
+  low: Object.freeze({ quality: 'low', lightBudget: 4, chunkRadius: 2, maxParticles: 520, cameraZoom: 1.35, label: 'Móvil básico' }),
+  medium: Object.freeze({ quality: 'medium', lightBudget: 6, chunkRadius: 3, maxParticles: 780, cameraZoom: 1.45, label: 'Móvil medio' }),
+  high: Object.freeze({ quality: 'high', lightBudget: 8, chunkRadius: 3, maxParticles: 1200, cameraZoom: 1.55, label: 'Móvil alto' }),
+});
+
+export function detectMobileProfile(device = {}) {
+  const src = device && typeof device === 'object' ? device : {};
+  const text = `${src.platform || ''} ${src.os || ''} ${src.userAgent || ''}`.toLowerCase();
+  const mobile = src.mobile === true || src.touch === true || /android|iphone|ipad|ios/.test(text);
+  if (!mobile) return 'high';
+  const memory = Number(src.memoryGB ?? src.deviceMemory ?? 0);
+  const cores = Number(src.cores ?? src.hardwareConcurrency ?? 0);
+  if ((memory > 0 && memory < 2.5) || (cores > 0 && cores <= 3)) return 'low';
+  if (memory >= 6 && cores >= 8) return 'high';
+  return 'medium';
+}
+
 // Optimizador de Probon: analiza el frame, el render, los chunks y la memoria,
 // sugiere ajustes y aplica un perfil que favorece 60 FPS estables.
 export class Optimizer {
@@ -100,6 +121,28 @@ export class Optimizer {
     this.onLog(`Optimizador: ${this.lastAction}.`);
     this.onChange();
     return { target, report, action: this.lastAction };
+  }
+
+  // Aplica un perfil concreto ('low' | 'medium' | 'high') a motor y juego.
+  applyProfile(engine, game, profileName = 'medium') {
+    if (!engine) return null;
+    const name = Object.prototype.hasOwnProperty.call(MOBILE_PROFILES, profileName) ? profileName : 'medium';
+    const profile = MOBILE_PROFILES[name];
+    engine.renderer?.setQuality?.(profile.quality);
+    engine.renderer?.setLightBudget?.(profile.lightBudget);
+    if (engine.stream) engine.stream.setRadius(profile.chunkRadius);
+    if (engine.particles) engine.particles.maxParticles = profile.maxParticles;
+    if (game) game.cameraZoom = profile.cameraZoom;
+    this.lastGrade = profile.quality;
+    this.lastAction = `${profile.label} · calidad ${profile.quality} · luces ${profile.lightBudget} · chunks radio ${profile.chunkRadius}`;
+    const report = this.analyze(engine, game);
+    this.onLog(`Optimizador: ${this.lastAction}.`);
+    this.onChange();
+    return { target: profile.quality, profile: name, report, action: this.lastAction };
+  }
+
+  applyMobileProfile(engine, game, device = {}) {
+    return this.applyProfile(engine, game, detectMobileProfile(device));
   }
 
   auto(engine, game, dt) {

@@ -5,6 +5,7 @@
 // prompt y pueden escribirlo (write_code) o ejecutarlo (run_code).
 import { ScriptRuntime } from '../scripting/probon-script.js';
 import { ScriptDebugSession, ScriptBreakpoints } from '../scripting/script-debugger.js';
+import { getAppStorage } from '../core/app-storage.js';
 
 export const ENGINE_CODE_KEY = 'probon.engine.code';
 export const ENGINE_CODE_FILE = 'codigo-del-motor.pbs';
@@ -85,7 +86,7 @@ function formatValue(value, max = 300) {
 export class EngineCode {
   constructor(options = {}) {
     this.studio = options.studio || null;
-    this.storage = options.storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+    this.storage = options.storage || getAppStorage();
     this._game = options.game || null;
     this._engine = options.engine || null;
     this.code = '';

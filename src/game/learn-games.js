@@ -10,6 +10,7 @@ import {
   normalizeRuleGraphState, normalizeRuleConfig, isRuleNodeKind,
 } from '../core/visual-rules.js';
 import { ResourceLibrary } from '../studio/resource-library.js';
+import { getAppStorage } from '../core/app-storage.js';
 
 export const LEARN_GAME_IDS = Object.freeze(['platformer', 'puzzle']);
 export const LEARN_GUIDE_STORAGE_KEY = 'probon.learnGuide.v1';
@@ -204,11 +205,7 @@ export function normalizeLearnGuideState(raw) {
 
 function guideStorage(storage) {
   if (storage) return storage;
-  try {
-    return typeof localStorage !== 'undefined' ? localStorage : null;
-  } catch (err) {
-    return null;
-  }
+  return getAppStorage();
 }
 
 export function loadLearnGuideState(storage = null) {

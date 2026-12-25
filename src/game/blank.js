@@ -27,7 +27,7 @@ import {
   normalizeRuleGraphState, validateRuleGraph, VisualRuleRuntime, isRuleLikeKind,
 } from '../core/visual-rules.js';
 import {
-  normalizeDialogueLibrary, DialogueRuntime, initialDialogueId, findDialogue,
+  normalizeDialogueLibrary, DialogueRuntime, initialDialogueId, findDialogue, normalizeDialogueLocale,
 } from '../core/dialogues.js';
 
 export const BLANK_MOVE_SPEED = 4.5;
@@ -158,6 +158,7 @@ export class BlankGame {
     this.actionBindings2 = defaultProjectActions2();
     this.coopEnabled = false;
     this.saveManager = new SaveManager(options.saveKey || 'probon.blank.save');
+    this._autosaveAcc = 0;
     this.inventory = {};
     // Colecciones mínimas para que las herramientas compartidas de Studio y
     // del editor funcionen sin cargar el mundo de la colonia.
@@ -194,6 +195,7 @@ export class BlankGame {
     this.scene = defaultBlankScene();
     this.ruleGraph = normalizeRuleGraphState({ nodes: [], edges: [], variables: {} });
     this.dialogueLibrary = normalizeDialogueLibrary(null);
+    this.dialogueLocale = '';
     this._dialogueRuntime = null;
     this._dialogueLocalVars = {};
     this._dialogueCursor = 0;
@@ -233,20 +235,7 @@ export class BlankGame {
     engine.addSystem('escena2d', (e, dt) => this._fixedStep(dt));
     const saved = this.saveManager.load();
     this.hadSave = !!saved;
-    if (saved) {
-      if (saved.scene) {
-        try { this.scene = normalizeBlankScene(saved.scene); } catch (err) { this.scene = defaultBlankScene(); }
-      }
-      if (typeof saved.coop === 'boolean') this.coopEnabled = saved.coop;
-      if (saved.actions2) this.actionBindings2 = normalizePlayer2Bindings(saved.actions2);
-      if (saved.dialogues) {
-        try { this.dialogueLibrary = normalizeDialogueLibrary(saved.dialogues); }
-        catch (err) { this.dialogueLibrary = normalizeDialogueLibrary(null); }
-      }
-      if (saved.dialogue && typeof saved.dialogue === 'object') {
-        this._savedDialogueState = saved.dialogue;
-      }
-    }
+    if (saved) this._applyLoadedSave(saved);
     engine.input?.setActionBindings?.(this.actionBindings, this.actionBindings2);
     engine.input?.setCoop?.(this.coopEnabled);
     this._applyBackground();
@@ -454,9 +443,11 @@ export class BlankGame {
         sb.dialogueVars = { ...graphVars };
         sb.dialogueRuntime = new DialogueRuntime(this.dialogueLibrary, {
           host: this._dialogueVariableHost(sb),
+          locale: this.dialogueLocale,
         });
       } else {
         sb.dialogueRuntime.setLibrary(this.dialogueLibrary);
+        sb.dialogueRuntime.setLocale?.(this.dialogueLocale);
       }
       return sb.dialogueRuntime;
     }
@@ -466,12 +457,23 @@ export class BlankGame {
       this._dialogueRuntime = new DialogueRuntime(this.dialogueLibrary, {
         variables: graphVars,
         host: this._dialogueVariableHost(),
+        locale: this.dialogueLocale,
       });
     } else {
       this._dialogueRuntime.setLibrary(this.dialogueLibrary);
+      this._dialogueRuntime.setLocale?.(this.dialogueLocale);
     }
     return this._dialogueRuntime;
   }
+
+  setDialogueLocale(locale) {
+    this.dialogueLocale = normalizeDialogueLocale(locale);
+    if (this._dialogueRuntime) this._dialogueRuntime.setLocale?.(this.dialogueLocale);
+    if (this.testSandbox?.dialogueRuntime) this.testSandbox.dialogueRuntime.setLocale?.(this.dialogueLocale);
+    return this.dialogueLocale;
+  }
+
+  getDialogueLocale() { return this.dialogueLocale; }
 
   startDialogue(ref = '') {
     const runtime = this._ensureDialogueRuntime();
@@ -555,8 +557,48 @@ export class BlankGame {
     return this.getDialogueState();
   }
 
+  // Comprueba si un objeto sólido de la escena se interpone entre dos puntos
+  // (para no hablar con un NPC a través de una pared).
+  _dialogueLineBlocked(active, from, to, ignoreIds) {
+    const sb = this.testSandbox;
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    for (const obj of active?.objects || []) {
+      if (!obj || obj.visible === false || ignoreIds.has(obj.id)) continue;
+      const col = obj.collider;
+      if (!col || !col.enabled || !col.solid) continue;
+      const pos = sb?.positions?.get(obj.id) || obj;
+      const ox = finite(pos.x, 0);
+      const oy = finite(pos.y, 0);
+      const hw = Math.max(0.05, finite(col.width, 1) / 2);
+      const hh = Math.max(0.05, finite(col.height, 1) / 2);
+      let t0 = 0;
+      let t1 = 1;
+      let hit = true;
+      const axes = [
+        [from.x, dx, ox - hw, ox + hw],
+        [from.y, dy, oy - hh, oy + hh],
+      ];
+      for (const [origin, delta, lo, hi] of axes) {
+        if (Math.abs(delta) < 1e-9) {
+          if (origin < lo || origin > hi) { hit = false; break; }
+          continue;
+        }
+        let a = (lo - origin) / delta;
+        let b = (hi - origin) / delta;
+        if (a > b) { const tmp = a; a = b; b = tmp; }
+        t0 = Math.max(t0, a);
+        t1 = Math.min(t1, b);
+        if (t0 > t1) { hit = false; break; }
+      }
+      if (hit && t1 >= 0 && t0 <= 1) return true;
+    }
+    return false;
+  }
+
   // Objeto visible de la escena activa con conversación asignada a menos de
-  // `maxTiles` tiles del punto indicado. El objeto controlado no cuenta.
+  // `maxTiles` tiles del punto indicado y con la línea despejada. El objeto
+  // controlado no cuenta.
   _dialogueTargetNear(x, y, maxTiles = 2) {
     const state = this._sceneState();
     const active = this._activeScene(state);
@@ -575,10 +617,17 @@ export class BlankGame {
       if (controlledId && obj.id === controlledId) continue;
       if (!findDialogue(this.dialogueLibrary, ref)) continue;
       const pos = (this.testSandbox?.positions?.get(obj.id)) || { x: finite(obj.x, 0), y: finite(obj.y, 0) };
-      const dx = finite(pos.x, 0) - px;
-      const dy = finite(pos.y, 0) - py;
+      const tx = finite(pos.x, 0);
+      const ty = finite(pos.y, 0);
+      const dx = tx - px;
+      const dy = ty - py;
       const d2 = dx * dx + dy * dy;
-      if (d2 <= bestD) { bestD = d2; best = obj; }
+      if (d2 > bestD) continue;
+      const ignore = new Set([obj.id]);
+      if (controlledId) ignore.add(controlledId);
+      if (this._dialogueLineBlocked(active, { x: px, y: py }, { x: tx, y: ty }, ignore)) continue;
+      bestD = d2;
+      best = obj;
     }
     return best;
   }
@@ -2685,6 +2734,14 @@ export class BlankGame {
     sb.input2 = { x: input2.vx, y: input2.vy, jump: input2.jumpDown };
     sb.time = Math.max(0, (Number(sb.time) || 0) + step);
     sb.steps = Math.max(0, Math.trunc(Number(sb.steps) || 0) + 1);
+    // Autoguardado periódico durante el juego completo (no en la prueba del editor).
+    if (sb.mode === 'game' && !this.studioMode && step > 0) {
+      this._autosaveAcc = (Number(this._autosaveAcc) || 0) + step;
+      if (this._autosaveAcc >= 15) {
+        this._autosaveAcc = 0;
+        this.autosave();
+      }
+    }
     if (!ctrl || step <= 0) {
       sb.jumpPrev = input1.jumpDown;
       sb.jumpPrev2 = input2.jumpDown;
@@ -2732,14 +2789,111 @@ export class BlankGame {
 
   // ---------- Guardado y API compatible con las herramientas ----------
   serialize() {
-    return {
+    const payload = {
       mode: PROJECT_MODE_BLANK,
       scene: this.getScene(),
       coop: this.coopEnabled,
       actions2: this.getPlayer2Bindings(),
       dialogues: this.getDialogues(),
+      dialogueLocale: this.dialogueLocale,
       dialogue: this.getDialogueSaveState(),
     };
+    const sb = this.testSandbox;
+    if (sb && sb.positions && typeof sb.positions.entries === 'function') {
+      const positions = {};
+      for (const [id, pos] of sb.positions) {
+        positions[id] = { x: round3(finite(pos?.x, 0), 0), y: round3(finite(pos?.y, 0), 0) };
+      }
+      if (Object.keys(positions).length) payload.positions = positions;
+      if (sb.scene?.activeSceneId) payload.activeSceneId = sb.scene.activeSceneId;
+    }
+    return payload;
+  }
+
+  _applyLoadedSave(saved) {
+    if (!saved || typeof saved !== 'object') return false;
+    if (saved.scene) {
+      try { this.scene = normalizeBlankScene(saved.scene); } catch (err) { this.scene = defaultBlankScene(); }
+      if (this.scene && saved.positions && typeof saved.positions === 'object') {
+        const scenes = Array.isArray(this.scene.scenes) ? this.scene.scenes : [];
+        if (saved.activeSceneId && scenes.some((s) => s.id === saved.activeSceneId)) {
+          this.scene.activeSceneId = saved.activeSceneId;
+        }
+        for (const scene of scenes) {
+          for (const obj of scene.objects || []) {
+            const pos = saved.positions[obj.id];
+            if (pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))) {
+              obj.x = round3(pos.x, obj.x);
+              obj.y = round3(pos.y, obj.y);
+            }
+          }
+        }
+        this.scene = normalizeBlankScene(this.scene);
+      }
+    }
+    if (typeof saved.coop === 'boolean') this.coopEnabled = saved.coop;
+    if (saved.actions2) this.actionBindings2 = normalizePlayer2Bindings(saved.actions2);
+    if (saved.dialogues) {
+      try { this.dialogueLibrary = normalizeDialogueLibrary(saved.dialogues); }
+      catch (err) { this.dialogueLibrary = normalizeDialogueLibrary(null); }
+    }
+    if (saved.dialogueLocale) this.dialogueLocale = normalizeDialogueLocale(saved.dialogueLocale);
+    if (saved.dialogue && typeof saved.dialogue === 'object') this._savedDialogueState = saved.dialogue;
+    this.hadSave = true;
+    return true;
+  }
+
+  // Guarda en una ranura manual (1-9) de la partida.
+  saveSlot(slot) {
+    if (!this.saveManager || typeof this.saveManager.saveSlot !== 'function') return false;
+    return this.saveManager.saveSlot(slot, this.serialize());
+  }
+
+  getSaveSlots() {
+    return typeof this.saveManager?.listSlots === 'function' ? this.saveManager.listSlots() : [];
+  }
+
+  loadSlot(slot) {
+    if (!this.saveManager || typeof this.saveManager.loadSlot !== 'function') return false;
+    const saved = this.saveManager.loadSlot(slot);
+    if (!saved || typeof saved !== 'object') return false;
+    this._applyLoadedSave(saved);
+    const sb = this.testSandbox;
+    if (sb) {
+      const draft = normalizeBlankScene(this.scene);
+      sb.scene = draft;
+      sb.positions = this._sandboxPositions(draft);
+      this._testPos = sb.positions;
+      sb.controlledId = draft.controlledId || this._activeScene(draft)?.controlledId || '';
+      sb.dialogueRuntime = null;
+      sb.dialogueVars = null;
+      this._startSandboxRules(sb);
+      this._dialogueRuntime = null;
+      this._dialogueLocalVars = {};
+      this._savedDialogueState = null;
+      if (saved.dialogue && typeof saved.dialogue === 'object') this.restoreDialogueState(saved.dialogue);
+    } else {
+      this._dialogueRuntime = null;
+      this._dialogueLocalVars = {};
+    }
+    this._applyBackground();
+    this._resetCamera();
+    this._syncEntities();
+    return true;
+  }
+
+  // Autoguardado: escribe la partida y rota 3 copias automáticas.
+  autosave() {
+    if (!this.saveManager) return false;
+    const data = this.serialize();
+    let ok = false;
+    if (typeof this.saveManager.save === 'function') {
+      try { ok = !!this.saveManager.save(data); } catch (err) { ok = false; }
+    }
+    if (typeof this.saveManager.saveAuto === 'function') {
+      try { this.saveManager.saveAuto(data); } catch (err) { /* copia automática opcional */ }
+    }
+    return ok;
   }
 
   save() {

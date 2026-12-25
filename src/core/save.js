@@ -86,6 +86,121 @@ export class SaveManager {
     try { this.storage.removeItem(this.key); } catch (err) { /* ignorar */ }
   }
 
+  // --- Slots y autoguardado -------------------------------------------------
+  // Hasta 9 ranuras manuales y 3 automáticas ( rotación: 1 es la más reciente ).
+  slotKey(slot) {
+    const n = Math.trunc(Number(slot));
+    if (!(n >= 1 && n <= 9)) return '';
+    return `${this.key}:slot:${n}`;
+  }
+
+  autoKey(index) {
+    return `${this.key}:auto:${Math.max(1, Math.trunc(Number(index) || 1))}`;
+  }
+
+  _readKey(key) {
+    if (!key) return null;
+    try {
+      const raw = this.storage.getItem(key);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      const migrated = this.migrate(parsed);
+      this.lastError = null;
+      return migrated;
+    } catch (err) {
+      this.lastError = String(err && err.message ? err.message : err);
+      return null;
+    }
+  }
+
+  _writeKey(key, state) {
+    if (!key) return false;
+    try {
+      const payload = { ...state, v: SAVE_VERSION, savedAt: Date.now() };
+      this.storage.setItem(key, JSON.stringify(payload));
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      this.lastError = String(err && err.message ? err.message : err);
+      return false;
+    }
+  }
+
+  saveSlot(slot, state) {
+    const key = this.slotKey(slot);
+    if (!key) {
+      this.lastError = 'El slot debe estar entre 1 y 9.';
+      return false;
+    }
+    const ok = this._writeKey(key, state);
+    if (ok) this.lastSaveAt = Date.now();
+    return ok;
+  }
+
+  loadSlot(slot) { return this._readKey(this.slotKey(slot)); }
+
+  listSlots() {
+    const out = [];
+    for (let slot = 1; slot <= 9; slot++) {
+      const key = this.slotKey(slot);
+      let exists = false;
+      let savedAt = 0;
+      try {
+        const raw = this.storage.getItem(key);
+        if (raw) {
+          exists = true;
+          try { savedAt = Number(JSON.parse(raw).savedAt) || 0; } catch (err) { savedAt = 0; }
+        }
+      } catch (err) { exists = false; }
+      out.push({ slot, exists, savedAt });
+    }
+    return out;
+  }
+
+  deleteSlot(slot) {
+    const key = this.slotKey(slot);
+    if (!key) return false;
+    try { this.storage.removeItem(key); return true; } catch (err) { return false; }
+  }
+
+  saveAuto(state, max = 3) {
+    const count = Math.max(1, Math.min(9, Math.trunc(Number(max) || 3)));
+    try {
+      for (let i = count; i > 1; i--) {
+        const prev = this.storage.getItem(this.autoKey(i - 1));
+        if (prev === null) this.storage.removeItem(this.autoKey(i));
+        else this.storage.setItem(this.autoKey(i), prev);
+      }
+      const payload = { ...state, v: SAVE_VERSION, savedAt: Date.now() };
+      this.storage.setItem(this.autoKey(1), JSON.stringify(payload));
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      this.lastError = String(err && err.message ? err.message : err);
+      return false;
+    }
+  }
+
+  loadAuto(index = 1) { return this._readKey(this.autoKey(index)); }
+
+  listAuto(max = 3) {
+    const count = Math.max(1, Math.min(9, Math.trunc(Number(max) || 3)));
+    const out = [];
+    for (let i = 1; i <= count; i++) {
+      let exists = false;
+      let savedAt = 0;
+      try {
+        const raw = this.storage.getItem(this.autoKey(i));
+        if (raw) {
+          exists = true;
+          try { savedAt = Number(JSON.parse(raw).savedAt) || 0; } catch (err) { savedAt = 0; }
+        }
+      } catch (err) { exists = false; }
+      out.push({ index: i, exists, savedAt });
+    }
+    return out;
+  }
+
   exportText(state) {
     return JSON.stringify({ ...state, v: SAVE_VERSION, savedAt: Date.now() }, null, 2);
   }

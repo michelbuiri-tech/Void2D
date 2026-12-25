@@ -65,6 +65,26 @@ export function cleanDialogueName(value, fallback = 'Conversación') {
   return cleanText(value, DIALOGUE_MAX_NAME) || fallback;
 }
 
+// Código de idioma para los textos alternativos (es, en, en-US, pt-BR…).
+export function normalizeDialogueLocale(value) {
+  const raw = String(value ?? '').trim().toLowerCase().replace('_', '-');
+  if (!raw) return '';
+  if (!/^[a-z]{2,3}(-[a-z0-9]{2,4})?$/.test(raw)) return '';
+  return raw;
+}
+
+function normalizeDialogueTranslations(raw, maxLen) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const locale = normalizeDialogueLocale(key);
+    if (!locale) continue;
+    const text = cleanText(value, maxLen);
+    if (text) out[locale] = text;
+  }
+  return Object.keys(out).length ? out : null;
+}
+
 export function normalizeDialogueOperator(value) {
   const op = String(value ?? '').trim();
   return RULE_OPERATORS.includes(op) ? op : '>=';
@@ -132,13 +152,18 @@ export function createDialogueNode(kind, id, x = 80, y = 80, extra = {}) {
   };
   if (cleanKind === 'start') return { ...base, next: '' };
   if (cleanKind === 'line') {
-    return {
+    const node = {
       ...base,
       speaker: cleanText(extra.speaker, DIALOGUE_MAX_SPEAKER) || '',
       text: cleanText(extra.text, DIALOGUE_MAX_TEXT) || '',
       portrait: cleanText(extra.portrait, 120) || '',
       next: '',
     };
+    const textI18n = normalizeDialogueTranslations(extra.textI18n ?? extra.i18n, DIALOGUE_MAX_TEXT);
+    const speakerI18n = normalizeDialogueTranslations(extra.speakerI18n, DIALOGUE_MAX_SPEAKER);
+    if (textI18n) node.textI18n = textI18n;
+    if (speakerI18n) node.speakerI18n = speakerI18n;
+    return node;
   }
   if (cleanKind === 'choice') {
     const options = [];
@@ -147,20 +172,26 @@ export function createDialogueNode(kind, id, x = 80, y = 80, extra = {}) {
     for (let i = 0; i < count; i++) {
       const src = rawOptions && rawOptions[i] && typeof rawOptions[i] === 'object' ? rawOptions[i] : {};
       const opt = defaultDialogueOption(i);
-      options.push({
+      const cleanOpt = {
         id: cleanDialogueId(src.id, opt.id),
         label: cleanText(src.label, 120) || opt.label,
         next: cleanText(src.next, 60),
         condition: normalizeDialogueCondition(src.condition),
         actions: normalizeDialogueActions(src.actions),
-      });
+      };
+      const labelI18n = normalizeDialogueTranslations(src.labelI18n, 120);
+      if (labelI18n) cleanOpt.labelI18n = labelI18n;
+      options.push(cleanOpt);
     }
     if (!options.length) options.push(defaultDialogueOption(0));
-    return {
+    const node = {
       ...base,
       text: cleanText(extra.text, 160) || '',
       options,
     };
+    const textI18n = normalizeDialogueTranslations(extra.textI18n ?? extra.i18n, 160);
+    if (textI18n) node.textI18n = textI18n;
+    return node;
   }
   if (cleanKind === 'condition') {
     return {
@@ -191,13 +222,18 @@ function normalizeDialogueNode(raw, index, usedIds) {
     return { id, kind, ...coords, next: cleanText(raw.next, 60) };
   }
   if (kind === 'line') {
-    return {
+    const node = {
       id, kind, ...coords,
       speaker: cleanText(raw.speaker, DIALOGUE_MAX_SPEAKER),
       text: cleanText(raw.text, DIALOGUE_MAX_TEXT),
       portrait: cleanText(raw.portrait, 120),
       next: cleanText(raw.next, 60),
     };
+    const textI18n = normalizeDialogueTranslations(raw.textI18n ?? raw.i18n, DIALOGUE_MAX_TEXT);
+    const speakerI18n = normalizeDialogueTranslations(raw.speakerI18n, DIALOGUE_MAX_SPEAKER);
+    if (textI18n) node.textI18n = textI18n;
+    if (speakerI18n) node.speakerI18n = speakerI18n;
+    return node;
   }
   if (kind === 'choice') {
     const options = [];
@@ -211,17 +247,23 @@ function normalizeDialogueNode(raw, index, usedIds) {
         optId = `${optId}_${n}`;
       }
       usedOptions.add(optId);
-      options.push({
+      const opt = {
         id: optId,
         label: cleanText(entry.label, 120) || `Opción ${options.length + 1}`,
         next: cleanText(entry.next, 60),
         condition: normalizeDialogueCondition(entry.condition),
         actions: normalizeDialogueActions(entry.actions),
-      });
+      };
+      const labelI18n = normalizeDialogueTranslations(entry.labelI18n, 120);
+      if (labelI18n) opt.labelI18n = labelI18n;
+      options.push(opt);
       if (options.length >= DIALOGUE_MAX_OPTIONS) break;
     }
     if (!options.length) options.push(defaultDialogueOption(0));
-    return { id, kind, ...coords, text: cleanText(raw.text, 160), options };
+    const node = { id, kind, ...coords, text: cleanText(raw.text, 160), options };
+    const textI18n = normalizeDialogueTranslations(raw.textI18n ?? raw.i18n, 160);
+    if (textI18n) node.textI18n = textI18n;
+    return node;
   }
   if (kind === 'condition') {
     return {
@@ -470,6 +512,7 @@ export class DialogueRuntime {
   constructor(library, options = {}) {
     this.library = normalizeDialogueLibrary(library);
     this.host = options.host && typeof options.host === 'object' ? options.host : null;
+    this.locale = normalizeDialogueLocale(options.locale);
     this.localVariables = {};
     if (options.variables && typeof options.variables === 'object') {
       for (const [name, value] of Object.entries(options.variables)) {
@@ -497,6 +540,50 @@ export class DialogueRuntime {
     }
     return this.library;
   }
+
+  // Texto alternativo según el idioma activo; si falta, usa el texto base.
+  _localized(defaultText, translations) {
+    const base = String(defaultText ?? '');
+    if (!this.locale || !translations || typeof translations !== 'object') return base;
+    const exact = translations[this.locale];
+    if (typeof exact === 'string' && exact) return exact;
+    const short = this.locale.split('-')[0];
+    const alt = translations[short];
+    if (typeof alt === 'string' && alt) return alt;
+    return base;
+  }
+
+  setLocale(locale) {
+    this.locale = normalizeDialogueLocale(locale);
+    if (this.active && this.nodeId && this.current) {
+      const node = this._nodeById(this.nodeId);
+      if (node) {
+        if (this.current.kind === 'line') {
+          this.current = {
+            ...this.current,
+            text: this._localized(node.text || '', node.textI18n),
+            speaker: this._localized(node.speaker || '', node.speakerI18n),
+          };
+          if (this.history.length) {
+            const last = this.history[this.history.length - 1];
+            if (last.kind === 'line') {
+              last.text = this.current.text;
+              last.speaker = this.current.speaker;
+            }
+          }
+        } else if (this.current.kind === 'choice') {
+          this.current = {
+            ...this.current,
+            text: this._localized(node.text || '', node.textI18n),
+            options: this._visibleOptions(node),
+          };
+        }
+      }
+    }
+    return this.locale;
+  }
+
+  getLocale() { return this.locale; }
 
   getVariable(name) {
     const key = cleanDialogueVariable(name, '');
@@ -569,13 +656,13 @@ export class DialogueRuntime {
       const options = this._visibleOptions(node);
       if (!options.length) { this._finish(); return true; }
       this.current = {
-        kind: 'choice', nodeId: node.id, next: '', text: node.text || '',
+        kind: 'choice', nodeId: node.id, next: '', text: this._localized(node.text || '', node.textI18n),
         speaker: '', portrait: '', options,
       };
     } else {
       this.current = {
-        kind: 'line', nodeId: node.id, next: node.next || '', text: node.text || '',
-        speaker: node.speaker || '', portrait: node.portrait || '',
+        kind: 'line', nodeId: node.id, next: node.next || '', text: this._localized(node.text || '', node.textI18n),
+        speaker: this._localized(node.speaker || '', node.speakerI18n), portrait: node.portrait || '',
         options: [],
       };
       this._logHistory({ kind: 'line', speaker: this.current.speaker || '', text: this.current.text || '' });
@@ -672,7 +759,7 @@ export class DialogueRuntime {
       if (!this._conditionOk(option.condition)) continue;
       out.push({
         index: i,
-        label: option.label || `Opción ${i + 1}`,
+        label: this._localized(option.label || `Opción ${i + 1}`, option.labelI18n),
         next: option.next || '',
         actions: option.actions || [],
       });
@@ -709,7 +796,7 @@ export class DialogueRuntime {
           kind: 'choice',
           nodeId: id,
           next: '',
-          text: node.text || '',
+          text: this._localized(node.text || '', node.textI18n),
           speaker: '',
           portrait: '',
           options,
@@ -722,8 +809,8 @@ export class DialogueRuntime {
         kind: 'line',
         nodeId: id,
         next: node.next || '',
-        text: node.text || '',
-        speaker: node.speaker || '',
+        text: this._localized(node.text || '', node.textI18n),
+        speaker: this._localized(node.speaker || '', node.speakerI18n),
         portrait: node.portrait || '',
         options: [],
       };

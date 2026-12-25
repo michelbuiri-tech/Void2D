@@ -106,6 +106,97 @@ export class ProbonAI {
       return reply('Hora del mundo ajustada en tiempo real.');
     }
 
+    // escena 2D: crear, mover, ocultar, borrar objetos y asignar diálogos
+    const scene2d = () => {
+      const state = game?.getScene?.();
+      if (!state || !Array.isArray(state.scenes) || typeof game?.updateSceneSprite !== 'function') return null;
+      const active = state.scenes.find((sc) => sc.id === state.activeSceneId) || state.scenes[0];
+      return active ? { state, active } : null;
+    };
+    const findObj2d = (ref) => {
+      const ctx = scene2d();
+      if (!ctx) return null;
+      const key = String(ref || '').trim().toLowerCase().replace(/^["«']+|["»']+$/g, '').replace(/^el\s+|^la\s+/, '');
+      if (!key) return null;
+      const list = ctx.active.objects || [];
+      return list.find((o) => String(o.id).toLowerCase() === key)
+        || list.find((o) => String(o.name || '').toLowerCase() === key)
+        || list.find((o) => String(o.name || '').toLowerCase().includes(key))
+        || null;
+    };
+    if (scene2d()) {
+      const moveMatch = text.match(/(?:mueve|mover|coloca|colocar|pon|poner)\s+(?:el\s+|la\s+)?(?:objeto\s+|sprite\s+)?(.+?)\s+(?:a|en)\s+(-?\d+(?:[.,]\d+)?)\s*[, ]\s*(-?\d+(?:[.,]\d+)?)\s*$/i);
+      if (moveMatch) {
+        const obj = findObj2d(moveMatch[1]);
+        if (obj) {
+          const x = Number(moveMatch[2].replace(',', '.'));
+          const y = Number(moveMatch[3].replace(',', '.'));
+          const updated = game.updateSceneSprite(obj.id, { x, y });
+          if (updated) {
+            say(`escena 2D → «${obj.name}» a (${updated.x}, ${updated.y})`);
+            return reply(`He movido «${obj.name}» a (${updated.x}, ${updated.y}) en la escena 2D.`);
+          }
+        }
+      }
+      if (/(?:borra|borrar|quita|quitar|elimina|eliminar)/.test(s) && !s.includes('nodo')) {
+        const m = text.match(/(?:borra|borrar|quita|quitar|elimina|eliminar)\s+(?:el\s+|la\s+)?(?:objeto\s+|sprite\s+)?(.+)$/i);
+        const obj = m ? findObj2d(m[1]) : null;
+        if (obj && game.removeSceneSprite(obj.id)) {
+          say(`escena 2D → «${obj.name}» borrado`);
+          return reply(`He borrado «${obj.name}» de la escena 2D.`);
+        }
+      }
+      if (/(?:oculta|ocultar|esconde|esconder)/.test(s)) {
+        const m = text.match(/(?:oculta|ocultar|esconde|esconder)\s+(?:el\s+|la\s+)?(?:objeto\s+|sprite\s+)?(.+)$/i);
+        const obj = m ? findObj2d(m[1]) : null;
+        if (obj && game.updateSceneSprite(obj.id, { visible: false })) {
+          say(`escena 2D → «${obj.name}» oculto`);
+          return reply(`He ocultado «${obj.name}» en la escena 2D.`);
+        }
+      }
+      if (/(?:muestra|mostrar|enseña)/.test(s)) {
+        const m = text.match(/(?:muestra|mostrar|enseña)\s+(?:el\s+|la\s+)?(?:objeto\s+|sprite\s+)?(.+)$/i);
+        const obj = m ? findObj2d(m[1]) : null;
+        if (obj && game.updateSceneSprite(obj.id, { visible: true })) {
+          say(`escena 2D → «${obj.name}» visible`);
+          return reply(`He mostrado «${obj.name}» en la escena 2D.`);
+        }
+      }
+      if (/(?:di[aá]logo)/.test(s) && /(?:asigna|pon|añade|anade|dale)/.test(s)) {
+        const m = text.match(/di[aá]logo\s+["«']?([\w-]+)["»']?\s+(?:a|al|en)\s+(.+)$/i);
+        const obj = m ? findObj2d(m[2]) : null;
+        const dlg = m ? (game.getDialogues?.().dialogues || []).find((d) => d.id === m[1] || String(d.name).toLowerCase() === m[1].toLowerCase()) : null;
+        if (obj && dlg && game.updateSceneSprite(obj.id, { dialogue: dlg.id })) {
+          say(`escena 2D → «${obj.name}» abre «${dlg.name}»`);
+          return reply(`He asignado la conversación «${dlg.name}» a «${obj.name}»: se abrirá al interactuar cerca.`);
+        }
+      }
+      if (/(?:crea|crear|añade|anade|nuevo|nueva|coloca)/.test(s) && /(?:objeto|sprite|npc|enemigo)/.test(s)) {
+        const ctrl = game.controlledSprite?.();
+        const frames = this.editor?.getImportedFrameNames?.() || [];
+        const frameMatch = text.match(/(?:objeto|sprite|npc|enemigo)\s+(?:con\s+frame\s+|frame\s+)?["«']?([\w.-]+)["»']?/i);
+        const coords = text.match(/(?:en|a)\s+(-?\d+(?:[.,]\d+)?)\s*[, ]\s*(-?\d+(?:[.,]\d+)?)\s*$/i);
+        let frame = ctrl?.frame || frames[0] || '';
+        if (frameMatch && frameMatch[1]) {
+          const candidate = frameMatch[1];
+          const lower = candidate.toLowerCase();
+          if (!['en', 'a', 'con', 'un', 'una', 'el', 'la', 'nuevo', 'nueva', 'que', 'y'].includes(lower)) {
+            if (candidate === ctrl?.frame || frames.includes(candidate)) frame = candidate;
+          }
+        }
+        const x = coords ? Number(coords[1].replace(',', '.')) : (Number(ctrl?.x) || 0) + 1;
+        const y = coords ? Number(coords[2].replace(',', '.')) : (Number(ctrl?.y) || 0);
+        let created = frame ? game.addSceneSprite(frame, { x, y }) : null;
+        if (!created && ctrl?.frame) created = game.addSceneSprite(ctrl.frame, { x, y });
+        if (created) {
+          const nameMatch2 = text.match(/llamad[oa]\s+["«']?([^"»']+)["»']?/i);
+          if (nameMatch2) game.updateSceneSprite(created.id, { name: nameMatch2[1].trim().slice(0, 40) });
+          say(`escena 2D → objeto creado en (${x}, ${y})`);
+          return reply(`He creado el objeto «${nameMatch2 ? nameMatch2[1].trim() : created.name}» en (${x}, ${y}) con el frame «${created.frame || frame}».`);
+        }
+      }
+    }
+
     // entidades
     if (s.includes('colono') && (s.includes('crea') || s.includes('añade') || s.includes('spawn') || s.includes('nuevo'))) {
       if (game) {

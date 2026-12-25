@@ -168,12 +168,22 @@ import {
   searchConsoleCommands, splitConsoleArgs,
 } from '../editor/console-commands.js';
 import { createMirroredStorage } from '../core/idb-store.js';
+import { createAssetStore } from '../core/asset-store.js';
 import {
   removeBackground, extractRgbaRegion, pasteRgbaRegion, rgbDistance, hexToRgb,
 } from '../core/image-tools.js';
 import { LiquidSystem, LIQUID_STATES, normalizeLiquidTable } from '../core/liquids.js';
 import { AnimStateMachine, normalizeAnimMachine } from '../core/anim-state-machine.js';
 import { AudioSystem } from '../audio/audio.js';
+import {
+  BehaviorTree, createBehaviorTree, normalizeBehaviorTree, FlowField,
+  separationVector, steerWithAvoidance,
+} from '../core/npc-ai.js';
+import {
+  createHeadlessSession, runHeadlessProject, recordHeadlessReplay, runHeadlessReplay, hashSimulation,
+} from '../core/headless.js';
+import { Optimizer, detectMobileProfile, MOBILE_PROFILES } from '../core/optimizer.js';
+import { ProbonAI } from '../studio/probon-ai.js';
 
 function memoryStorage() {
   const m = new Map();
@@ -328,12 +338,17 @@ function blankExportFakeEngine() {
   return { engine, ecs, registered, get atlasRefreshes() { return atlasRefreshes; } };
 }
 
+// Marca devuelta por las pruebas que necesitan navegador (DOM) cuando corren
+// en Node: el ejecutor las cuenta como omitidas, no como correctas.
+export const SKIPPED = Symbol('prueba-omitida');
+
 export function runTests(engine = null, game = null) {
   const results = [];
   const test = (name, fn) => {
     try {
       const res = fn();
-      if (res === true || res === undefined) results.push({ name, ok: true });
+      if (res === SKIPPED) results.push({ name, ok: true, skipped: true });
+      else if (res === true || res === undefined) results.push({ name, ok: true });
       else results.push({ name, ok: false, message: String(res) });
     } catch (err) {
       results.push({ name, ok: false, message: err && err.message ? err.message : String(err) });
@@ -680,7 +695,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('riglab: hornear a hoja genera cuadrícula con 4 y 8 direcciones a su FPS', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const rig = new RigLab();
     const clip = rig.currentClip();
     if (!clip) return 'falta el clip por defecto del RigLab';
@@ -806,7 +821,7 @@ export function runTests(engine = null, game = null) {
     const leaf = { type: 'label', text: 'Hoja' };
     const wrapped = ui.appendImageNode(leaf, dropNode);
     if (wrapped.path !== '0.1' || wrapped.layout.children[0] !== leaf || wrapped.layout.children[1] !== dropNode) return 'un layout hoja no se envolvió para añadir la imagen';
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
 
     const host = document.createElement('div');
     host.style.display = 'none';
@@ -990,7 +1005,7 @@ export function runTests(engine = null, game = null) {
     if (!installer.canInstall() || prevented !== 1) return 'beforeinstallprompt no habilitó la instalación PWA';
     installer.prompt();
     if (prompted !== 1 || !installer.isInstalled()) return 'la instalación PWA no llamó al diálogo del navegador';
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     // Panel Ajustes → App: pasos en móvil, enlace APK y avisos de certificado.
     const host = document.createElement('div');
     host.innerHTML = appInstallSectionHtml();
@@ -1047,7 +1062,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('cuadrícula PNG: vista previa, atlas, galería, sprite en vivo y proyecto', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const png = document.createElement('canvas');
     png.width = png.height = 64;
     const ctx = png.getContext('2d');
@@ -1095,7 +1110,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('atlas multipágina: las vistas previas de hojas recortan cada frame de su página', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const atlas = createAtlas();
     const makeSheet = (prefix, color) => {
       const img = document.createElement('canvas');
@@ -1168,7 +1183,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('atlas multipágina: dos hojas se reparten y reimportar conserva referencias', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const atlas = createAtlas();
     const baseFrames = Object.keys(atlas.frames).length;
     const baseStats = atlas.stats();
@@ -1229,7 +1244,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('atlas multipágina: guardar y reabrir conserva las hojas y cambiar de proyecto libera páginas', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const makeSheet = (prefix, color) => {
       const img = document.createElement('canvas');
       img.width = img.height = 400;
@@ -1349,7 +1364,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('atlas multipágina: la interfaz informa páginas ocupadas y memoria', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const atlas = createAtlas();
     const img = document.createElement('canvas');
     img.width = img.height = 400;
@@ -1517,7 +1532,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('editor de scripts: depurador con puntos de interrupción, pila, locales y reanudación tras corregir', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const code = [
       'fn puntuar(aciertos, bonus) {',
       '  let total = aciertos * 10;',
@@ -1648,7 +1663,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('fuentes SDF: tipografía, escalado nítido y glifos ausentes', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const font = SDFFont.fromTypeface({ id: 'test_mono', family: 'monospace', baseSize: 24, charset: 'AB 1ñ' });
     if (!font.hasGlyph('A') || !font.hasGlyph('ñ') || !font.hasGlyph(' ')) return 'faltan glifos en la fuente SDF';
     if (!(font.atlasWidth > 0 && font.atlasHeight > 0)) return 'atlas SDF vacío';
@@ -1676,7 +1691,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('fuentes SDF: PNG de glifos, nodos label/button y estado del proyecto', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const sheet = document.createElement('canvas');
     sheet.width = 64; sheet.height = 32;
     const sctx = sheet.getContext('2d');
@@ -1728,7 +1743,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('galería pixel: capas con visibilidad y opacidad', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const g = new PixelGallery({});
     if (g.layers.length !== 1 || g.frames.length !== 4 || g.frames[0].cels.length !== 1) return 'estado inicial de galería inesperado';
     g.addLayer();
@@ -1764,7 +1779,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('galería pixel: huesos con pesos, timelines, animación y proyecto', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const g = new PixelGallery({});
     const bone = g.addBone();
     if (g.bones.length !== 1 || g.currentBone !== 0 || g.tool !== 'weight') return 'el hueso no se añadió con la herramienta Peso';
@@ -4417,7 +4432,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('proyectos: pantalla de elegir, crear, abrir, borrar e importar', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const lib = new ProjectLibrary({ storage: memoryStorage(), session: memoryStorage() });
     lib.create({ name: 'Casa' }, { name: 'Casa' });
     lib.create({ name: 'Proyecto 2' }, { name: 'Proyecto 2' });
@@ -5078,7 +5093,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: árbol de escenas y objetos jerárquicos en el panel Escena', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -5317,7 +5332,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: prefabs en el panel Escena con inspector, aplicar y revertir', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -5638,7 +5653,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('grafo de Studio: muestra conexiones inválidas y resalta los nodos activos', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -6422,7 +6437,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('inicio: pantalla amigable con botones grandes para todo el motor', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const calls = [];
     const hub = new HomeHub({
       onPlay: () => calls.push('play'),
@@ -6557,7 +6572,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('inicio: muestra las estadísticas del proyecto y pide confirmación para ponerlas a cero', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     let resetCalls = 0;
     const zeros = {
       session: { daysSurvived: 0, enemiesDefeated: 0, itemsCrafted: 0, resourcesCollected: 0, timePlayed: 0 },
@@ -6593,7 +6608,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('perfil del editor: muestra las estadísticas del proyecto y confirma la puesta a cero', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -6771,7 +6786,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: barra de pruebas con Probar, Pausar, Avanzar un paso y Detener aislados', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const makeEngine = () => {
       const ecs = new ECS(64);
       ecs.defineComponent('transform', { x: ['i32', 0], y: ['i32', 0], rot: ['u16', 0] });
@@ -6963,7 +6978,7 @@ export function runTests(engine = null, game = null) {
     restored.applyScene(savedData.scene);
     const restoredObj = restored.getScene().scenes[0].objects.find((o) => o.id === hero.id);
     if (!restoredObj || restoredObj.character.mode !== 'platformer' || restoredObj.character.jump !== 11 || !restoredObj.collider.solid || restoredObj.cameraFollow.smooth !== 4) return 'al recargar se perdieron los componentes del personaje';
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -7290,7 +7305,7 @@ export function runTests(engine = null, game = null) {
     const updated = blank.updateActionBinding('jump', { keys: ['KeyK'] });
     if (!updated || updated.jump.keys.join(',') !== 'KeyK' || blank.updateActionBinding('salto', {}) !== null) return 'actualizar una acción no conservó las demás o aceptó una acción desconocida';
     if (blank.getActionBindings().left.keys.join(',') !== 'KeyQ') return 'actualizar una acción perdió las demás';
-    if (typeof window === 'undefined') return true;
+    if (typeof window === 'undefined') return SKIPPED;
     const input = new Input(null);
     try {
       input.setActionBindings(next);
@@ -7524,7 +7539,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: panel de recursos con carpetas, búsqueda, miniaturas y borrado con sustitución', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -8059,7 +8074,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: Exportar juego ofrece el proyecto Android configurable', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const studio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Isla de Prueba',
       root: null,
@@ -8310,7 +8325,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: Exportar juego ofrece el proyecto iOS configurable', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const studio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Isla de Prueba',
       root: null,
@@ -8531,7 +8546,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('studio: Exportar juego ofrece el proyecto de escritorio configurable', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const studio = Object.assign(Object.create(Studio.prototype), {
       projectName: 'Isla de Prueba',
       root: null,
@@ -8768,7 +8783,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('perfil del editor: sesión de rendimiento, exportar y comparar informes por dispositivo', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const host = document.createElement('div');
     host.style.display = 'none';
     document.body.appendChild(host);
@@ -9112,7 +9127,7 @@ export function runTests(engine = null, game = null) {
     puzzleNode.config.dy = puzzleRule.expected;
     if (!learnRuleSatisfied('puzzle', puzzleCheck.graph)) return 'la comprobación de la guía no detecta la puerta modificada';
 
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const calls = [];
     const guide = new LearnGuide({
       onPickGame: (id) => calls.push(`pick:${id}`),
@@ -10912,7 +10927,7 @@ export function runTests(engine = null, game = null) {
   });
 
   test('panel de diálogo: cursor resaltado, registro desplegable y teclado', () => {
-    if (typeof document === 'undefined') return true;
+    if (typeof document === 'undefined') return SKIPPED;
     const container = document.createElement('div');
     document.body.appendChild(container);
     let panel = null;
@@ -10966,6 +10981,378 @@ export function runTests(engine = null, game = null) {
       if (panel) panel.destroy();
       container.remove();
     }
+  });
+
+  test('recursos aparte: imágenes fuera del JSON del proyecto y copias con recursos', () => {
+    const png = 'data:image/png;base64,' + 'A'.repeat(400);
+    const memBackend = () => {
+      const m = new Map();
+      return {
+        m,
+        getAll: async () => [...m.entries()],
+        set: async (k, v) => { m.set(k, v); },
+        del: async (k) => { m.delete(k); },
+      };
+    };
+    const assets = createAssetStore(memBackend());
+    const storage = memoryStorage();
+    storage.assets = assets;
+    const store = new ProjectStore({ storage });
+    const project = {
+      name: 'Con imagen',
+      atlasImports: [{ name: 'hoja', imageDataURL: png, jsonText: '{}' }],
+      resources: { items: [{ id: 'img_1', dataUrl: png }] },
+    };
+    store.save(project);
+    const raw = storage.getItem('probon.project.v1');
+    if (!raw || raw.includes('data:image/png')) return 'el JSON guardado sigue llevando la imagen en base64';
+    if (!raw.includes('asset:')) return 'el JSON no guarda la referencia del recurso';
+    if (project.atlasImports[0].imageDataURL !== png) return 'guardar modificó el proyecto en memoria';
+    const rawObj = JSON.parse(raw);
+    if (!assets.get(rawObj.atlasImports[0].imageDataURL)) return 'el almacén de recursos no tiene la imagen';
+    if (assets.stats().writes < 1) return 'el recurso no se encoló para guardarse en binario';
+    const loaded = store.load();
+    if (loaded.atlasImports[0].imageDataURL !== png || loaded.resources.items[0].dataUrl !== png) return 'cargar no recuperó las imágenes';
+    const vs = new VersionStore({ storage });
+    vs.save([{ id: 'v1', project: { atlasImports: [{ imageDataURL: png }] } }]);
+    const rawV = storage.getItem('probon.project.versions');
+    if (!rawV || rawV.includes('data:image/png')) return 'las versiones siguen guardando la imagen en base64';
+    if (vs.list()[0].project.atlasImports[0].imageDataURL !== png) return 'las versiones no recuperaron la imagen';
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const entry = lib.create({ name: 'Copia con imagen', mode: 'blank', atlasImports: [{ imageDataURL: png, jsonText: '{}' }] }, { name: 'Copia con imagen', mode: 'blank' });
+    if (!entry) return 'no se creó el proyecto con imagen';
+    const backup = lib.createBackup();
+    if (!backup || !backup.assets || !Object.keys(backup.assets).length) return 'la copia no incluye los recursos aparte';
+    const otherStorage = memoryStorage();
+    otherStorage.assets = createAssetStore(memBackend());
+    const other = new ProjectLibrary({ storage: otherStorage, session: memoryStorage() });
+    if (!other.importBackup(JSON.parse(JSON.stringify(backup)), 'replace')) return `no se importó la copia con recursos: ${other.lastError}`;
+    const imported = other.load(other.list()[0].id);
+    if (!imported || imported.atlasImports[0].imageDataURL !== png) return 'la copia importada perdió la imagen';
+    return true;
+  });
+
+  test('diálogo por objeto: una pared sólida en medio bloquea la conversación', () => {
+    const lib = normalizeDialogueLibrary({ dialogues: [{
+      id: 'dlg_pared', name: 'Pared', startOnPlay: false,
+      nodes: [
+        { id: 's', kind: 'start', next: 'l' },
+        { id: 'l', kind: 'line', speaker: 'Npc', text: 'Hola', next: '' },
+      ],
+    }] });
+    const play = (withWall, wallVisible) => {
+      const game = new BlankGame({ saveKey: `probon.test.dialogue.wall.${withWall ? 1 : 0}${wallVisible ? 1 : 0}` });
+      game.saveManager = { load: () => null, save: () => true, lastError: null };
+      const fake = blankExportFakeEngine();
+      fake.engine.atlas.frames.hero = { id: 80, w: 16, h: 16 };
+      fake.engine.atlas.frames.npc = { id: 81, w: 16, h: 16 };
+      let interact = false;
+      fake.engine.input.isDown = (action) => action === 'interact' && interact;
+      game.setup(fake.engine);
+      game.addSceneSprite('hero', { x: 2, y: 2 });
+      const npc = game.addSceneSprite('npc', { x: 4, y: 2 });
+      game.setDialogues(lib);
+      game.updateSceneSprite(npc.id, { dialogue: 'dlg_pared' });
+      if (withWall) {
+        const wall = game.addSceneSprite('hero', { x: 3, y: 2 });
+        game.updateSceneSprite(wall.id, {
+          name: 'Pared', collider: { enabled: true, solid: true, width: 0.5, height: 2 }, visible: wallVisible,
+        });
+      }
+      if (!game.startTest()) return false;
+      interact = true;
+      game.stepTestSandbox(1 / 60);
+      const opened = game.getDialogueState().active;
+      game.stopTest();
+      return opened;
+    };
+    if (!play(false, true)) return 'sin pared no se abrió el diálogo a dos tiles';
+    if (play(true, true)) return 'la pared sólida no bloqueó el diálogo';
+    if (!play(true, false)) return 'una pared oculta no debería bloquear';
+    return true;
+  });
+
+  test('diálogos en varios idiomas: textos y respuestas traducidos con respaldo', () => {
+    const lib = normalizeDialogueLibrary({ dialogues: [{
+      id: 'dlg_i18n', name: 'Idiomas', startOnPlay: false,
+      nodes: [
+        { id: 's', kind: 'start', next: 'l1' },
+        {
+          id: 'l1', kind: 'line', speaker: 'Anciano', text: 'Hola',
+          textI18n: { en: 'Hello', 'en-US': 'Hi there', es: 'Hola' }, speakerI18n: { en: 'Elder' }, next: 'c1',
+        },
+        {
+          id: 'c1', kind: 'choice', text: '¿Qué haces?', textI18n: { en: 'What do you do?' }, options: [
+            { id: 'o1', label: 'Comer', labelI18n: { en: 'Eat' }, next: 'l2' },
+            { id: 'o2', label: 'Dormir', labelI18n: { en: 'Sleep' }, next: 'l2' },
+          ],
+        },
+        { id: 'l2', kind: 'line', speaker: 'Anciano', text: 'Hecho', textI18n: { en: 'Done' }, next: '' },
+      ],
+    }] });
+    const node = lib.dialogues[0].nodes.find((n) => n.id === 'l1');
+    if (!node.textI18n || node.textI18n.en !== 'Hello' || node.speakerI18n.en !== 'Elder') return 'la normalización perdió las traducciones';
+    const rt = new DialogueRuntime(lib, { locale: 'en' });
+    let st = rt.start('dlg_i18n');
+    if (st.text !== 'Hello' || st.speaker !== 'Elder') return 'el idioma inglés no se aplicó a la línea';
+    rt.setLocale('en-US');
+    st = rt.getState();
+    if (st.text !== 'Hi there' || st.speaker !== 'Elder') return 'la variante regional no se aplicó';
+    rt.setLocale('fr');
+    st = rt.getState();
+    if (st.text !== 'Hola' || st.speaker !== 'Anciano') return 'sin traducción no cayó al texto base';
+    rt.setLocale('en');
+    st = rt.advance();
+    if (st.text !== 'What do you do?' || st.options[0].label !== 'Eat' || st.options[1].label !== 'Sleep') return 'la elección no se tradujo';
+    st = rt.choose(0);
+    if (st.text !== 'Done') return 'la siguiente línea no se tradujo';
+    rt.setLocale('es');
+    if (rt.getState().text !== 'Hecho') return 'cambiar de idioma en vivo no retradujo la línea actual';
+    const game = new BlankGame({ saveKey: 'probon.test.i18n' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    const fake = blankExportFakeEngine();
+    fake.engine.atlas.frames.hero = { id: 92, w: 16, h: 16 };
+    game.setup(fake.engine);
+    game.addSceneSprite('hero', { x: 1, y: 1 });
+    game.setDialogues(lib);
+    if (game.setDialogueLocale('en') !== 'en') return 'setDialogueLocale no acepta el código';
+    if (!game.startTest()) return 'no arrancó la prueba de idiomas';
+    const st2 = game.startDialogue('dlg_i18n');
+    if (st2.text !== 'Hello' || st2.speaker !== 'Elder') return 'BlankGame no usó el idioma configurado';
+    game.setDialogueLocale('es');
+    if (game.getDialogueState().text !== 'Hola') return 'cambiar de idioma en BlankGame no retradujo el diálogo activo';
+    game.stopTest();
+    return true;
+  });
+
+  test('guardado: slots, autoguardado y copias automáticas del proyecto', () => {
+    const storage = memoryStorage();
+    const sm = new SaveManager('probon.test.slots', storage);
+    if (!sm.saveSlot(2, { scene: { version: 2 }, steps: 5 })) return 'no se guardó el slot 2';
+    if (sm.saveSlot(0, {}) || sm.saveSlot(10, {})) return 'aceptó slots fuera de 1-9';
+    const slots = sm.listSlots();
+    if (slots.length !== 9 || !slots[1].exists || slots[1].savedAt <= 0 || slots[0].exists) return 'listSlots no refleja las ranuras';
+    const loadedSlot = sm.loadSlot(2);
+    if (!loadedSlot || loadedSlot.steps !== 5) return 'loadSlot no recuperó el estado';
+    if (!sm.deleteSlot(2) || sm.loadSlot(2)) return 'deleteSlot no borró la ranura';
+    sm.saveAuto({ n: 1 });
+    sm.saveAuto({ n: 2 });
+    sm.saveAuto({ n: 3 });
+    sm.saveAuto({ n: 4 });
+    if (sm.loadAuto(1).n !== 4 || sm.loadAuto(2).n !== 3 || sm.loadAuto(3).n !== 2) return 'saveAuto no rota las 3 copias';
+    if (sm.loadAuto(4)) return 'saveAuto dejó más de 3 copias';
+    const g = new BlankGame({ saveKey: 'probon.test.slots.game' });
+    g.saveManager = new SaveManager('probon.test.slots.game', storage);
+    const fake = blankExportFakeEngine();
+    fake.engine.atlas.frames.hero = { id: 91, w: 16, h: 16 };
+    g.setup(fake.engine);
+    g.addSceneSprite('hero', { x: 1, y: 1 });
+    if (!g.startTest()) return 'no arrancó la prueba de slots';
+    g.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    if (!g.saveSlot(1)) return 'BlankGame no guardó en el slot 1';
+    if (!g.getSaveSlots()[0].exists) return 'getSaveSlots no ve el slot guardado';
+    const heroId = g.controlledSprite().id;
+    const posSaved = g.testPosition(heroId);
+    g.stepTestSandbox(1 / 60, { x: 1, y: 0, jump: false });
+    if (!g.loadSlot(1)) return 'loadSlot no cargó el slot';
+    const posReloaded = g.testPosition(heroId);
+    if (!posReloaded || Math.abs(posReloaded.x - posSaved.x) > 0.001) return 'loadSlot no restauró la posición guardada';
+    if (!g.autosave()) return 'autosave no guardó la partida';
+    if (!g.saveManager.loadAuto(1)) return 'autosave no creó la copia automática';
+    g.stopTest();
+    const lib = new ProjectLibrary({ storage, session: memoryStorage() });
+    const p = lib.create({ name: 'Auto', data: { v: 1 } }, { name: 'Auto' });
+    lib.save(p.id, { name: 'Auto', data: { v: 2 } });
+    lib.save(p.id, { name: 'Auto', data: { v: 3 } });
+    const autos = lib.listAutoBackups(p.id);
+    if (!autos[0].exists || !autos[1].exists) return 'el guardado no creó copias automáticas';
+    if (!lib.restoreAutoBackup(p.id, 1)) return 'no se restauró la copia automática';
+    if (lib.load(p.id).data.v !== 2) return 'la copia automática restaurada no es la anterior';
+    if (!lib.remove(p.id)) return 'no se pudo borrar el proyecto';
+    for (let i = 1; i <= 3; i++) {
+      if (storage.getItem(lib.autoBackupKey(p.id, i)) !== null) return 'borrar el proyecto dejó copias automáticas';
+    }
+    return true;
+  });
+
+  test('IA de NPC: árbol de comportamiento, flow field y evitación de choques', () => {
+    const log = [];
+    const tree = createBehaviorTree({
+      type: 'selector',
+      children: [
+        {
+          type: 'sequence',
+          children: [
+            { type: 'condition', test: 'veEnemigo' },
+            { type: 'action', run: 'perseguir' },
+          ],
+        },
+        { type: 'action', run: 'patrullar' },
+      ],
+    }, {
+      conditions: { veEnemigo: (ctx) => !!ctx.enemigo },
+      actions: {
+        perseguir: (ctx) => { log.push(`perseguir:${ctx.enemigo}`); return true; },
+        patrullar: () => { log.push('patrullar'); return true; },
+      },
+    });
+    if (!tree.valid) return 'el árbol de comportamiento no se normalizó';
+    if (!tree.tick({ enemigo: '' }) || log[0] !== 'patrullar') return 'sin enemigo no patrulló';
+    if (!tree.tick({ enemigo: 'jugador' }) || log[1] !== 'perseguir:jugador') return 'con enemigo no persiguió';
+    if (tree.lastAction !== 'perseguir') return 'lastAction no reflejó la acción ejecutada';
+    const normalized = normalizeBehaviorTree({ type: 'selector', children: [{ type: 'condition', test: 'x' }, { type: 'mover' }] });
+    if (!normalized || normalized.children.length !== 1) return 'la normalización no descartó el nodo inválido';
+    const field = new FlowField(5, 5);
+    const blocked = (x, y) => x === 2 && y < 4;
+    field.compute(4, 0, blocked);
+    if (field.distanceAt(4, 0) !== 0) return 'el objetivo debe tener distancia 0';
+    const dir0 = field.directionAt(0, 0);
+    if (!(dir0.x > 0)) return 'la dirección no avanza hacia el objetivo';
+    if (!(field.distanceAt(0, 0) > field.distanceAt(2, 4))) return 'el flow field no rodeó el muro';
+    if (field.distanceAt(2, 0) !== -1) return 'una celda bloqueada no debe tener distancia';
+    const dirGap = field.directionAt(2, 4);
+    if (dirGap.x === 0 && dirGap.y === 0) return 'dirección inválida junto al hueco del muro';
+    const sep = separationVector(0, 0, [{ x: 0.2, y: 0 }], 1);
+    if (!(sep.x < 0)) return 'la separación no aleja al agente';
+    const steer = steerWithAvoidance(1, 0, { x: 0, y: 0 }, [{ x: 0, y: 0.1 }], { radius: 1, weight: 1 });
+    if (!(steer.x > 0 && steer.y < 0)) return 'la dirección combinada no esquiva al vecino';
+    const sepZero = separationVector(0, 0, [{ x: 0, y: 0 }, { x: 0, y: 0 }], 1);
+    if (sepZero.x === 0 && sepZero.y === 0) return 'dos agentes en el mismo punto deben separarse';
+    return true;
+  });
+
+  test('headless: ejecución sin navegador, hash determinista y replay exacto', () => {
+    const project = {
+      name: 'Headless', seed: 1337,
+      blankScene: {
+        version: 2, initialSceneId: 'scene_1', activeSceneId: 'scene_1', prefabs: [],
+        scenes: [{
+          id: 'scene_1', name: 'Inicio', background: '#0b2033', camera: { x: 0, y: 0, zoom: 1.5 }, controlledId: 'sprite_1',
+          objects: [
+            { id: 'sprite_1', name: 'Héroe', frame: 'hero', parentId: '', visible: true, order: 0, x: 1, y: 1, rotation: 0 },
+            { id: 'sprite_2', name: 'Meta', frame: 'meta', parentId: '', visible: true, order: 1, x: 5, y: 1, rotation: 0 },
+          ],
+        }],
+      },
+      dialogues: { version: 1, dialogues: [] },
+      graph: { nodes: [], edges: [], variables: { puntos: 3 } },
+      actions: defaultProjectActions(),
+    };
+    if (typeof hashSimulation('abc') !== 'string' || hashSimulation('abc').length !== 16) return 'hashSimulation no devuelve 16 hex';
+    const a = runHeadlessProject(project, { steps: 30, hold: { right: true } });
+    const b = runHeadlessProject(project, { steps: 30, hold: { right: true } });
+    if (!a.hash || a.hash !== b.hash) return 'dos ejecuciones iguales dieron hashes distintos';
+    if (a.state.steps !== 30) return 'no contó los pasos';
+    const pos = a.state.positions.sprite_1;
+    if (!pos || !(pos.x > 1)) return 'el jugador no se movió con la entrada mantenida';
+    const c = runHeadlessProject(project, { steps: 30, hold: { left: true } });
+    if (c.hash === a.hash) return 'una entrada distinta no cambió el hash';
+    const inputs = Array.from({ length: 20 }, (_, i) => ({ right: i < 10, left: i >= 10, jump: i === 5 }));
+    const record = recordHeadlessReplay(project, inputs, { dt: 1 / 60 });
+    if (!record.hash || record.steps !== 20) return 'la grabación no guardó entradas y hash';
+    const replay = runHeadlessReplay({ ...record, project });
+    if (!replay.ok || replay.hash !== record.hash) return 'el replay no coincidió con la grabación';
+    const tampered = inputs.map((entry, i) => (i === 3 ? { ...entry, right: false, left: true } : entry));
+    const replayBad = runHeadlessReplay({ ...record, project, inputs: tampered });
+    if (replayBad.ok) return 'un replay alterado no debería coincidir';
+    const session = createHeadlessSession(project);
+    const snap = session.step({ interact: true });
+    if (!snap || !snap.hash) return 'la sesión headless no devolvió snapshot';
+    session.close();
+    return true;
+  });
+
+  test('perfiles de rendimiento móvil: detección por memoria y núcleos y aplicación', () => {
+    if (detectMobileProfile({ mobile: true, memoryGB: 2, cores: 4 }) !== 'low') return 'un móvil básico debería usar el perfil bajo';
+    if (detectMobileProfile({ mobile: true, memoryGB: 4, cores: 6 }) !== 'medium') return 'un móvil medio debería usar el perfil medio';
+    if (detectMobileProfile({ mobile: true, memoryGB: 8, cores: 8 }) !== 'high') return 'un móvil alto debería usar el perfil alto';
+    if (detectMobileProfile({ platform: 'linux', cores: 4, memoryGB: 2 }) !== 'high') return 'un equipo de escritorio no debería usar perfil móvil';
+    if (!MOBILE_PROFILES.low || MOBILE_PROFILES.low.quality !== 'low') return 'faltan los perfiles móviles';
+    const calls = { quality: '', lights: 0, radius: 0 };
+    const engine = {
+      renderer: { setQuality: (q) => { calls.quality = q; }, setLightBudget: (n) => { calls.lights = n; } },
+      stream: { setRadius: (r) => { calls.radius = r; }, stats: { loaded: 0 } },
+      particles: { maxParticles: 0 },
+      profiler: { report: () => ({ frameAvg: 16.7, frameP95: 16.7, frameMax: 16.7, memoryMB: 0, systems: [] }) },
+      fps: 60, ecs: { aliveCount: 0, query: () => [] }, renderer2: null,
+    };
+    engine.renderer.drawCalls = 1;
+    engine.renderer.visibleSpriteCount = 10;
+    const game = { cameraZoom: 1.55 };
+    const opt = new Optimizer({ auto: false });
+    const res = opt.applyMobileProfile(engine, game, { mobile: true, memoryGB: 2, cores: 4 });
+    if (!res || res.profile !== 'low' || calls.quality !== 'low' || calls.lights !== 4 || calls.radius !== 2) return 'el perfil móvil no aplicó los ajustes';
+    if (engine.particles.maxParticles !== 520 || Math.abs(game.cameraZoom - 1.35) > 0.001) return 'el perfil móvil no ajustó partículas y cámara';
+    return true;
+  });
+
+  test('sandbox de ProbonScript y mods: sin globals peligrosos y con límites', () => {
+    const logs = [];
+    const host = {
+      log: (...a) => logs.push(a.map((x) => String(x)).join(' ')),
+      fetch: () => 'x', _secret: 1, localStorage: {}, game: { ok: true },
+    };
+    const rt = new ScriptRuntime(host, { sandbox: true, maxSteps: 5000 });
+    if (rt.globals.has('fetch') || rt.globals.has('_secret') || rt.globals.has('localStorage')) return 'el sandbox expone globals prohibidos';
+    if (!rt.globals.has('game')) return 'el sandbox bloqueó el anfitrión permitido';
+    rt.run('print(game.ok);');
+    if (!logs.join(' ').includes('true')) return 'el script en sandbox no ejecutó el anfitrión';
+    let stepsErr = null;
+    try { rt.run('let i = 0; while (i < 999999) { i = i + 1; }'); } catch (err) { stepsErr = err.message; }
+    if (!stepsErr || !/límite/.test(stepsErr)) return 'el sandbox no cortó el bucle infinito';
+    let depthErr = null;
+    try { rt.run('fn f(n) { return f(n + 1); } f(0);'); } catch (err) { depthErr = err.message; }
+    if (!depthErr || !/profundidad/.test(depthErr)) return 'el sandbox no cortó la recursión excesiva';
+    let hooksErr = null;
+    try {
+      const many = Array.from({ length: 40 }, () => 'on("tick", fn() {});').join('\n');
+      rt.run(many);
+    } catch (err) { hooksErr = err.message; }
+    if (!hooksErr || !/demasiados eventos/.test(hooksErr)) return 'el sandbox no limitó los eventos on()';
+    const normal = new ScriptRuntime({ fetch: () => 'x' });
+    if (!normal.globals.has('fetch')) return 'sin sandbox se perdieron los globals del anfitrión';
+    return true;
+  });
+
+  test('IA: el puente expone órdenes 2D y el copiloto local mueve objetos', () => {
+    const game = new BlankGame({ saveKey: 'probon.test.ai2d' });
+    game.saveManager = { load: () => null, save: () => true, lastError: null };
+    const fake = blankExportFakeEngine();
+    fake.engine.atlas.frames.hero = { id: 93, w: 16, h: 16 };
+    game.setup(fake.engine);
+    game.addSceneSprite('hero', { x: 1, y: 1 });
+    game.setDialogues(normalizeDialogueLibrary({ dialogues: [{
+      id: 'dlg_ai', name: 'Saludo', startOnPlay: false,
+      nodes: [{ id: 's', kind: 'start', next: 'l' }, { id: 'l', kind: 'line', text: 'Hola', next: '' }],
+    }] }));
+    const bridge = new AIBridge({ studio: { game, engine: null, log() {}, onToast() {}, onLive() {} } });
+    let res = bridge.execute('creador', [{ command: 'spawn_object', args: { frame: 'hero', x: 3, y: 2, name: 'NPC' } }]);
+    if (!res[0].ok) return `spawn_object falló: ${res[0].message}`;
+    const activeScene = () => {
+      const state = game.getScene();
+      return state.scenes.find((s) => s.id === state.activeSceneId) || state.scenes[0];
+    };
+    const npc = activeScene().objects.find((o) => o.name === 'NPC');
+    if (!npc || Math.abs(npc.x - 3) > 0.001 || Math.abs(npc.y - 2) > 0.001) return 'spawn_object no creó el objeto en su posición';
+    res = bridge.execute('creador', [{ command: 'move_object', args: { object: 'NPC', x: 4.5, y: 2.25 } }]);
+    if (!res[0].ok) return `move_object falló: ${res[0].message}`;
+    const moved = activeScene().objects.find((o) => o.id === npc.id);
+    if (!moved || Math.abs(moved.x - 4.5) > 0.001 || Math.abs(moved.y - 2.25) > 0.001) return 'move_object no movió el objeto';
+    res = bridge.execute('creador', [{ command: 'set_object', args: { object: 'NPC', visible: false, dialogue: 'dlg_ai', solid: true } }]);
+    if (!res[0].ok) return `set_object falló: ${res[0].message}`;
+    const edited = activeScene().objects.find((o) => o.id === npc.id);
+    if (edited.visible !== false || edited.dialogue !== 'dlg_ai' || !edited.collider || edited.collider.solid !== true) return 'set_object no aplicó los cambios';
+    const ctx = bridge.context();
+    if (!ctx.escena2D || !ctx.escena2D.objetos.length || !ctx.escena2D.dialogos.length) return 'el contexto del puente no incluye la escena 2D';
+    const ai = new ProbonAI({ game });
+    const handled = ai.handle('mueve el objeto NPC a 2, 3');
+    if (!/He movido/.test(handled.reply)) return `el copiloto local no movió el objeto: ${handled.reply}`;
+    const afterAi = activeScene().objects.find((o) => o.id === npc.id);
+    if (!afterAi || Math.abs(afterAi.x - 2) > 0.001 || Math.abs(afterAi.y - 3) > 0.001) return 'el copiloto local no aplicó la posición';
+    res = bridge.execute('creador', [{ command: 'delete_object', args: { object: 'NPC' } }]);
+    if (!res[0].ok) return `delete_object falló: ${res[0].message}`;
+    if (activeScene().objects.some((o) => o.id === npc.id)) return 'delete_object no borró el objeto';
+    return true;
   });
 
   test('IndexedDB: almacén síncrono en memoria con volcado asíncrono', () => {

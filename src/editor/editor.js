@@ -14,6 +14,7 @@ import { PhysicsLab } from './physics-lab.js';
 import { MapPhysics } from './map-physics.js';
 import { importJsonByKind, importAtlasSheet, gridAtlas, validateExternalAtlas } from './importers.js';
 import { wandDataURL, WAND_DEFAULT_TOLERANCE } from '../core/image-tools.js';
+import { getAppStorage } from '../core/app-storage.js';
 import { renderSpriteCells } from '../ui/sprite-cells.js';
 import { runTests } from '../tests/tests.js';
 import { BUILTIN_MOD_ID } from '../mods/mods.js';
@@ -2755,7 +2756,11 @@ export class Editor {
 
   // ---------- Consola ----------
   _consoleStorage() {
-    try { if (typeof localStorage !== 'undefined') return localStorage; } catch (err) { /* sin almacenamiento */ }
+    try {
+      const shared = this.getStudio?.()?.library?.storage;
+      if (shared) return shared;
+      return getAppStorage();
+    } catch (err) { /* sin almacenamiento */ }
     return null;
   }
 

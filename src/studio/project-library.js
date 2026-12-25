@@ -6,12 +6,15 @@ import { ProjectStore, PROJECT_KEY, PROJECT_FORMAT } from './project-store.js';
 import { normalizeProjectMode, PROJECT_MODE_COLONY } from './project-mode.js';
 import { isValidSessionStatsRecord } from '../core/session-stats.js';
 
+import { collectAssetRefs } from '../core/asset-store.js';
 export const PROJECTS_KEY = 'probon.projects.v1';
 export const PROJECTS_FORMAT = 'probon-projects';
 export const PROJECTS_VERSION = 1;
 export const PROJECTS_LIMIT = 32;
 export const PROJECT_BACKUP_FORMAT = 'probon-project-backup';
 export const PROJECT_BACKUP_VERSION = 1;
+export const AUTO_BACKUP_PREFIX = 'probon.project.autobak:';
+export const AUTO_BACKUP_SLOTS = 3;
 export const PROJECT_KEY_PREFIX = 'probon.project.v1:';
 export const GAME_SAVE_PREFIX = 'probon.probony.save:';
 export const VERSIONS_PREFIX = 'probon.project.versions:';
@@ -273,17 +276,97 @@ export class ProjectLibrary {
       : normalizeProjectMode(entry.mode);
     const key = entry.legacy ? PROJECT_KEY : PROJECT_KEY_PREFIX + id;
     const store = new ProjectStore({ key, storage: this.storage });
+    const previousRaw = this.storage.getItem(key);
     const saved = store.save({ ...(project || {}), name, mode });
     if (!saved) {
       this.lastError = store.lastError || 'No se pudo guardar el proyecto.';
       return null;
     }
+    // Copia automática del guardado anterior (3 ranuras rotatorias).
+    const nextRaw = this.storage.getItem(key);
+    if (previousRaw && previousRaw !== nextRaw) this._rotateAutoBackup(id, previousRaw);
     entry.name = name;
     entry.mode = mode;
     entry.savedAt = Date.now();
     this._writeIndex(idx.projects, idx.activeId);
     this.lastError = null;
     return saved;
+  }
+
+  autoBackupKey(id, slot) {
+    const n = Math.trunc(Number(slot) || 1);
+    return `${AUTO_BACKUP_PREFIX}${id}:${Math.max(1, Math.min(AUTO_BACKUP_SLOTS, n))}`;
+  }
+
+  _rotateAutoBackup(id, previousRaw) {
+    if (!this.storage || !previousRaw) return false;
+    try {
+      const parsed = JSON.parse(previousRaw);
+      if (!isRecord(parsed) || parsed.format !== PROJECT_FORMAT) return false;
+      for (let i = AUTO_BACKUP_SLOTS; i > 1; i--) {
+        const prev = this.storage.getItem(this.autoBackupKey(id, i - 1));
+        if (prev === null) this.storage.removeItem(this.autoBackupKey(id, i));
+        else this.storage.setItem(this.autoBackupKey(id, i), prev);
+      }
+      this.storage.setItem(this.autoBackupKey(id, 1), previousRaw);
+      return true;
+    } catch (err) { return false; }
+  }
+
+  listAutoBackups(id) {
+    const out = [];
+    for (let slot = 1; slot <= AUTO_BACKUP_SLOTS; slot++) {
+      let exists = false;
+      let savedAt = 0;
+      let size = 0;
+      try {
+        const raw = this.storage ? this.storage.getItem(this.autoBackupKey(id, slot)) : null;
+        if (raw) {
+          exists = true;
+          size = raw.length;
+          try { savedAt = Number(JSON.parse(raw).savedAt) || 0; } catch (err) { savedAt = 0; }
+        }
+      } catch (err) { exists = false; }
+      out.push({ slot, exists, savedAt, size });
+    }
+    return out;
+  }
+
+  restoreAutoBackup(id, slot = 1) {
+    if (!this.storage) {
+      this.lastError = 'Almacenamiento no disponible.';
+      return false;
+    }
+    const idx = this._ensure();
+    const entry = this._entry(idx.projects, id);
+    if (!entry) {
+      this.lastError = 'Ese proyecto ya no está guardado.';
+      return false;
+    }
+    const raw = this.storage.getItem(this.autoBackupKey(id, slot));
+    if (!raw) {
+      this.lastError = 'Esa copia automática no existe.';
+      return false;
+    }
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch (err) { parsed = null; }
+    if (!isRecord(parsed) || parsed.format !== PROJECT_FORMAT || Number(parsed.version) !== 1) {
+      this.lastError = 'La copia automática está dañada.';
+      return false;
+    }
+    const key = entry.legacy ? PROJECT_KEY : PROJECT_KEY_PREFIX + id;
+    try {
+      const currentRaw = this.storage.getItem(key);
+      if (currentRaw && currentRaw !== raw) this._rotateAutoBackup(id, currentRaw);
+      this.storage.setItem(key, raw);
+      entry.name = cleanName(parsed.name) || entry.name;
+      entry.savedAt = Date.now();
+      this._writeIndex(idx.projects, idx.activeId);
+      this.lastError = null;
+      return true;
+    } catch (err) {
+      return !!this._fail(err);
+    }
   }
 
   load(id) {
@@ -336,6 +419,7 @@ export class ProjectLibrary {
         this.storage.removeItem(VERSIONS_PREFIX + id);
         this.storage.removeItem(STATS_PREFIX + id);
       }
+      for (let slot = 1; slot <= AUTO_BACKUP_SLOTS; slot++) this.storage.removeItem(this.autoBackupKey(id, slot));
     } catch (err) { /* los datos sueltos no impiden borrar de la lista */ }
     this.lastError = null;
     return true;
@@ -402,6 +486,24 @@ export class ProjectLibrary {
         activeId: idx.activeId || '',
         projects,
       };
+      // Las imágenes y sonidos de los proyectos viven aparte como referencias
+      // `asset:`; la copia incluye su contenido para poder restaurarla en otro
+      // dispositivo sin perder recursos.
+      if (this.storage.assets) {
+        const refs = new Set();
+        for (const item of projects) {
+          collectAssetRefs(item.project, refs);
+          collectAssetRefs(item.versions, refs);
+        }
+        if (refs.size) {
+          const assets = {};
+          for (const ref of refs) {
+            const value = this.storage.assets.get(ref);
+            if (typeof value === 'string' && value.startsWith('data:')) assets[ref] = value;
+          }
+          if (Object.keys(assets).length) backup.assets = assets;
+        }
+      }
       return this.validateBackup(backup);
     } catch (err) {
       return this._fail(err);
@@ -458,8 +560,18 @@ export class ProjectLibrary {
         });
       }
       if (backup.activeId && !ids.has(backup.activeId)) throw new Error('La copia de seguridad señala un proyecto activo que no existe.');
+      const assets = {};
+      if (isRecord(backup.assets)) {
+        for (const [ref, value] of Object.entries(backup.assets)) {
+          if (typeof ref !== 'string' || !ref.startsWith('asset:')
+            || typeof value !== 'string' || !value.startsWith('data:')) {
+            throw new Error('La copia de seguridad contiene un recurso dañado.');
+          }
+          assets[ref] = value;
+        }
+      }
       this.lastError = null;
-      return {
+      const result = {
         format: PROJECT_BACKUP_FORMAT,
         version: PROJECT_BACKUP_VERSION,
         savedAt: Number(backup.savedAt),
@@ -467,6 +579,8 @@ export class ProjectLibrary {
         activeId: backup.activeId,
         projects,
       };
+      if (Object.keys(assets).length) result.assets = assets;
+      return result;
     } catch (err) {
       this._fail(err);
       return null;
@@ -495,6 +609,9 @@ export class ProjectLibrary {
       for (const item of clean.projects) merged.set(item.entry.id, { ...item.entry });
       const next = [...merged.values()];
       if (next.length > this.limit) throw new Error(`La importación supera el límite de ${this.limit} proyectos.`);
+      if (clean.assets && this.storage.assets) {
+        for (const [ref, dataUrl] of Object.entries(clean.assets)) this.storage.assets.putRef(ref, dataUrl);
+      }
       let activeId = strategy === 'replace' ? clean.activeId : current.activeId;
       if (!activeId || !merged.has(activeId)) activeId = clean.activeId && merged.has(clean.activeId) ? clean.activeId : (next[0]?.id || '');
 

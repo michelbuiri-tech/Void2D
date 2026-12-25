@@ -36,6 +36,20 @@ function existingId(list, value) {
   return '';
 }
 
+// Busca un objeto de la escena 2D activa por id o nombre (sin distinguir mayúsculas).
+function findSceneObject2D(game, ref) {
+  const key = text(ref, 80).toLowerCase();
+  if (!key) return null;
+  const state = game?.getScene?.();
+  const scenes = Array.isArray(state?.scenes) ? state.scenes : [];
+  const active = scenes.find((s) => s.id === state.activeSceneId) || scenes[0];
+  const objects = Array.isArray(active?.objects) ? active.objects : [];
+  return objects.find((o) => String(o.id).toLowerCase() === key)
+    || objects.find((o) => String(o.name || '').toLowerCase() === key)
+    || objects.find((o) => String(o.name || '').toLowerCase().includes(key))
+    || null;
+}
+
 const COMMAND_DEFS = {
   create_item: {
     summary: 'Crea o actualiza un ítem del juego (sin tocar código).',
@@ -331,6 +345,77 @@ const COMMAND_DEFS = {
       return { ok: true, message: `${game.data.buildings[id].name} colocada en (${x}, ${y}).` };
     },
   },
+  spawn_object: {
+    summary: 'Crea un objeto en la escena 2D con un frame del atlas (o el del jugador).',
+    args: { frame: 'nombre del frame', x: 'opcional', y: 'opcional', name: 'opcional' },
+    example: { command: 'spawn_object', args: { frame: 'hero', x: 3, y: 2, name: 'NPC' } },
+    run(bridge, a) {
+      const game = bridge.game;
+      if (!game?.addSceneSprite || typeof game.updateSceneSprite !== 'function') {
+        return { ok: false, message: 'Solo disponible en proyectos 2D vacíos.' };
+      }
+      const frames = Array.isArray(bridge.editor?.getImportedFrameNames?.()) ? bridge.editor.getImportedFrameNames() : [];
+      const ctrl = game.controlledSprite?.();
+      const frame = text(a.frame, 120) || ctrl?.frame || frames[0] || '';
+      if (!frame) return { ok: false, message: 'No hay frames importados en el proyecto.' };
+      const x = a.x === undefined ? (Number(ctrl?.x) || 0) + 1 : num(a.x, 0);
+      const y = a.y === undefined ? (Number(ctrl?.y) || 0) : num(a.y, 0);
+      const created = game.addSceneSprite(frame, { x, y });
+      if (!created) return { ok: false, message: `No se pudo crear el objeto con el frame "${frame}".` };
+      const name = text(a.name, 40);
+      if (name) game.updateSceneSprite(created.id, { name });
+      return { ok: true, message: `objeto "${name || created.name}" (${created.id}) creado en (${x}, ${y}).` };
+    },
+  },
+  move_object: {
+    summary: 'Mueve un objeto de la escena 2D a unas coordenadas.',
+    args: { object: 'id o nombre', x: 'number', y: 'number' },
+    example: { command: 'move_object', args: { object: 'Héroe', x: 4, y: 3 } },
+    run(bridge, a) {
+      const game = bridge.game;
+      const obj = findSceneObject2D(game, a.object ?? a.id ?? a.name);
+      if (!obj || !game?.updateSceneSprite) return { ok: false, message: 'Objeto no encontrado en la escena 2D.' };
+      const x = a.x === undefined ? obj.x : num(a.x, obj.x);
+      const y = a.y === undefined ? obj.y : num(a.y, obj.y);
+      const updated = game.updateSceneSprite(obj.id, { x, y });
+      return updated
+        ? { ok: true, message: `«${obj.name}» movido a (${updated.x}, ${updated.y}).` }
+        : { ok: false, message: 'No se pudo mover el objeto.' };
+    },
+  },
+  set_object: {
+    summary: 'Cambia propiedades de un objeto 2D: visible, frame, nombre, diálogo, X/Y o sólido.',
+    args: { object: 'id o nombre', visible: 'bool opcional', frame: 'opcional', name: 'opcional', dialogue: 'opcional', x: 'opcional', y: 'opcional', solid: 'bool opcional' },
+    example: { command: 'set_object', args: { object: 'NPC', visible: false, dialogue: 'dlg_1' } },
+    run(bridge, a) {
+      const game = bridge.game;
+      const obj = findSceneObject2D(game, a.object ?? a.id ?? a.name);
+      if (!obj || !game?.updateSceneSprite) return { ok: false, message: 'Objeto no encontrado en la escena 2D.' };
+      const patch = {};
+      if (a.visible !== undefined) patch.visible = a.visible !== false && a.visible !== 'false' && a.visible !== 0;
+      if (a.frame !== undefined) patch.frame = text(a.frame, 120);
+      if (a.name !== undefined) patch.name = text(a.name, 40);
+      if (a.dialogue !== undefined) patch.dialogue = text(a.dialogue, 120);
+      if (a.x !== undefined) patch.x = num(a.x, obj.x);
+      if (a.y !== undefined) patch.y = num(a.y, obj.y);
+      if (a.solid !== undefined) patch.collider = { solid: a.solid === true || a.solid === 'true' };
+      if (!Object.keys(patch).length) return { ok: false, message: 'Indica alguna propiedad: visible, frame, name, dialogue, x, y o solid.' };
+      const updated = game.updateSceneSprite(obj.id, patch);
+      return updated ? { ok: true, message: `«${obj.name}» actualizado.` } : { ok: false, message: 'No se pudo actualizar el objeto (revisa el frame).' };
+    },
+  },
+  delete_object: {
+    summary: 'Borra un objeto de la escena 2D.',
+    args: { object: 'id o nombre' },
+    example: { command: 'delete_object', args: { object: 'NPC' } },
+    run(bridge, a) {
+      const game = bridge.game;
+      const obj = findSceneObject2D(game, a.object ?? a.id ?? a.name);
+      if (!obj || !game?.removeSceneSprite) return { ok: false, message: 'Objeto no encontrado en la escena 2D.' };
+      const ok = game.removeSceneSprite(obj.id);
+      return ok ? { ok: true, message: `«${obj.name}» borrado de la escena.` } : { ok: false, message: 'No se pudo borrar el objeto.' };
+    },
+  },
   run_tests: {
     summary: 'Ejecuta las pruebas del núcleo.',
     args: {},
@@ -434,7 +519,7 @@ export const AI_ROLES = {
     name: 'Director de juego',
     summary: 'Ítems, recetas, misiones, clima, colonos y enemigos.',
     prompt: 'Eres el director de diseño de Void2D. Crea y equilibra contenido jugable: ítems, recetas, misiones, clima, colonos y enemigos.',
-    commands: ['create_item', 'create_recipe', 'create_quest', 'give_item', 'set_weather', 'set_time', 'create_colonist', 'spawn_enemy', 'save', 'play'],
+    commands: ['create_item', 'create_recipe', 'create_quest', 'give_item', 'set_weather', 'set_time', 'create_colonist', 'spawn_enemy', 'spawn_object', 'move_object', 'set_object', 'delete_object', 'save', 'play'],
   },
   artista: {
     name: 'Artista 2D',
@@ -446,7 +531,7 @@ export const AI_ROLES = {
     name: 'Arquitecto de mundo',
     summary: 'Tiles, autotiling, Wang y edificios.',
     prompt: 'Eres el arquitecto de mundo de Void2D. Pinta terrenos, configura autotiling y Wang de dos bordes y coloca edificios jugables.',
-    commands: ['set_tile', 'set_autotile', 'set_wang', 'place_building', 'create_colonist', 'save', 'play'],
+    commands: ['set_tile', 'set_autotile', 'set_wang', 'place_building', 'create_colonist', 'spawn_object', 'move_object', 'set_object', 'delete_object', 'save', 'play'],
   },
   probador: {
     name: 'Probador y optimizador',
@@ -538,6 +623,20 @@ export class AIBridge {
       },
       plantillasGaleria: GALLERY_TEMPLATES,
       plantillasShader: ['agua', 'disolver'],
+      escena2D: (() => {
+        const state = g?.getScene?.();
+        if (!state || !Array.isArray(state.scenes)) return null;
+        const active = state.scenes.find((s) => s.id === state.activeSceneId) || state.scenes[0];
+        return {
+          escena: active?.id || '',
+          controlado: active?.controlledId || '',
+          objetos: (active?.objects || []).slice(0, 40).map((o) => ({
+            id: o.id, nombre: o.name, frame: o.frame, x: o.x, y: o.y,
+            visible: o.visible !== false, dialogo: o.dialogue || '',
+          })),
+          dialogos: (g?.getDialogues?.().dialogues || []).map((d) => ({ id: d.id, nombre: d.name })).slice(0, 20),
+        };
+      })(),
     };
   }
 

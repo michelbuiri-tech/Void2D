@@ -1,6 +1,7 @@
 // Versiones visuales del proyecto de Probon Studio. Se guardan en su propia
 // clave de localStorage, separadas del guardado actual (probon.project.v1) y de
 // la partida, para previsualizar y restaurar una copia sin perder nada.
+import { stringifyWithAssets, hydrateAssets } from '../core/asset-store.js';
 export const VERSIONS_KEY = 'probon.project.versions';
 export const VERSIONS_FORMAT = 'probon-versions';
 export const VERSIONS_VERSION = 1;
@@ -25,6 +26,7 @@ export class VersionStore {
       const raw = this.storage.getItem(this.key);
       if (!raw) return [];
       const data = JSON.parse(raw);
+      if (this.storage.assets) hydrateAssets(data, this.storage.assets);
       const versions = Array.isArray(data) ? data : data?.versions;
       if (!Array.isArray(versions)) return [];
       this.lastError = null;
@@ -49,7 +51,7 @@ export class VersionStore {
         savedAt: Date.now(),
         versions: (Array.isArray(versions) ? versions : []).slice(0, this.limit),
       };
-      this.storage.setItem(this.key, JSON.stringify(payload));
+      this.storage.setItem(this.key, stringifyWithAssets(payload, this.storage.assets || null));
       this.lastError = null;
       return payload;
     } catch (err) {

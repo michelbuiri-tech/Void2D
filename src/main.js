@@ -15,6 +15,7 @@ import { Studio } from './studio/studio.js';
 import { ProjectStore } from './studio/project-store.js';
 import { ProjectLibrary } from './studio/project-library.js';
 import { openIdbStorage } from './core/idb-store.js';
+import { setAppStorage, getAppStorage } from './core/app-storage.js';
 import { GameTestSession } from './studio/test-session.js';
 import { normalizeProjectMode, PROJECT_MODE_BLANK } from './studio/project-mode.js';
 import { ProjectChooser } from './ui/project-chooser.js';
@@ -454,7 +455,8 @@ function updatePlayerTrails(force = false) {
 
 function loadSettings() {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
+    const storage = getAppStorage();
+    const raw = storage ? storage.getItem(SETTINGS_KEY) : null;
     if (!raw) return;
     const s = JSON.parse(raw);
     if (s && typeof s === 'object') {
@@ -473,7 +475,10 @@ function loadSettings() {
 }
 
 function saveSettings() {
-  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (err) { /* memoria */ }
+  try {
+    const storage = getAppStorage();
+    if (storage) storage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch (err) { /* memoria */ }
 }
 
 function applySettings() {
@@ -2510,6 +2515,13 @@ function bindUi() {
 }
 
 async function boot() {
+  // El almacén de IndexedDB se abre antes que nada: ajustes, guía de aprender,
+  // historial de consola y código del motor usan el mismo almacén que los
+  // proyectos. Si no hay IndexedDB se cae a localStorage.
+  const projectStorage = await openIdbStorage().catch(() => null);
+  let fallbackStorage = null;
+  try { fallbackStorage = typeof localStorage !== 'undefined' ? localStorage : null; } catch (err) { fallbackStorage = null; }
+  setAppStorage(projectStorage || fallbackStorage);
   loadSettings();
   applySettings();
   bindUi();
@@ -2575,7 +2587,6 @@ async function boot() {
   // su partida, sus versiones y su modo (colonia de ejemplo o escena 2D vacía).
   // Los proyectos (con sus imágenes y versiones) viven en IndexedDB; si el
   // navegador no lo ofrece se sigue usando localStorage.
-  const projectStorage = await openIdbStorage().catch(() => null);
   projectLibrary = new ProjectLibrary(projectStorage ? { storage: projectStorage } : undefined);
   const activeProjectId = projectLibrary.activeId() || '';
   const activeEntry = activeProjectId ? projectLibrary.get(activeProjectId) : null;
@@ -2601,7 +2612,7 @@ async function boot() {
     mods = new ModManager(game);
     mods.loadBuiltin();
     try {
-      const custom = projectLibrary.storage?.getItem(CUSTOM_MOD_KEY) || localStorage.getItem(CUSTOM_MOD_KEY);
+      const custom = projectLibrary.storage?.getItem(CUSTOM_MOD_KEY) || getAppStorage()?.getItem(CUSTOM_MOD_KEY);
       if (custom) mods.addCustom(custom, 'Mod personalizado');
     } catch (err) { /* sin almacenamiento: seguimos con el mod integrado */ }
   }

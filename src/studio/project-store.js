@@ -1,5 +1,6 @@
 // Guardado del proyecto de Void2D Studio: assets, grafo, galería pixel, UI,
 // datos y mods. Un clic guarda; exportar/importar archivo .probon.
+import { stringifyWithAssets, hydrateAssets } from '../core/asset-store.js';
 export const PROJECT_KEY = 'probon.project.v1';
 export const PROJECT_FORMAT = 'probon-project';
 export const PROJECT_VERSION = 1;
@@ -18,7 +19,9 @@ export class ProjectStore {
     }
     try {
       const payload = { ...project, format: PROJECT_FORMAT, version: PROJECT_VERSION, savedAt: Date.now() };
-      this.storage.setItem(this.key, JSON.stringify(payload));
+      // Con IndexedDB las imágenes y sonidos se guardan aparte como binario;
+      // el JSON del proyecto solo lleva referencias cortas.
+      this.storage.setItem(this.key, stringifyWithAssets(payload, this.storage.assets || null));
       this.lastError = null;
       return payload;
     } catch (err) {
@@ -37,6 +40,7 @@ export class ProjectStore {
       if (!raw) return null;
       const data = JSON.parse(raw);
       if (data.format !== PROJECT_FORMAT) throw new Error('El archivo no es un proyecto Void2D.');
+      if (this.storage.assets) hydrateAssets(data, this.storage.assets);
       this.lastError = null;
       return data;
     } catch (err) {

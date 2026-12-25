@@ -179,7 +179,7 @@ export class ModManager {
     if (source !== null && source !== undefined) mod.source = String(source);
     const oldRuntime = mod.runtime;
     const oldSource = mod.source;
-    const runtime = new ScriptRuntime(this._hostFor(mod));
+    const runtime = new ScriptRuntime(this._hostFor(mod), { sandbox: true, maxSteps: 60000 });
     try {
       runtime.run(mod.source);
       mod.runtime = runtime;
@@ -208,7 +208,7 @@ export class ModManager {
     if (!mod) return null;
     const host = this._hostFor(mod);
     host.onError = (err) => { mod.lastDebugError = err; };
-    return new ScriptRuntime(host);
+    return new ScriptRuntime(host, { sandbox: true, maxSteps: 60000 });
   }
 
   removeMod(id) {
@@ -272,7 +272,7 @@ export class ModManager {
   _ensureRepl() {
     if (this.repl) return this.repl;
     const host = this._hostFor({ id: 'repl', file: 'repl.pbs' });
-    this.repl = new ScriptRuntime(host);
+    this.repl = new ScriptRuntime(host, { sandbox: true, maxSteps: 60000 });
     return this.repl;
   }
 

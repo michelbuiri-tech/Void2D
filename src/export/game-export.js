@@ -656,6 +656,7 @@ function collectBlankExport(project, options = {}) {
     data.actions2 = actions2;
   }
   if (dialogueLibrary.dialogues.length) data.dialogues = dialogueLibrary;
+  if (project.dialogueLocale) data.dialogueLocale = project.dialogueLocale;
   if (project.animationMachines && typeof project.animationMachines === 'object' && Object.keys(project.animationMachines).length) {
     data.animationMachines = project.animationMachines;
   }

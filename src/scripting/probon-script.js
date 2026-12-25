@@ -484,8 +484,10 @@ class BreakSignal {}
 class ContinueSignal {}
 
 export class ScriptRuntime {
-  constructor(host = {}) {
+  constructor(host = {}, options = {}) {
     this.host = host;
+    this.options = options && typeof options === 'object' ? options : {};
+    this.sandbox = !!(this.options.sandbox || host.sandbox);
     this.file = host.filename || 'mod';
     this.hooks = [];
     this.errors = [];
@@ -494,6 +496,13 @@ export class ScriptRuntime {
     this.currentCol = 0;
     this.steps = 0;
     this.maxSteps = 250000;
+    this.maxCallDepth = 512;
+    this.maxHooks = 256;
+    if (this.sandbox) {
+      this.maxSteps = Math.max(1000, Math.min(250000, Math.trunc(Number(this.options.maxSteps) || 50000)));
+      this.maxCallDepth = Math.max(8, Math.min(512, Math.trunc(Number(this.options.maxCallDepth) || 64)));
+      this.maxHooks = Math.max(1, Math.min(256, Math.trunc(Number(this.options.maxHooks) || 32)));
+    }
     this.frames = [];
     this.currentEnv = null;
     this._yieldCheckpoints = false;
@@ -591,11 +600,26 @@ export class ScriptRuntime {
       if (typeof fn !== 'function' && !(fn instanceof ScriptFunction)) {
         throw new Error("on(evento, fn) necesita una función");
       }
+      if (this.hooks.length >= this.maxHooks) {
+        throw new Error(`demasiados eventos on(): máximo ${this.maxHooks}`);
+      }
       this.hooks.push({ event: String(event), fn });
       return fn;
     });
+    // En modo sandbox (mods y scripts no confiables) no se exponen utilidades
+    // del navegador o de Node ni propiedades privadas del anfitrión.
+    const sandboxBlocked = new Set([
+      'fetch', 'eval', 'Function', 'localStorage', 'sessionStorage', 'window',
+      'document', 'process', 'require', 'import', 'XMLHttpRequest', 'WebSocket',
+      'indexedDB', 'navigator', 'location', 'globalThis',
+    ]);
+    const allowHost = Array.isArray(this.options.allowedHost) ? new Set(this.options.allowedHost) : null;
     for (const k of Object.keys(this.host)) {
       if (k === 'filename' || k === 'log') continue;
+      if (this.sandbox) {
+        if (k.startsWith('_') || sandboxBlocked.has(k)) continue;
+        if (allowHost && !allowHost.has(k)) continue;
+      }
       const desc = Object.getOwnPropertyDescriptor(this.host, k);
       if (desc && typeof desc.get === 'function') g.defineGetter(k, () => this.host[k]);
       else g.define(k, this.host[k]);
@@ -1006,6 +1030,9 @@ export class ScriptRuntime {
 
   *callValue(fn, args, thisArg = null, line = 0, name = '') {
     if (fn instanceof ScriptFunction) {
+      if (this.frames.length >= this.maxCallDepth) {
+        throw this._scriptError(`demasiada profundidad de llamadas (máximo ${this.maxCallDepth})`, line || this.currentLine || 1);
+      }
       const env = new Env(fn.closure);
       for (let i = 0; i < fn.params.length; i++) env.define(fn.params[i], args[i] ?? null);
       const caller = this.frames[this.frames.length - 1];

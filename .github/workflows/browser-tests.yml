@@ -1,0 +1,40 @@
+name: Pruebas en navegador
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  browser-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+      - name: Configurar Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Instalar Playwright y Chromium
+        run: |
+          npm install --no-save --no-package-lock playwright@1.49.0
+          npx playwright install --with-deps chromium
+      - name: Arrancar servidor
+        run: |
+          node server.mjs > /tmp/void2d-server.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8080/ >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/ >/dev/null
+      - name: Ejecutar pruebas en Chromium
+        env:
+          BASE_URL: http://127.0.0.1:8080/
+        run: node scripts/run-browser-tests.mjs
+      - name: Ver registro del servidor
+        if: always()
+        run: tail -n 80 /tmp/void2d-server.log || true

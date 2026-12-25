@@ -202,7 +202,7 @@ export class Studio {
       graph: this.graph, gallery: this.gallery, studio: this,
     });
     this.aiBridge = new AIBridge({ studio: this });
-    this.engineCode = new EngineCode({ studio: this });
+    this.engineCode = new EngineCode({ studio: this, storage: this.library?.storage || undefined });
     this.engineCode.onChange = () => this._syncEngineCodeUi();
     this.engineCode.onRun = (res) => {
       this._refreshEngineCodeLog();
@@ -2029,6 +2029,7 @@ export class Studio {
       resources: this._cloneJson(() => (this.resourceLibrary ? this.resourceLibrary.toJSON() : null)),
       blankScene: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getScene === 'function' ? this.game.getScene() : null)),
       dialogues: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getDialogues === 'function' ? this.game.getDialogues() : null)),
+      dialogueLocale: this.isBlankProject() && typeof this.game?.getDialogueLocale === 'function' ? this.game.getDialogueLocale() : '',
       animationMachines: this._cloneJson(() => (this.isBlankProject() && typeof this.game?.getAnimationMachines === 'function' ? this.game.getAnimationMachines() : null)),
       ui: this.editor ? {
         layout: this.editor.uiLayoutText,
@@ -2195,6 +2196,10 @@ export class Studio {
       } catch (err) {
         this.log(`No se pudieron restaurar los diálogos: ${err.message}`, 'err');
       }
+    }
+    if (this.isBlankProject() && typeof this.game?.setDialogueLocale === 'function' && snapshot.dialogueLocale !== undefined) {
+      try { this.game.setDialogueLocale(snapshot.dialogueLocale || ''); }
+      catch (err) { /* idioma opcional */ }
     }
     if (snapshot.animationMachines && this.isBlankProject() && typeof this.game?.setAnimationMachines === 'function') {
       try { this.game.setAnimationMachines(snapshot.animationMachines); }
@@ -4525,6 +4530,7 @@ export class Studio {
     if (mode === PROJECT_MODE_BLANK) {
       project.blankScene = this.game.getScene ? this.game.getScene() : defaultBlankScene();
       project.dialogues = typeof this.game.getDialogues === 'function' ? this.game.getDialogues() : emptyDialogueLibrary();
+      project.dialogueLocale = typeof this.game.getDialogueLocale === 'function' ? this.game.getDialogueLocale() : '';
       project.animationMachines = typeof this.game.getAnimationMachines === 'function' ? this.game.getAnimationMachines() : {};
       project.customMod = '';
     }
@@ -5391,6 +5397,10 @@ export class Studio {
       if (blank && typeof this.game?.setDialogues === 'function') {
         try { this.game.setDialogues(project.dialogues || emptyDialogueLibrary()); }
         catch (err) { this.log(`No se pudieron aplicar los diálogos del proyecto: ${err.message}`, 'err'); }
+      }
+      if (blank && typeof this.game?.setDialogueLocale === 'function') {
+        try { this.game.setDialogueLocale(project.dialogueLocale || ''); }
+        catch (err) { /* idioma opcional */ }
       }
       if (blank && typeof this.game?.setAnimationMachines === 'function') {
         try { this.game.setAnimationMachines(project.animationMachines || {}); }

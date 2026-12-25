@@ -2,8 +2,13 @@
 // El código existente usa la interfaz de localStorage (getItem/setItem/
 // removeItem); aquí todo se lee de memoria y cada escritura se vuelca a
 // IndexedDB en segundo plano, que tiene mucha más cuota que localStorage.
+// Los dataURL de imágenes y sonidos se guardan aparte como Blob en el almacén
+// `assets` (ver src/core/asset-store.js).
+import { createAssetStore } from './asset-store.js';
 export const IDB_DB_NAME = 'void2d-store';
 export const IDB_STORE_NAME = 'kv';
+export const IDB_ASSET_STORE = 'assets';
+export const IDB_DB_VERSION = 2;
 const MIGRATE_PREFIX = 'probon.';
 
 // Envoltorio síncrono sobre un almacén asíncrono con getAll/set/del.
@@ -88,29 +93,31 @@ function openIdbBackend(dbName = IDB_DB_NAME, storeName = IDB_STORE_NAME) {
       return;
     }
     let request;
-    try { request = indexedDB.open(dbName, 1); } catch (err) { reject(err); return; }
+    try { request = indexedDB.open(dbName, IDB_DB_VERSION); } catch (err) { reject(err); return; }
     request.onupgradeneeded = () => {
       const db = request.result;
-      if (!db.objectStoreNames.contains(storeName)) db.createObjectStore(storeName);
+      if (!db.objectStoreNames.contains(IDB_STORE_NAME)) db.createObjectStore(IDB_STORE_NAME);
+      if (!db.objectStoreNames.contains(IDB_ASSET_STORE)) db.createObjectStore(IDB_ASSET_STORE);
     };
     request.onerror = () => reject(request.error || new Error('No se pudo abrir IndexedDB'));
     request.onblocked = () => reject(new Error('IndexedDB bloqueado'));
     request.onsuccess = () => {
       const db = request.result;
-      const tx = (mode) => db.transaction(storeName, mode).objectStore(storeName);
+      const ensureStore = (name) => (db.objectStoreNames.contains(name) ? name : storeName);
+      const tx = (name, mode) => db.transaction(ensureStore(name), mode).objectStore(ensureStore(name));
       const wrap = (req) => new Promise((res, rej) => {
         req.onsuccess = () => res(req.result);
         req.onerror = () => rej(req.error || new Error('Error de IndexedDB'));
       });
       resolve({
-        getAll: () => new Promise((res, rej) => {
+        getAll: (name = storeName) => new Promise((res, rej) => {
           let store;
-          try { store = tx('readonly'); } catch (err) { rej(err); return; }
+          try { store = tx(name, 'readonly'); } catch (err) { rej(err); return; }
           let keys = null, vals = null, failed = null;
           const finish = () => {
             if (failed) { rej(failed); return; }
             if (!keys || !vals) return;
-            res(keys.map((k, i) => [String(k), String(vals[i])]));
+            res(keys.map((k, i) => [String(k), vals[i]]));
           };
           const keysReq = store.getAllKeys();
           const valsReq = store.getAll();
@@ -119,15 +126,22 @@ function openIdbBackend(dbName = IDB_DB_NAME, storeName = IDB_STORE_NAME) {
           keysReq.onerror = () => { failed = keysReq.error; finish(); };
           valsReq.onerror = () => { failed = valsReq.error; finish(); };
         }),
-        set: (key, value) => wrap(tx('readwrite').put(value, key)),
-        del: (key) => wrap(tx('readwrite').delete(key)),
+        set: (key, value, name = storeName) => {
+          try { return wrap(tx(name, 'readwrite').put(value, key)); }
+          catch (err) { return Promise.reject(err); }
+        },
+        del: (key, name = storeName) => {
+          try { return wrap(tx(name, 'readwrite').delete(key)); }
+          catch (err) { return Promise.reject(err); }
+        },
       });
     };
   });
 }
 
 // Devuelve un almacenamiento listo para ProjectLibrary/ProjectStore/VersionStore,
-// o null si IndexedDB no está disponible (se sigue usando localStorage).
+// con su almacén de recursos binarios en `storage.assets`, o null si IndexedDB
+// no está disponible (se sigue usando localStorage).
 export async function openIdbStorage(options = {}) {
   if (typeof indexedDB === 'undefined') return null;
   if (options.dbName === undefined && options.storeName === undefined && options.backend) {
@@ -135,15 +149,33 @@ export async function openIdbStorage(options = {}) {
     const storage = createMirroredStorage(options.backend, {
       prefix: options.prefix, legacy: options.legacy !== undefined ? options.legacy : null,
     });
+    if (options.assetBackend) {
+      const assets = createAssetStore(options.assetBackend);
+      await assets.hydrate();
+      storage.assets = assets;
+    }
     await storage.hydrate();
     return storage;
   }
   try {
-    const backend = await openIdbBackend(options.dbName || IDB_DB_NAME, options.storeName || IDB_STORE_NAME);
+    const raw = await openIdbBackend(options.dbName || IDB_DB_NAME, options.storeName || IDB_STORE_NAME);
+    const kvBackend = {
+      getAll: () => raw.getAll(IDB_STORE_NAME),
+      set: (key, value) => raw.set(key, value, IDB_STORE_NAME),
+      del: (key) => raw.del(key, IDB_STORE_NAME),
+    };
+    const assetBackend = {
+      getAll: () => raw.getAll(IDB_ASSET_STORE),
+      set: (key, value) => raw.set(key, value, IDB_ASSET_STORE),
+      del: (key) => raw.del(key, IDB_ASSET_STORE),
+    };
     const legacy = options.legacy !== undefined
       ? options.legacy
       : (typeof localStorage !== 'undefined' ? localStorage : null);
-    const storage = createMirroredStorage(backend, { prefix: options.prefix || MIGRATE_PREFIX, legacy });
+    const assets = createAssetStore(assetBackend);
+    await assets.hydrate();
+    const storage = createMirroredStorage(kvBackend, { prefix: options.prefix || MIGRATE_PREFIX, legacy });
+    storage.assets = assets;
     await storage.hydrate();
     return storage;
   } catch (err) {
